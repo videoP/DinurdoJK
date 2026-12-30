@@ -35,7 +35,7 @@ impl DirectInput {
             crate::renderer::slang_source::slang_file!("lighting/gi_direct_page")).pipeline(device,"pack_direct");
         // Supply format-compatible dummy inputs for absent components. They are
         // never sampled when their component is disabled by the page flags.
-        let float_dummy=device.create_texture(&wgpu::TextureDescriptor{label:Some("GI missing direct component"),size:wgpu::Extent3d{width:1,height:1,depth_or_array_layers:3},mip_level_count:1,sample_count:1,dimension:wgpu::TextureDimension::D2,format:wgpu::TextureFormat::R32Float,usage:wgpu::TextureUsages::TEXTURE_BINDING,view_formats:&[]});
+        let float_dummy=device.create_texture(&wgpu::TextureDescriptor{label:Some("GI missing direct component"),size:wgpu::Extent3d{width:1,height:1,depth_or_array_layers:1},mip_level_count:1,sample_count:1,dimension:wgpu::TextureDimension::D2,format:wgpu::TextureFormat::R32Float,usage:wgpu::TextureUsages::TEXTURE_BINDING,view_formats:&[]});
         let dummy_local=array_view(&float_dummy);
         let dummy_sun=float_dummy.create_view(&wgpu::TextureViewDescriptor{dimension:Some(wgpu::TextureViewDimension::D2),array_layer_count:Some(1),..Default::default()});
         let no_detail=device.create_buffer_init(&wgpu::util::BufferInitDescriptor{label:Some("GI no fine lamp light"),contents:&[0;16],usage:wgpu::BufferUsages::STORAGE});

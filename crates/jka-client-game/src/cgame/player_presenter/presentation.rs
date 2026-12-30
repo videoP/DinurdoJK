@@ -3021,7 +3021,7 @@ impl PlayerPresenter {
                 // mesh again. Only the base submission owns the damage.
                 if snaps.iter().any(|snap| snap.mesh_key == skin.mesh_key) { continue; }
                 snaps.push(crate::cgame::player_gore::GpuSnap {
-                    mesh_key: Arc::clone(&skin.mesh_key),
+                    mesh_key: skin.mesh_key.clone(),
                     vertices: Arc::clone(&skin.vertices),
                     indices: Arc::clone(&skin.indices),
                     bones: Arc::clone(&skin.bones),

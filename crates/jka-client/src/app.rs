@@ -1313,6 +1313,8 @@ pub struct App {
     map_distance_cull: f32,
     /// Strongest q3map sun referenced by the current map's sky shaders.
     map_authored_sun: Option<scene::DirectionalSun>,
+    /// The lightmap sun search was already requested for this map.
+    map_sun_detection_sent: bool,
     map_authored_sky_light: Option<[f32; 3]>,
     /// Keeps Map shader <-> Custom useful for A/B: seed from the map only the
     /// first time Custom is selected, then preserve the user's custom values.

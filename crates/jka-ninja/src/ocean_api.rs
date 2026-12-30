@@ -37,10 +37,6 @@ pub struct OceanFrame<'a> {
     pub frame_velocity_cm_s: [f32; 3],
     /// Optional GPU contact flags, in the same order as tracks.
     pub contacts: Option<&'a wgpu::Buffer>,
-    /// Host extension. RGBA16F at capture resolution: RG reserved/zero, B density,
-    /// A reserved/zero. Generated in the same command encoder from the
-    /// pre-limit FFT crest field. None is the saved-reference no-SDF path.
-    pub crest_source: Option<&'a wgpu::Texture>,
 }
 
 pub struct OceanOutputs<'a> {

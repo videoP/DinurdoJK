@@ -1,5 +1,5 @@
-//! One persistent finisher, one outstanding job, same-frame ordered submission.
-use crate::renderer::{PlanarReflectionDebugMode, PlanarReflectionMode, Renderer};
+//! Persistent finishers, one outstanding job each, same-frame ordered submission.
+use crate::renderer::{PlanarReflectionDebugMode, Renderer};
 use std::{sync::mpsc, thread, time::Instant};
 
 struct Job {
@@ -20,11 +20,11 @@ pub(in crate::renderer) struct EncoderFinisher {
 }
 
 impl EncoderFinisher {
-    pub fn new() -> Result<Self, String> {
+    pub fn new(name: &str) -> Result<Self, String> {
         let (request, requests) = mpsc::sync_channel::<Job>(1);
         let (results, response) = mpsc::sync_channel(1);
         let join = thread::Builder::new()
-            .name("jka-encoder-finish".into())
+            .name(name.into())
             .spawn(move || {
                 while let Ok(job) = requests.recv() {
                     let started = job.measure.then(Instant::now);
@@ -90,22 +90,15 @@ impl Drop for EncoderFinisher {
     }
 }
 
-/// `ocean`: the map has promoted water, not just r_ocean 1. With MSAA the
-/// caller must defer the scene resolve, or the prefix and tail both resolve.
+/// Reflected views, the water simulation and the ray tracing scene build are
+/// recorded before the world, so they are part of the prefix. The water's scene copies and surface follow the
+/// models in the tail. With MSAA the caller must defer the scene resolve, or the
+/// prefix and tail both resolve.
 pub(super) fn eligible(
     mode: u32,
-    ocean: bool,
-    optical: bool,
-    rt: bool,
-    reflection: PlanarReflectionMode,
     debug: PlanarReflectionDebugMode,
 ) -> bool {
-    mode != 0
-        && !ocean
-        && !optical
-        && !rt
-        && reflection == PlanarReflectionMode::Off
-        && debug == PlanarReflectionDebugMode::Off
+    mode != 0 && debug == PlanarReflectionDebugMode::Off
 }
 
 pub(super) fn ordered_buffers(
@@ -130,12 +123,18 @@ impl Renderer {
         if self.encoder_finish_threads == mode {
             return Ok(());
         }
-        let worker = if mode == 2 {
-            Some(EncoderFinisher::new()?)
+        // The world part is still finishing when the model part is handed over,
+        // so each has its own worker.
+        let (world, scene) = if mode == 2 {
+            (
+                Some(EncoderFinisher::new("jka-encoder-finish")?),
+                Some(EncoderFinisher::new("jka-scene-finish")?),
+            )
         } else {
-            None
+            (None, None)
         };
-        self.encoder_finisher = worker;
+        self.encoder_finisher = world;
+        self.scene_encoder_finisher = scene;
         self.encoder_finish_threads = mode;
         Ok(())
     }
@@ -146,35 +145,16 @@ mod tests {
     use super::*;
     #[test]
     fn split_finish_requires_the_conservative_raster_path() {
-        let off = PlanarReflectionMode::Off;
         let debug = PlanarReflectionDebugMode::Off;
-        assert!(!eligible(0, false, false, false, off, debug));
-        assert!(eligible(1, false, false, false, off, debug));
-        assert!(eligible(2, false, false, false, off, debug));
-        assert!(!eligible(2, true, false, false, off, debug));
-        assert!(!eligible(2, false, true, false, off, debug));
-        assert!(!eligible(2, false, false, true, off, debug));
-        assert!(!eligible(
-            2,
-            false,
-            false,
-            false,
-            PlanarReflectionMode::Environment,
-            debug
-        ));
-        assert!(!eligible(
-            2,
-            false,
-            false,
-            false,
-            off,
-            PlanarReflectionDebugMode::BindingTest
-        ));
+        assert!(!eligible(0, debug));
+        assert!(eligible(1, debug));
+        assert!(eligible(2, debug));
+        assert!(!eligible(2, PlanarReflectionDebugMode::BindingTest));
     }
 
     #[test]
     fn idle_worker_shutdown_and_empty_wait_are_bounded() {
-        let mut worker = EncoderFinisher::new().unwrap();
+        let mut worker = EncoderFinisher::new("test").unwrap();
         assert!(worker.wait().is_err());
         drop(worker);
     }

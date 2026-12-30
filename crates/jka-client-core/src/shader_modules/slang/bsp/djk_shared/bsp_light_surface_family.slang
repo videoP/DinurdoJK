@@ -11,8 +11,8 @@ let fully_realtime = (lighting_settings.baked_sun_debug_mode.w & (1u << 9u)) != 
 // @djk-relight-private receiver_preparation
 // @djk-relight-public
     float3 lightmap=coarse_lightmap;
-    if (!fully_realtime && (lighting_settings.baked_sun_debug_mode.w & (1u<<15u))!=0u && baked_local_receiver(input)) {
-        lightmap=max(lightmap+adaptive_local_delta(input.lightmap_uv),float3(0.0));
+    if ((lighting_settings.baked_sun_debug_mode.w & (1u<<15u))!=0u && baked_local_receiver(input)) {
+        lightmap=refine_composed_lamps(lightmap,flux,input.lightmap_uv);
     }
     if (static_receiver
         && (lighting_settings.baked_sun_debug_mode.w & ((1u << 10u) | (1u << 11u) | 1u)) == 0u

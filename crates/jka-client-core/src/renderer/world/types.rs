@@ -287,6 +287,8 @@ pub(in crate::renderer) struct WorldBatch {
     pub(in crate::renderer) _authored_glow_fog_buffer: Option<UniformSlot>,
     pub(in crate::renderer) cull_index: u32,
     pub(in crate::renderer) compact_group: Option<u32>,
+    /// r_mergeTest group, see `build_merge_test_groups`.
+    pub(in crate::renderer) merge_test_group: Option<u32>,
     /// Draw-state class shared by mover (inline model) batches, or `u32::MAX`.
     /// Movers change every frame, so instead of load-time compaction groups the
     /// visible members of one class are packed into a single multi-draw.
@@ -890,6 +892,8 @@ pub(in crate::renderer) struct WorldGpu {
     pub(in crate::renderer) active_selection_key:
         Option<(PvsMode, Option<usize>, Option<[u8; 32]>)>,
     pub(in crate::renderer) compact_groups: Vec<WorldDrawGroup>,
+    /// r_mergeTest groups; they share `compact_indirect_buffer`.
+    pub(in crate::renderer) merge_test_groups: Vec<WorldDrawGroup>,
     pub(in crate::renderer) light_buffer: wgpu::Buffer,
     pub(in crate::renderer) _cluster_buffer: wgpu::Buffer,
     pub(in crate::renderer) legacy_dlight_surface_id_buffer: wgpu::Buffer,

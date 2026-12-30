@@ -126,7 +126,9 @@ void main( uint3 gid : SV_DispatchThreadID ) {
 	var outW = float4( kx, kz, 0.0, 0.0 );
 
 	if ( kLen >= ocean.cuts[ c ].x && kLen <= ocean.cuts[ c ].y ) {
-		let omega = dispersion( kLen );
+		var omega = dispersion( kLen );
+		// DinurdoJK: a sailing map's clock wraps every 4096 s (SAILING_SEA_FOLD_PERIOD): whole turns only.
+		if ( ocean.sailing.x > 0.5 ) { omega = max( round( omega * ( 4096.0 / TWO_PI ) ), 1.0 ) * ( TWO_PI / 4096.0 ); }
 		let dOmega = dispersionDerivative( kLen );
 		let theta = atan2( kz, kx );
 

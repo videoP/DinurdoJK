@@ -9,18 +9,10 @@
 # on screen - exactly the case being investigated.
 #
 # Read these columns first:
-#   sea_draws  clipmap draws encoded (one per promoted surface the frustum kept)
-#   sea_tris   triangles those draws submitted
-# The clipmap is camera-centred, not footprint-sized, so one visible sliver
-# submits that whole surface's mesh and the shape mask then discards the
-# fragments outside the real outline. If sea_tris is in the hundreds of
-# thousands while barely any water is visible, that is the finding.
-#
-# And these GPU passes:
-#   ocean_sim      FFT cascades + wind-foam transport. Runs whether or not any
-#                  water is visible (new pass; it used to be unattributed).
-#   ocean_surface  the clipmap draw itself.
-#   ocean_optics   scene capture + underwater composite.
+#   gpu_ms         whole frame.
+#   ocean_sim      the ocean's simulation.
+#   ocean_surface  the surface draw.
+#   ocean_optics   scene capture + underwater.
 
 map       RaceArena_Pro
 launches  3        # single runs vary +/-15%
@@ -44,29 +36,9 @@ spot hollow_w  -1985 -1238 7819 180
 # r_ocean goes in the cfg: turning it on live needs the world's ocean pipeline
 # variant already compiled, so the map has to load in the state being measured.
 case ocean_off      cfg:r_ocean=0
-case ocean_on       cfg:r_ocean=1
 
-# Geometry lever. Low mesh = 1 m inner cells instead of 0.25 m, roughly a
-# quarter of the triangles for identical screen coverage. A large win here means
-# vertex/primitive bound; no change means the cost is in the fragments that the
-# shape mask discards.
-case mesh_low       cfg:r_ocean=1 r_oceanMeshQuality=0
-
-# Simulation levers. NOTE: r_oceanUpdates 0 does NOT disable the sim - ocean.rs
-# treats 0 as "always due", so it runs the FFT every frame. 1 is the cheap end.
-case sim_1hz        cfg:r_ocean=1 r_oceanUpdates=1
-case sim_60hz       cfg:r_ocean=1 r_oceanUpdates=60
-case fft_256        cfg:r_ocean=1 r_oceanMapSize=256
-
-# Per-frame compute that is not gated by visibility at all.
-case windfoam_off   cfg:r_ocean=1 r_oceanWindFoam=0
-case spray_off      cfg:r_ocean=1 r_oceanSeaSpray=0
-
-# Underwater optics: the scene capture runs whenever the map has any ocean
-# surface, and the composite only when the camera is submerged.
-case optics_cheap   cfg:r_ocean=1 r_oceanRefraction=0 r_oceanCaustics=0 r_oceanDepthDarkening=0
-
-# Everything cheap at once. If this still sits far below ocean_off, the cost is
-# structural (clipmap size, mask discard, the passes render_ocean forces on) and
-# not in any one setting.
-case all_cheap      cfg:r_ocean=1 r_oceanMeshQuality=0 r_oceanUpdates=1 r_oceanMapSize=256 r_oceanWindFoam=0 r_oceanSeaSpray=0 r_oceanRefraction=0 r_oceanCaustics=0 r_oceanDepthDarkening=0
+# The ocean backends (r_oceanType: 3 Fluid Ninja, 4 Lakes, 5 Tidewater).
+case tidewater      cfg:r_ocean=1 r_oceanType=5
+case lakes          cfg:r_ocean=1 r_oceanType=4
+case ninja          cfg:r_ocean=1 r_oceanType=3 r_ninjaOceanOptimized=0
+case ninja_opt      cfg:r_ocean=1 r_oceanType=3 r_ninjaOceanOptimized=1

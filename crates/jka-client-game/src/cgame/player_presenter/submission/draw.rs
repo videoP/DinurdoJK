@@ -108,7 +108,7 @@ fn glm_ao_source(
     let groups = mesh.ao_groups(gla);
     if groups.is_empty() { return None; }
     Some(Arc::new(crate::renderer::GlmAoSource {
-        mesh_key: Arc::clone(&mesh.base_key), groups: Arc::clone(groups),
+        mesh_key: Arc::clone(mesh.base_key.name()), groups: Arc::clone(groups),
         bones: Arc::clone(bones), axis, origin,
     }))
 }
@@ -278,7 +278,7 @@ impl PlayerPresenter {
                     } else {
                         asset.gpu_meshes.first().and_then(Option::as_ref).or_else(|| asset.gpu_meshes.get(lod_index).and_then(Option::as_ref))
                     }?;
-                    Some(crate::renderer::CapsuleProxyMesh {key:Arc::clone(&m.base_key),vertices:Arc::clone(&m.base_vertices),indices:Arc::clone(&m.cpu_indices)})
+                    Some(crate::renderer::CapsuleProxyMesh {key:Arc::clone(m.base_key.name()),vertices:Arc::clone(&m.base_vertices),indices:Arc::clone(&m.cpu_indices)})
                 }).collect();
                 meshes.sort_unstable_by(|a,b|a.key.cmp(&b.key));
                 Arc::new(crate::renderer::CapsuleProxySource {lowest:self.capsule_proxy_lowest,meshes})
@@ -488,7 +488,7 @@ impl PlayerPresenter {
                             rt_rigid: None,
                             ao_glm: None,
                             rt_skinned_key: self.rt_shadow_casters_enabled.then(|| {
-                                Arc::clone(remesh.map_or(&gpu_mesh.base_key, |r| &r.key))
+                                Arc::clone(remesh.map_or(gpu_mesh.base_key.name(), |r| &r.key))
                             }),
                             ghoul2_gpu: None,
                             cloth_gpu: None, fx_gpu_sprites: None,
@@ -536,11 +536,11 @@ impl PlayerPresenter {
                         && alpha_mode == DynamicModelAlphaMode::Opaque && !authored_glow {
                         glm_ao_source(asset, gla, &bones, axis, origin)
                     } else { None },
-                    rt_skinned_key: self.rt_shadow_casters_enabled.then(|| Arc::clone(draw_key)),
+                    rt_skinned_key: self.rt_shadow_casters_enabled.then(|| Arc::clone(draw_key.name())),
                     ghoul2_gpu: Some(Ghoul2GpuSkinning {
                         capsule_proxy: capsule_proxy.clone(),
                         skin_gore: None, speed_smear: None, view_model: false, foliage_wind: false,
-                        mesh_key: Arc::clone(draw_key),
+                        mesh_key: draw_key.clone(),
                         vertices: Arc::clone(draw_vertices),
                         indices: Arc::clone(draw_indices),
                         bones: Arc::clone(&bones),
@@ -749,7 +749,7 @@ impl PlayerPresenter {
                     ao_bones.as_ref().and_then(|bones| glm_ao_source(asset, gla, bones, axis, origin))
                 } else { None },
                 rt_skinned_key: self.rt_shadow_casters_enabled.then(|| {
-                    Arc::clone(remesh.as_ref().map_or(&gpu_mesh.base_key, |r| &r.key))
+                    Arc::clone(remesh.as_ref().map_or(gpu_mesh.base_key.name(), |r| &r.key))
                 }),
                 ghoul2_gpu: None,
                 cloth_gpu: None, fx_gpu_sprites: None,
@@ -963,7 +963,7 @@ impl PlayerPresenter {
         env_map: Option<bool>,
     ) -> DynamicModelSurface {
         let ghoul2_gpu = surface.ghoul2_gpu.as_ref().map(|skin| Ghoul2GpuSkinning { capsule_proxy: skin.capsule_proxy.clone(), skin_gore: None, speed_smear: None, view_model: skin.view_model, foliage_wind: skin.foliage_wind,
-            mesh_key: Arc::clone(&skin.mesh_key),
+            mesh_key: skin.mesh_key.clone(),
             vertices: Arc::clone(&skin.vertices),
             indices: Arc::clone(&skin.indices),
             bones: Arc::clone(&skin.bones),

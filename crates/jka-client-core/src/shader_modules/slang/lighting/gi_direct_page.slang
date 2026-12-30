@@ -44,7 +44,7 @@ if ((page.w==0u)) {return centre;}
     var mean=float3(0.0);
     for (var y=-1;y<=1;y++){for (var x=-1;x<=1;x++){
         let q=clamp(p+int2(x,y),int2(0),int2(page.xy)-1);
-        let v=float3(textureLoad(lamps,q,0,0).r,textureLoad(lamps,q,1,0).r,textureLoad(lamps,q,2,0).r);
+        let v=textureLoad(lamps,q,0,0).rgb;
         mean+=max(v,float3(0.0))*(djk_select(0.125,0.75,x==0)*djk_select(0.125,0.75,y==0));
     }}
     let intervals=4u<<(entry>>30u);
@@ -69,7 +69,7 @@ if ((id.x>=page.x||id.y>page.y)) {return;}
     let p=at-int2(0,1);
     var rgb=float3(-1.0);var flux=-1.0;
     if (((textureLoad(valid_receiver,p,0).r&0x80000000u)!=0u)) {
-        if (((page.z&1u)!=0u)) {rgb=float3(textureLoad(lamps,p,0,0).r,textureLoad(lamps,p,1,0).r,textureLoad(lamps,p,2,0).r);rgb=luxel_mean(p,rgb);}
+        if (((page.z&1u)!=0u)) {rgb=textureLoad(lamps,p,0,0).rgb;rgb=luxel_mean(p,rgb);}
         if (((page.z&2u)!=0u)) {flux=textureLoad(sun,p,0).r;}
     }
     textureStore(output_image,at,float4(rgb,flux));

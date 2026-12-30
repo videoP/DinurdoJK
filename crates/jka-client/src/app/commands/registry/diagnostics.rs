@@ -146,20 +146,6 @@ commands! {
         self.sync_sun_ray();
         CommandResult::Handled
     }
-    cmd_bluewater_coast_debug ["bluewater_coast_debug"] ("bluewater_coast_debug", "Inspect upstream coastal depth, fetch and wave attenuation at the view position.", CommandScope::Always) |self, command| {
-        if command.split_whitespace().count() != 1 {
-            self.push_console_line("usage: bluewater_coast_debug".to_owned());
-            return CommandResult::Handled;
-        }
-        let at = [self.camera.position.x as f64 / crate::ocean::OCEAN_UNITS_PER_METER as f64,
-                  self.camera.position.z as f64 / crate::ocean::OCEAN_UNITS_PER_METER as f64];
-        let lines = self.prepared_map_cache.as_ref()
-            .and_then(|cache| cache.map.coastal_bathymetry.as_ref())
-            .map(|job| job.upstream_shore.report(at, &self.video.ocean_settings))
-            .unwrap_or_else(|| vec!["No upstream shore source: load a BSP with water promotion enabled.".into()]);
-        for line in lines { self.push_console_line(line); }
-        CommandResult::Handled
-    }
     cmd_gpu_info ["gpu_info"] ("gpu_info", "Show the active graphics adapter and staged GPU preference.", CommandScope::Always) |self, line| {
         if line.split_whitespace().count() != 1 { self.push_console_line("usage: gpu_info".to_owned()); return CommandResult::Handled; }
         self.push_console_line(format!("GPU ACTIVE: {} ({}) | backend {}", self.active_gpu_name,
@@ -339,21 +325,6 @@ commands! {
             _=>return CommandResult::Unhandled,
         }
         CommandResult::Handled
-    }
-
-    cmd_hybridwave ["hybridwave", ] ("hybridwave", "Write the Hybrid ocean wave-classification log (last ~600 frames + settings) to <game>/hybridwave/*.txt and queue a PNG screenshot at the same moment. Send both files.", CommandScope::Always) |self, command| {
-        let words: Vec<_> = command.split_whitespace().collect();
-        match words.as_slice() {
-            [_verb] => {
-                let path = self.game_write_path(std::path::PathBuf::from("hybridwave")
-                    .join(format!("hybridwave-{}.txt", demo_recording_timestamp())));
-                self.push_console_line(format!("hybridwave: {}", path.display()));
-                self.render_command(RenderCommand::HybridWaveDump { path });
-                self.request_screenshot_png();
-                CommandResult::Handled
-            }
-            _ => return CommandResult::Unhandled,
-        }
     }
 
     cmd_hitchmark ["hitchmark", ] ("hitchmark [label]", "Write the last ~5 s of per-frame prediction/view state to <game>/hitch/*.csv. Bind it and tap it right after a hitch (needs cg_hitchrecord 1).", CommandScope::Always) |self, command| {
@@ -1025,7 +996,7 @@ commands! {
         }
     }
 
-    cmd_sailingdebug ["sailingdebug", ] ("sailingdebug [0|1]", "jaPRO sailing: draw a line from your head to the predicted (server-physics) water surface below you. Yellow cross = physics surface at your command time; magenta cross = Hybrid's drawn analytic swell at the ocean render time; cyan = the same analytic swell at your command time. Replaces the r_drawEntities overlay while on.", CommandScope::Always) |self, command| {
+    cmd_sailingdebug ["sailingdebug", ] ("sailingdebug [0|1]", "jaPRO sailing: draw a line from your head to the predicted (server-physics) water surface below you. Yellow cross = physics surface at your command time; magenta cross = Tidewater's drawn analytic swell at the ocean render time; cyan = the same analytic swell at your command time. Replaces the r_drawEntities overlay while on.", CommandScope::Always) |self, command| {
         let words: Vec<_> = command.split_whitespace().collect();
         let enabled = match words.as_slice() {
             [_verb] => !self.sailing_debug,
@@ -1053,42 +1024,6 @@ commands! {
             Ok(message) => self.push_console_line(format!("^5MENUENT:^7 {message}")),
             Err(error) => self.push_console_line(format!("^1menuent:^7 {error}")),
         }
-        CommandResult::Handled
-    }
-
-    cmd_oceanwake ["oceanwake", ] ("oceanwake ship [boat|destroyer|battleship] [m/s] [circle radius m] | strike [round|charge|aircraft] [size] | clear | reset", "Drive Blue Water's ship wake (r_oceanWake 1, native / Hybrid ocean). 'ship' sails a proxy hull ahead of the camera (radius 0: a straight run across the view); 'strike' drops an impact 60 m ahead (round: calibre m; charge: kg TNT; aircraft: m/s).", CommandScope::Always) |self, command| {
-        use crate::ocean::{ShipClass, StrikeKind, WakeCommand};
-        let words: Vec<_> = command.split_whitespace().collect();
-        let number = |word: Option<&&str>, default: f32| word.and_then(|w| w.parse::<f32>().ok()).unwrap_or(default);
-        let wake = match words.as_slice() {
-            [_verb, "ship", rest @ ..] => {
-                let class = rest.first().and_then(|w| ShipClass::parse(w));
-                let offset = usize::from(class.is_some());
-                let class = class.unwrap_or(ShipClass::Destroyer);
-                let default_speed = match class { ShipClass::Boat => 9.0, ShipClass::Destroyer => 14.0, ShipClass::Battleship => 12.0 };
-                let default_radius = match class { ShipClass::Boat => 60.0, ShipClass::Destroyer => 250.0, ShipClass::Battleship => 450.0 };
-                WakeCommand::Demo { class, speed: number(rest.get(offset), default_speed), radius: number(rest.get(offset + 1), default_radius) }
-            }
-            [_verb, "strike", rest @ ..] => {
-                let size = rest.get(1);
-                let kind = match rest.first().copied().unwrap_or("round") {
-                    "charge" => StrikeKind::Charge { kg: number(size, 500.0), depth: 0.0 },
-                    "aircraft" => StrikeKind::Aircraft { speed: number(size, 60.0) },
-                    _ => StrikeKind::Round { caliber_m: number(size, 0.38), speed: 700.0 },
-                };
-                WakeCommand::StrikeAhead { distance_m: 60.0, kind }
-            }
-            [_verb, "clear"] => { self.render_command(RenderCommand::OceanWake(WakeCommand::ClearShips)); WakeCommand::ClearDemos }
-            [_verb, "reset"] => WakeCommand::Reset,
-            _ => {
-                self.push_console_line(format!("r_oceanWake {} (set 1 to enable). usage: oceanwake ship [boat|destroyer|battleship] [m/s] [circle radius m] | strike [round|charge|aircraft] [size] | clear | reset", self.video.ocean_settings.blue_wake));
-                return CommandResult::Handled;
-            }
-        };
-        if self.video.ocean_settings.blue_wake == 0 {
-            self.push_console_line("^3oceanwake: r_oceanWake is 0, so Blue Water's wake is off; set it to 1 (native or Hybrid ocean).".to_owned());
-        }
-        self.render_command(RenderCommand::OceanWake(wake));
         CommandResult::Handled
     }
 
@@ -1142,7 +1077,7 @@ commands! {
         CommandResult::Handled
     }
 
-    cmd_spawnvortex ["spawnvortex", ] ("spawnvortex [radius] [direction]", "Developer test: a client-only Fluid Ninja whirlpool on the water surface at the crosshair (r_hybridMaterial 4 with Ocean2 or Coast, r_ninjaVortex 1). Radius in map units (default 1000 = the Unreal demo's 25 m funnel); direction 1 counter-clockwise from above (default), -1 clockwise. Visual only: movement still follows the server's currents. 'clearvortex' removes them.", CommandScope::Always) |self, command| {
+    cmd_spawnvortex ["spawnvortex", ] ("spawnvortex [radius] [direction]", "Developer test: a client-only Fluid Ninja whirlpool on the water surface at the crosshair (r_oceanType 3, r_ninjaVortex 1). Radius in map units (default 1000 = the Unreal demo's 25 m funnel); direction 1 counter-clockwise from above (default), -1 clockwise. Visual only: movement still follows the server's currents. 'clearvortex' removes them.", CommandScope::Always) |self, command| {
         let words: Vec<_> = command.split_whitespace().collect();
         let radius = match words.get(1).map(|w| w.parse::<f32>()) {
             None => 1000.0,

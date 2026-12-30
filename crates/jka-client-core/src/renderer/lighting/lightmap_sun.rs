@@ -665,6 +665,9 @@ fn smooth_sun_receiver_normals(
 struct Key {
     run: u64, // session-only cold benchmark/rebuild generation; never a disk filename
     cached_texel: u32,
+    /// Lamp density in units per texel (0 = authored lightmap pages, no fine tiles).
+    /// Equals `cached_texel` in Baked; Live densifies its lamps only.
+    local_texel: u32,
     direction: [f32; 3],
     cloud_coverage_steps: u8,
     /// Quantized hundredths of a degree; 0 preserves legacy directional/cloud bake.
@@ -744,8 +747,8 @@ struct BakeOutput {
     adaptive_sun: Vec<Vec<u32>>,
     adaptive_local: Vec<Vec<u32>>,
     local: Vec<Vec<f32>>,
-    /// Per page: R, G, B lamp-sum layers at `Key::local_total_sizes`.
-    local_totals: Vec<Vec<f32>>,
+    /// Per page: the RGB lamp sum at `Key::local_total_sizes`, one RGB9E5 word per texel.
+    local_totals: Vec<Vec<u32>>,
     local_disk_hit: bool,
     /// Per sun page: valid bit, octahedral normal, ambient and direct visibility.
     sky: Vec<Vec<u32>>,
@@ -1641,7 +1644,7 @@ fn same_local_inputs(a: &Key, b: &Key) -> bool {
         && a.visibility == b.visibility && a.models == b.models && a.tinted == b.tinted
         && a.lamp_shape_hash == b.lamp_shape_hash && a.local_method == b.local_method
         && a.aa == b.aa && a.normals == b.normals && a.terminator == b.terminator
-        && adaptive_sun::enabled(a.cached_texel,a.aa,a.debug_layers)==adaptive_sun::enabled(b.cached_texel,b.aa,b.debug_layers)
+        && adaptive_sun::enabled(a.local_texel,a.aa,a.debug_layers)==adaptive_sun::enabled(b.local_texel,b.aa,b.debug_layers)
 }
 
 /// Inputs of the packed sky normal + openness pages (`BakeOutput::sky`).
@@ -2159,7 +2162,7 @@ fn trace_reusing(geometry: &Geometry, key: &Key, cancel: &AtomicBool, progress: 
     let bake_local = |branch_progress: &BakeProgress| {
     let started=Instant::now();
     let lamp_disk_hit = cached_lamps.is_some();
-    let retain_local=!local_photons::is_photon(key.local_method) && adaptive_sun::enabled(key.cached_texel,key.aa,key.debug_layers);
+    let retain_local=!local_photons::is_photon(key.local_method) && adaptive_sun::enabled(key.local_texel,key.aa,key.debug_layers);
     let (local, local_totals, adaptive_local): (Vec<_>, Vec<_>, Vec<_>) = if reuse.local { (Vec::new(), Vec::new(), Vec::new()) }
     else if let Some(mut pages) = cached_lamps {
         let fine=if retain_local {pages.split_off(key.local_sizes.len()+key.local_total_sizes.len()).into_iter()
@@ -3098,8 +3101,33 @@ fn trace_reusing(geometry: &Geometry, key: &Key, cancel: &AtomicBool, progress: 
             if let Some(gpu)=gpu.as_ref(){report.push(gpu.timing_summary());}
             crate::renderer::light_bench::write_direct_report(key.run,&report);
         }
+        let local_totals = local_totals.iter().map(|planes| pack_lamp_sum(planes)).collect();
         Ok(BakeOutput { sun: pages, adaptive_sun: adaptive_pages, adaptive_local, local, local_totals, local_disk_hit: lamp_disk_hit, sky: sky_pages, vertex_sky, transport })
     }
+}
+
+/// One lamp-sum page (R, G, B planes) as shared-exponent RGB: a third of the GPU memory, and off by
+/// at most 1/512 of the brightest channel.
+fn pack_lamp_sum(planes: &[f32]) -> Vec<u32> {
+    let texels = planes.len() / 3;
+    if texels == 0 { return Vec::new(); }
+    let (red, rest) = planes.split_at(texels);
+    let (green, blue) = rest.split_at(texels);
+    (red, green, blue).into_par_iter().map(|(&r, &g, &b)| rgb9e5([r, g, b])).collect()
+}
+
+/// The `Rgb9e5Ufloat` encoding; negative and NaN channels become 0.
+fn rgb9e5(rgb: [f32; 3]) -> u32 {
+    const MAX: f32 = 65408.0;
+    let rgb = rgb.map(|v| if v > 0.0 { v.min(MAX) } else { 0.0 });
+    let brightest = rgb[0].max(rgb[1]).max(rgb[2]);
+    // floor(log2) from the float's own exponent bits.
+    let log2 = (brightest.to_bits() >> 23) as i32 - 127;
+    let mut exponent = log2.max(-16) + 16;
+    let scale = |exponent: i32| 2f32.powi(24 - exponent);
+    if (brightest * scale(exponent)).round() >= 512.0 { exponent += 1; }
+    let [r, g, b] = rgb.map(|v| (v * scale(exponent)).round() as u32);
+    r | g << 9 | b << 18 | (exponent as u32) << 27
 }
 
 // Flux pages share a storage format; sky normals and transport deliberately do not.
@@ -3109,6 +3137,7 @@ fn upload_sun_flux_page(
     label: &str,
     [width, height, depth_or_array_layers]: [u32; 3],
     dimension: Option<wgpu::TextureViewDimension>,
+    format: wgpu::TextureFormat,
     pixels: &[u8],
 ) -> GpuImage {
     use wgpu::util::DeviceExt;
@@ -3120,7 +3149,7 @@ fn upload_sun_flux_page(
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::R32Float,
+            format,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         },
@@ -3175,6 +3204,9 @@ impl Renderer {
         let light_strengths = self.added_map_light_strengths;
         // Live too: map lamps do not move, so their traced light is the same there.
         let bake_local = light_sources != 0 && self.baked_sun_debug_mode == 0;
+        // Live keeps its sky receivers at the authored size: only the lamps get
+        // the cached density and its fine edge tiles.
+        let local_texel = if fully_realtime && bake_local { crate::renderer::cached_world_texel() } else { cached_texel };
         let light_estimate = if bake_local { self.glow_estimate_key() } else { (0, 0) };
         let estimate_mode = self.glow_light_estimate;
         let debug_layers = if bake_sun && matches!(self.lightmap_signal, 7 | 8) {
@@ -3244,7 +3276,7 @@ impl Renderer {
             .or(state.failed.as_ref());
         let same_request = same_sizes
             && requested.is_some_and(|k| {
-                k.run == run && k.cached_texel == cached_texel && k.direction == trace_direction
+                k.run == run && k.cached_texel == cached_texel && k.local_texel == local_texel && k.direction == trace_direction
                     && k.cloud_coverage_steps == cloud_coverage_steps
                     && k.angular_diameter_cdeg == angular_diameter_cdeg
                     && k.bake_sun == bake_sun
@@ -3330,9 +3362,14 @@ impl Renderer {
             let triangles = world.static_ao_source.as_ref().map_or(state.geometry.as_ref().unwrap().receivers.as_slice(), |source| source.lightmap_triangles.as_slice());
             super::cached_world_layout::direct_sizes(triangles, &base, cached_texel, aa, &self.device.limits())
         } else { base.clone() };
+        let generated_local = if local_texel != cached_texel {
+            let triangles = world.static_ao_source.as_ref().map_or(state.geometry.as_ref().unwrap().receivers.as_slice(), |source| source.lightmap_triangles.as_slice());
+            super::cached_world_layout::direct_sizes(triangles, &base, local_texel, aa, &self.device.limits())
+        } else { generated.clone() };
         let key = Key {
             run,
             cached_texel,
+            local_texel,
             sun_authored,
             direction: trace_direction,
             cloud_coverage_steps,
@@ -3366,12 +3403,12 @@ impl Renderer {
             local_strengths: if bake_local { light_strengths } else { [0; 4] },
             local_estimate: light_estimate,
             local_sizes: super::lightmap_local::output_sizes(
-                &generated,
+                &generated_local,
                 locals.len(),
                 self.device.limits().max_texture_dimension_2d,
             ),
             local_total_sizes: super::lightmap_local::total_sizes(
-                &generated,
+                &generated_local,
                 locals.len(),
                 self.device.limits().max_texture_dimension_2d,
             ),
@@ -3466,7 +3503,7 @@ impl Renderer {
                     state.flux = pages.sun.iter().zip(&key.sizes).map(|(pixels, size)| {
                         upload_sun_flux_page(
                             &self.device, &self.queue, "static sunlight incident flux",
-                            [size[0], size[1] * 2, 1], None, bytemuck::cast_slice(pixels),
+                            [size[0], size[1] * 2, 1], None, wgpu::TextureFormat::R32Float, bytemuck::cast_slice(pixels),
                         )
                     }).collect();
                     state.adaptive_sun = pages.adaptive_sun.into_iter().zip(&key.sizes)
@@ -3479,14 +3516,14 @@ impl Renderer {
                             upload_sun_flux_page(
                                 &self.device, &self.queue, "baked per-light local irradiance",
                                 [size[0], size[1], (key.locals.len().min(super::lightmap_local::MAX_LAYERS) + 3) as u32],
-                                Some(wgpu::TextureViewDimension::D2Array), bytemuck::cast_slice(pixels),
+                                Some(wgpu::TextureViewDimension::D2Array), wgpu::TextureFormat::R32Float, bytemuck::cast_slice(pixels),
                             )
                         }).collect();
                         state.local_totals = pages.local_totals.iter().zip(&key.local_total_sizes).map(|(pixels, size)| {
                             upload_sun_flux_page(
                                 &self.device, &self.queue, "baked local irradiance RGB sum",
-                                [size[0], size[1], 3],
-                                Some(wgpu::TextureViewDimension::D2Array), bytemuck::cast_slice(pixels),
+                                [size[0], size[1], 1],
+                                Some(wgpu::TextureViewDimension::D2Array), wgpu::TextureFormat::Rgb9e5Ufloat, bytemuck::cast_slice(pixels),
                             )
                         }).collect();
                         state.local_from = Some(key.clone());
@@ -3974,6 +4011,7 @@ mod tests {
         let key = Key {
             run:0,
             cached_texel: 0,
+            local_texel: 0,
             sun_authored: false,
             direction: [0.0, -1.0, 0.0],
             cloud_coverage_steps: 0,
@@ -4165,7 +4203,7 @@ mod tests {
         assert!(!same_local_inputs(&local_key, &Key { normals: (local_key.normals+1)%3, ..local_key.clone() }));
         assert!(!same_local_inputs(&local_key, &Key { terminator: !local_key.terminator, ..local_key.clone() }));
         let baked = trace(&geometry, &local_key, &cancel, &progress, None).unwrap();
-        assert_eq!(&baked.local[0][32*32*2..], baked.local_totals[0].as_slice(),
+        assert_eq!(pack_lamp_sum(&baked.local[0][32*32*2..]), baked.local_totals[0],
             "matching-resolution moving-shadow and composed RGB use identical flux");
         let local = baked.local;
         let receiver = 4 * 32 + 4;

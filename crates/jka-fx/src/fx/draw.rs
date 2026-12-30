@@ -1141,7 +1141,7 @@ fn lit_mesh_surface(draw: &FxDraw) -> Option<DynamicModelSurface> {
         let mut surface = opaque_fx_surface(Arc::default(), Arc::default(), *lighting_origin);
         surface.ghoul2_gpu = Some(crate::renderer::Ghoul2GpuSkinning {
             capsule_proxy: None, skin_gore: None, speed_smear: None, view_model: false, foliage_wind: false,
-            mesh_key: Arc::clone(&mesh.mesh_key),
+            mesh_key: mesh.mesh_key.clone(),
             vertices: Arc::clone(&mesh.vertices), indices: Arc::clone(&mesh.indices),
             bones: Arc::clone(&mesh.bones), heat_bone: 0,
             axis: *axis, origin: *origin, color: *color,

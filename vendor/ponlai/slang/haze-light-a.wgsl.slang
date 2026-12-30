@@ -144,6 +144,7 @@ struct objectStruct {
     float nodeUniform51;
     float nodeUniform52;
     uint nodeUniform53;
+    float3 engineFogSun;
 };
 
 static uint instanceIndex = (uint)0;
@@ -943,7 +944,7 @@ let numWorkgroups = WorkgroupCount();
 
 			let nodeConst32 = ( nodeVar30 * float3( ( object.nodeUniform7 + ( ( object.nodeUniform42 - object.nodeUniform7 ) * nodeConst24 ) ) ) );
 			let nodeConst33 = ( nodeVar84 * object.nodeUniform32 );
-			nodeVar117 = lerp( ( ( nodeVar65 * float3( ( object.nodeUniform5.z * object.nodeUniform5.x ) ) ) + ( ( lerp( nodeConst32, ( lerp( ( nodeConst33 / float3( max( dot( nodeConst33, float3( 0.2126, 0.7152, 0.0722 ) ), 1e-12 ) ) ), float3( 1.0, 1.0, 1.0 ), object.nodeUniform43 ) * float3( dot( nodeConst32, float3( 0.2126, 0.7152, 0.0722 ) ) ) ), object.nodeUniform12 ) * float3( nodeVar61.y ) ) * float3( object.nodeUniform5.x ) ) ), ( ( ( object.nodeUniform35 * float3( ( nodeVar62 * hazeDropletPhase( nodeVar31, max( ( ( ( ( object.nodeUniform8.y * max( ( nodeVar33 - nodeVar51.y ), 1.0 ) ) * hazeMeanExtinction( nodeVar51.y, nodeVar33, float3( 0.0, 1000.0, 1000000000.0 ), object.nodeUniform11 ) ) / nodeVar32 ) + ( object.nodeUniform8.y * nodeVar104 ) ), 0.0 ), object.nodeUniform44, object.nodeUniform45 ) ) ) ) + ( nodeVar34 * float3( nodeVar61.y ) ) ) * float3( object.nodeUniform5.x ) ), ( object.nodeUniform46 * clamp( ( ( nodeVar49 * nodeVar50 ) / max( nodeVar57, 1e-30 ) ), 0.0, 1.0 ) ) );
+			nodeVar117 = lerp( ( ( nodeVar65 * float3( ( object.nodeUniform5.z * object.nodeUniform5.x ) ) ) + ( ( lerp( nodeConst32, ( lerp( ( nodeConst33 / float3( max( dot( nodeConst33, float3( 0.2126, 0.7152, 0.0722 ) ), 1e-12 ) ) ), float3( 1.0, 1.0, 1.0 ), object.nodeUniform43 ) * float3( dot( nodeConst32, float3( 0.2126, 0.7152, 0.0722 ) ) ) ), object.nodeUniform12 ) * float3( nodeVar61.y ) ) * float3( object.nodeUniform5.x ) ) ), ( ( ( object.nodeUniform35 * object.engineFogSun * float3( ( nodeVar62 * hazeDropletPhase( nodeVar31, max( ( ( ( ( object.nodeUniform8.y * max( ( nodeVar33 - nodeVar51.y ), 1.0 ) ) * hazeMeanExtinction( nodeVar51.y, nodeVar33, float3( 0.0, 1000.0, 1000000000.0 ), object.nodeUniform11 ) ) / nodeVar32 ) + ( object.nodeUniform8.y * nodeVar104 ) ), 0.0 ), object.nodeUniform44, object.nodeUniform45 ) ) ) ) + ( nodeVar34 * float3( nodeVar61.y ) ) ) * float3( object.nodeUniform5.x ) ), ( object.nodeUniform46 * clamp( ( ( nodeVar49 * nodeVar50 ) / max( nodeVar57, 1e-30 ) ), 0.0, 1.0 ) ) );
 			nodeVar39 = ( nodeVar39 + nodeVar59 );
 			nodeVar118 = bandToDisplay( nodeVar39, object.nodeUniform47 );
 			nodeVar38 = ( nodeVar38 + ( nodeVar117 * ( nodeVar118 - nodeVar40 ) ) );

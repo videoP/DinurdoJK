@@ -1063,7 +1063,6 @@ impl Renderer {
         });
         init_mark!("buffers+shader modules");
         let ocean_layout = crate::ocean::OceanGpu::create_render_layout(&device);
-        let ocean_interaction = crate::ocean::interaction::InteractionGpu::new(&device);
         let ocean_optics = start!("ocean-optics", [device, cloud_shadow_layout, ocean_layout],
             crate::ocean::optics::Resources::new(
                 &device,
@@ -2372,7 +2371,6 @@ impl Renderer {
             world_flares_planar: std::array::from_fn(|_| Default::default()),
             world_flares_mode: 0,
             ocean_layout,
-            ocean_interaction,
             ocean_optics_layout: cloud_shadow_layout,
             ocean_optics,
             glass_world: None,
@@ -2403,6 +2401,7 @@ impl Renderer {
             ninja_lava: Default::default(),
             ninja_slime: crate::renderer::ninja_lava::NinjaLavaState::slime(),
             ninja_lava_steam: Default::default(),
+            rolling_fog: Default::default(),
             ninja_lava_embers: Default::default(),
             river_drains: Vec::new(),
             vanilla_wake_gpu,
@@ -2426,11 +2425,8 @@ impl Renderer {
             object_blur_serial: 0,
             fish_seed: None,
             fish_claims: Default::default(),
-            camera_water: Default::default(),
             eye_wave_slot: None,
             eye_wave_offset: 0.0,
-            eye_wave_correction: None,
-            eye_wave_log: Default::default(),
             ocean_enabled: false,
             marine_fish: Default::default(),
             life_shadows: Default::default(),
@@ -2606,6 +2602,7 @@ impl Renderer {
             encoder_finish_threads: 0,
             igpu_ab_mode: 0,
             encoder_finisher: None,
+            scene_encoder_finisher: None,
             spectator_highlight,
             white,
             missing,
@@ -2877,6 +2874,7 @@ impl Renderer {
             material_map_debug: 0,
             pbr_cubemaps: true,
             pom_enabled: true,
+            merge_test: false,
             hmm_fade: [256.0, 192.0],
             deluxe_mapping_enabled: true,
             deluxe_specular: 1.0,

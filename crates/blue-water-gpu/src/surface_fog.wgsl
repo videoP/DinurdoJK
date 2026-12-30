@@ -8,8 +8,8 @@ fn jka_surface_legacy_fog(color: vec3<f32>, world: vec3<f32>) -> vec3<f32> {
 
 // tw_water_grade.slang `djkWaterGrade`: the same grade, for the WGSL surfaces.
 struct JkaWaterGrade { mode: vec4<f32>, g: array<vec4<f32>, 14> }
-@group(3) @binding(3) var<uniform> water_grade: JkaWaterGrade;
-@group(3) @binding(4) var water_grade_lut: texture_3d<f32>;
+@group(2) @binding(3) var<uniform> water_grade: JkaWaterGrade;
+@group(2) @binding(4) var water_grade_lut: texture_3d<f32>;
 // The share of the surface's color that is the water's own light: the rest is the ungraded map
 // seen through it. A material that shows the map sets it before the fog.
 var<private> jka_own_light: f32 = 1.0;

@@ -7,7 +7,7 @@
 //! in the ordinary frame/draw path consults the shader-name remap table.
 use crate::material_flags::*;
 use crate::renderer::{
-    build_draw_compaction_groups, build_world_animation, create_cull_debug_bind_group,
+    build_draw_compaction_groups, build_merge_test_groups, build_world_animation, create_cull_debug_bind_group,
     create_fast_world_bind_group, create_gpu_cull_bind_group, create_world_bind_group,
     instantiate_portal_draw_plans, material_uniform,
     visible_batches_by_cluster, sky_reachability_by_cluster, weather, Arc, Auto4CollapseCache, Auto4CollapseWorker,
@@ -647,7 +647,11 @@ impl Renderer {
             records.push(GpuCullRecord::zeroed());
             indirect.push(DrawIndexedIndirectArgs::zeroed());
         }
+        let merge_test_groups = build_merge_test_groups(&mut coarse, &mut full);
         let compact_capacity: u32 = compact_groups.iter().map(|g| g.max_count).sum();
+        // The r_mergeTest groups pack into the same argument buffer.
+        let compact_args_capacity = compact_capacity
+            .max(merge_test_groups.iter().map(|g| g.max_count).sum());
         let cull_records_buffer = update_or_grow_buffer(
             &self.device, &self.queue, &world.cull_records_buffer,
             "JKA live-remap cull records", bytemuck::cast_slice(&records),
@@ -672,12 +676,12 @@ impl Renderer {
             wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         );
         let compact_indirect_buffer = if world.compact_indirect_buffer.size()
-            >= (compact_capacity.max(1) as u64) * std::mem::size_of::<DrawIndexedIndirectArgs>() as u64 {
+            >= (compact_args_capacity.max(1) as u64) * std::mem::size_of::<DrawIndexedIndirectArgs>() as u64 {
             world.compact_indirect_buffer.clone()
         } else {
             self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("JKA live-remap compact args"),
-                size: (compact_capacity.max(1) as u64) * std::mem::size_of::<DrawIndexedIndirectArgs>() as u64,
+                size: (compact_args_capacity.max(1) as u64) * std::mem::size_of::<DrawIndexedIndirectArgs>() as u64,
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             })
@@ -766,6 +770,7 @@ impl Renderer {
         world.cull_bind_group = Some(cull_bind_group);
         world.cull_record_count = records.len();
         world.compact_groups = compact_groups;
+        world.merge_test_groups = merge_test_groups;
         world.animated_batches = None;
         world.active_selection_key = None;
         world.inline_pvs.dirty = true;

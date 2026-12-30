@@ -399,7 +399,7 @@ impl App {
             // Subframe CL_MouseMove already advanced cl.viewangles on each raw
             // mouse event. Client-frame work only packages the current angles.
             let playing = matches!(self.overlay, OverlayMode::None | OverlayMode::DevRadial | OverlayMode::EmoteRadial | OverlayMode::ForceRadial)
-                && self.captured;
+                && (self.captured || crate::app::lifecycle::headless()); // scripted runs have no mouse
             if let Some(ps) = self
                 .game_session
                 .as_ref()
@@ -740,6 +740,7 @@ impl App {
                 }
             }
             SessionEvent::Snapshot(snapshot) => {
+                crate::audio::latency::note_snapshot(snapshot.server_time);
                 // cg_specHud 4: while a telemetry sweep has the server following
                 // someone else, present the original view instead. Only this
                 // presentation copy changes; decoder delta baselines do not.

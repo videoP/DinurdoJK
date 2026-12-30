@@ -3,7 +3,7 @@
 use super::{OceanGpu, OceanPvsTileMask, OCEAN_MAX_SURFACES, OCEAN_UNITS_PER_METER};
 use blue_water_gpu::{
     lakes::{LakeBindings, LakePipeline, LakeUniforms, LakeVertex},
-    original_surface::SurfaceBoundary,
+    surface_inputs::SurfaceBoundary,
     scene_copy::{SceneCopy, SceneCopyPipelines},
 };
 use bytemuck::Zeroable;
@@ -744,7 +744,7 @@ impl OceanGpu {
             }
             let slot = r.slots[index].as_mut().unwrap();
             slot.horizon = horizon;
-            let camera = super::original_surface::surface_camera(
+            let camera = super::native_surface::surface_camera(
                 camera,
                 surface.plane_height,
                 key.0,
@@ -871,7 +871,7 @@ impl OceanGpu {
             queue.write_buffer(&slot.bindings.uniforms, 0, bytemuck::bytes_of(&uniforms));
             if eye_pool == Some(index) {
                 let height = relief_at(&uniforms, &slot.shore_pixels, eye, camera.position_time[1]) * OCEAN_UNITS_PER_METER;
-                r.eye_sample = Some(super::eye_wave::EyeWaveSample { slot: index, adapter: height, naive: height, native: Some(height),
+                r.eye_sample = Some(super::eye_wave::EyeWaveSample { slot: index, height,
                     eye_xz: at, time: self.elapsed });
             }
             // The coarse mesh is clipped to the exact footprint, including holes.
@@ -1033,10 +1033,6 @@ impl OceanGpu {
         self.lakes.as_ref()?.eye_sample.filter(|sample| sample.slot == slot)
     }
 
-    /// The lakes' scene copy, for the view from below (`water_medium`).
-    pub fn lake_scene(&self) -> Option<&SceneCopy> {
-        self.lakes.as_ref().filter(|_| self.settings.backend == 3).map(|r| &r.scene)
-    }
 }
 
 impl LakeRenderer {

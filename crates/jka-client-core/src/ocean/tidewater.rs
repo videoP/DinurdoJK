@@ -2,10 +2,10 @@
 //! ported to Slang (`shader_modules/slang/tidewater`, see
 //! `Development Docs/Tidewater`). The 4-cascade FFT, foam pattern, sea detail,
 //! water query and CDLOD water material run in Tidewater's own space: metres,
-//! Y up, each pool's plane at y = 0 (`original_surface::surface_camera`).
+//! Y up, each pool's plane at y = 0 (`native_surface::surface_camera`).
 //! ShoreBreak follows the camera pool's BSP coast. Caustics and lighting maps are optional.
 //! The waterline on the lens (water mask, lens medium, meniscus) is Tidewater's
-//! (M2); WP13 adds the Tidewater participating medium as an alternative to Godot.
+//! (M2); WP13 adds the Tidewater participating medium, the view below every water.
 
 // WP3 ports kept whole: named query slots and the spectrum controls are used
 // once the sea-state cvars land.
@@ -18,7 +18,7 @@ pub mod water_query;
 
 use super::{OceanGpu, OceanPvsTileMask, OCEAN_MAX_SURFACES, OCEAN_UNITS_PER_METER};
 use blue_water_gpu::{
-    original_surface::SurfaceCamera,
+    surface_inputs::SurfaceCamera,
     scene_copy::{SceneCopy, SceneCopyPipelines},
 };
 use bytemuck::{Pod, Zeroable};
@@ -28,6 +28,9 @@ use wgpu::util::DeviceExt;
 /// Highest crest above the mean plane at the default sea state (7 m/s wind
 /// sea plus the 1200 km swell), metres, with margin.
 pub const CREST_METRES: f32 = 4.0;
+/// The same for the sea the settings ask for: a random sea's highest crests are about 1.1
+/// times its significant height.
+pub fn crest_metres(ocean: &super::OceanSettings) -> f32 { (1.2 * ocean.waves.height).max(CREST_METRES) }
 // Frame.js:50-52, AppUI.js:83-84. UI colors are normalized linear RGB,
 // not baked radiance or gamma-encoded coefficients.
 const BASE_SCATTERING: [f64; 3] = [0.012, 0.018, 0.024];
@@ -125,8 +128,6 @@ pub struct TidewaterSettings {
     pub slicks: f32,
     /// r_tidewaterWindFoam: long lines of foam drawn by the wind. 0 off (TW_WIND_FOAM compiled out).
     pub wind_foam: f32,
-    /// r_tidewaterWindFoamAngle: degrees between those lines and the wind.
-    pub wind_foam_angle: f32,
     /// r_tidewaterSpray: amount of sea spray, drops and mist, 0 off (`wind_spray`).
     pub spray: f32,
     pub map_authoring: bool,
@@ -221,8 +222,6 @@ pub const AB_NO_LIGHTING: u16 = 1;
 pub const AB_NO_HORIZON: u16 = 2;
 pub const AB_NO_SEABED: u16 = 4;
 pub const AB_NO_WATERLINE: u16 = 8;
-/// The Tidewater ocean's air haze (`air_haze`).
-pub const AB_NO_HAZE: u16 = 128;
 pub const AB_NO_SNOW: u16 = 64;
 pub const AB_NO_LENS: u16 = 256;
 /// The 4 m caustics as upstream draws them, without the sort (`LightingResources::encode`).
@@ -242,8 +241,8 @@ pub const AB_SHORE_FULL_EXIT: u16 = 32768;
 
 impl Default for TidewaterSettings {
     fn default() -> Self {
-        Self { shore_break: true, shore_strength: 1.0, shore_full_sea: false, fetch: 120.0, whitecaps: 0.5, slicks: 0.3, wind_foam: 1.0, wind_foam_angle: 90.0, spray: 1.0, map_authoring: true, source_hints: true, ab: 0, lod_range_factor: 2.5, lod_wave_height: true,
-            water_color: DEFAULT_WATER_COLOR, shafts_strength: 0.5, murk: 1.0, depth_darkening: 1.0, shimmer: 1.0, shimmer_distance: 30.0, ponlai_reflection: false, ponlai_haze: false, ponlai_glint: false, snow_density: 1.0, snow_color: DEFAULT_SNOW_COLOR,
+        Self { shore_break: true, shore_strength: 1.0, shore_full_sea: false, fetch: 120.0, whitecaps: 0.5, slicks: 0.3, wind_foam: 1.0, spray: 1.0, map_authoring: true, source_hints: true, ab: 0, lod_range_factor: 2.5, lod_wave_height: true,
+            water_color: DEFAULT_WATER_COLOR, shafts_strength: 0.5, murk: 1.0, depth_darkening: 1.0, shimmer: 1.0, shimmer_distance: 30.0, ponlai_reflection: false, ponlai_haze: true, ponlai_glint: false, snow_density: 1.0, snow_color: DEFAULT_SNOW_COLOR,
             dive_lamp: 1.0, dive_lamp_color: [1.0, 0.77, 0.58], dive_lamp_range: 8.0, dive_lamp_cone: 32.5, saber_light_range: 1.0, underwater_tonemap: 1.0, break_detail: 1, fft_rate: 48.0, frozen: 0.0, floe_scale: 3.0, ninja_wake_height: 4.0 }
     }
 }
@@ -337,7 +336,6 @@ impl TidewaterSettings {
         self.whitecaps = finite(self.whitecaps, d.whitecaps, 0.0, 1.0);
         self.slicks = finite(self.slicks, d.slicks, 0.0, 1.0);
         self.wind_foam = finite(self.wind_foam, d.wind_foam, 0.0, 2.0);
-        self.wind_foam_angle = finite(self.wind_foam_angle, d.wind_foam_angle, 0.0, 90.0);
         self.spray = finite(self.spray, d.spray, 0.0, 2.0);
         self.shore_strength = finite(self.shore_strength, d.shore_strength, 0.0, 3.0);
         self.lod_range_factor = finite(self.lod_range_factor, d.lod_range_factor, 1.0, 2.5);
@@ -362,9 +360,9 @@ impl TidewaterSettings {
         self
     }
 
-    pub(super) fn reference_waves() -> &'static super::BlueWaterWaves {
-        static REFERENCE: std::sync::OnceLock<super::BlueWaterWaves> = std::sync::OnceLock::new();
-        REFERENCE.get_or_init(super::BlueWaterWaves::default)
+    pub(super) fn reference_waves() -> &'static super::SeaWaves {
+        static REFERENCE: std::sync::OnceLock<super::SeaWaves> = std::sync::OnceLock::new();
+        REFERENCE.get_or_init(super::SeaWaves::default)
     }
 
     /// A shared height multiplier is an energy multiplier squared in the FFT.
@@ -379,8 +377,8 @@ impl TidewaterSettings {
 
     pub fn apply_conditions(o: &mut super::OceanSettings, index: usize) {
         let p = Self::CONDITIONS[index];
-        o.blue_water_waves.height = Self::height_for_swell(p.swell);
-        o.blue_water_waves.choppiness = Self::chop_for_shared(p.chop);
+        o.waves.height = Self::height_for_swell(p.swell);
+        o.waves.choppiness = Self::chop_for_shared(p.chop);
         o.tidewater.fetch = p.fetch;
         o.tidewater.whitecaps = p.whitecaps;
     }
@@ -389,8 +387,8 @@ impl TidewaterSettings {
         let close = |a: f32, b: f32| (a - b).abs() < 0.001;
         Self::CONDITIONS.iter().position(|p| {
             close(wind_mps, p.wind) && close(o.tidewater.fetch, p.fetch)
-                && close(o.blue_water_waves.height, Self::height_for_swell(p.swell))
-                && close(o.blue_water_waves.choppiness, Self::chop_for_shared(p.chop))
+                && close(o.waves.height, Self::height_for_swell(p.swell))
+                && close(o.waves.choppiness, Self::chop_for_shared(p.chop))
                 && close(o.tidewater.whitecaps, p.whitecaps)
         }).unwrap_or(usize::MAX)
     }
@@ -418,12 +416,12 @@ impl TidewaterSettings {
     fn resolved(&self, ocean: &super::OceanSettings) -> ResolvedTidewaterSettings {
         let reference = Self::reference_waves();
         let wind = Self::local_wind(ocean.wind);
-        // Same JKA-to-renderer heading conversion as hybrid_swell_uniform and
+        // Same JKA-to-renderer heading conversion as the seas of jaPRO maps and
         // the shared render wind: renderer Z is negative JKA Y.
         let mut wind_dir = (-ocean.wind.direction).rem_euclid(360.0);
-        let mut swell_dir = (-ocean.blue_water_waves.direction).rem_euclid(360.0);
-        let mut chop = (0.9 * ocean.blue_water_waves.choppiness / reference.choppiness.max(0.001)).clamp(0.0, 1.6);
-        let height_ratio = f64::from(ocean.blue_water_waves.height) / f64::from(reference.height.max(0.001));
+        let mut swell_dir = (-ocean.waves.direction).rem_euclid(360.0);
+        let mut chop = (0.9 * ocean.waves.choppiness / reference.choppiness.max(0.001)).clamp(0.0, 1.6);
+        let height_ratio = f64::from(ocean.waves.height) / f64::from(reference.height.max(0.001));
         let mut energy = height_ratio.powi(2).clamp(0.0, 2.0 / 0.48);
         let mut whitecaps = self.whitecaps;
         if let Some(authored) = ocean.tidewater_authored.filter(|_| self.map_authoring) {
@@ -649,8 +647,7 @@ fn wind_foam(settings: &TidewaterSettings, wind: f32, wind_dir: [f32; 2]) -> [f3
         t * t * (3.0 - 2.0 * t)
     };
     let cover = if settings.frozen > 0.0 { 0.0 } else { settings.wind_foam * (0.025 * ease(4.0, 10.0) + 0.03 * ease(9.0, 22.0)) };
-    let (sin, cos) = settings.wind_foam_angle.to_radians().sin_cos();
-    [cover, wind_dir[0] * cos - wind_dir[1] * sin, wind_dir[0] * sin + wind_dir[1] * cos]
+    [cover, wind_dir[0], wind_dir[1]]
 }
 
 /// `Draw` (group 2), 160 bytes. The water vertex writes its own world position,
@@ -1162,8 +1159,10 @@ const WV_ROOM: u16 = 512;
 const WV_MARCH: u16 = 1024;
 /// TW_WIND_FOAM: r_tidewaterWindFoam's lines, with wind enough for them.
 const WV_WINDFOAM: u16 = 2048;
+/// TW_SAILING: a jaPRO map's sea (`spectrum::Sailing`).
+const WV_SAILING: u16 = 4096;
 /// Every bit: `Pipelines.water` itself.
-const WV_ALL: u16 = 4095;
+const WV_ALL: u16 = 8191;
 /// Camera height over the waves (m) above which a pool drops WV_BELOW. The shader can only
 /// take the underside within 1.5 m of the surface; the rest covers the query readback's delay.
 const BELOW_REACH_M: f32 = 3.0;
@@ -1202,6 +1201,7 @@ fn build_water_variant(
         ("TW_SSR_MIRROR".to_owned(), if bits & WV_MARCH != 0 { "0" } else { "1" }.to_owned()),
         ("TW_SLICKS".to_owned(), flag(WV_SLICKS)),
         ("TW_WIND_FOAM".to_owned(), flag(WV_WINDFOAM)),
+        ("TW_SAILING".to_owned(), flag(WV_SAILING)),
         ("TW_FROM_BELOW".to_owned(), flag(WV_BELOW)),
         ("TW_SEABED".to_owned(), flag(WV_SEABED)),
         ("TW_ROOM_LIGHT".to_owned(), flag(WV_ROOM)),
@@ -1615,6 +1615,9 @@ struct Resources {
     no_shore: shorebreak::Field,
     lighting: Option<LightingResources>,
     ocean: wgpu::Buffer,
+    /// `spectrum::Sailing::buffers` go here after the spectrum is built.
+    h0: wgpu::Buffer,
+    wave: wgpu::Buffer,
     sea_detail: wgpu::Buffer,
     query_inputs: wgpu::Buffer,
     sim_frame: wgpu::Buffer,
@@ -1758,7 +1761,7 @@ impl Resources {
         let draw_group = group(device, "Tidewater draw", &p.draw_layout, &[b(&draw), V(&no_shore.view)]);
         let (positions, indices) = grid_buffers(device, cdlod);
         Self {
-            no_shore, lighting, ocean, sea_detail, query_inputs, sim_frame, sim_group0, fft_frames, fft_groups, samplers, displacement, derivatives, foam,
+            no_shore, lighting, ocean, h0, wave, sea_detail, query_inputs, sim_frame, sim_group0, fft_frames, fft_groups, samplers, displacement, derivatives, foam,
             sea_noise, wind_foam: blue_water_gpu::foam_texture::FoamMap::upload(device, queue, &p.wind_foam).view,
             surface, cdlod: cdlod_params, query_results, init_group, conjugate_group,
             copy_group, rows_group, columns_group, mips_a_groups, mips_b_groups, foam_group, query_group,
@@ -1823,6 +1826,9 @@ pub(super) struct TidewaterRenderer {
     pipelines: Pipelines,
     res: Resources,
     fft: spectrum::OceanFft,
+    /// The map sea drawn (`set_sailing_sea`), and its waves until the FFT has them.
+    sailing: Option<std::sync::Arc<jka_movement::SailingSea>>,
+    sailing_upload: Option<[wgpu::Buffer; 2]>,
     last_controls: Option<ResolvedTidewaterSettings>,
     wind_dir: [f32; 2],
     wind_speed: f32,
@@ -1909,6 +1915,25 @@ fn frustum_planes(view_projection: [[f32; 4]; 4]) -> [DVec4; 6] {
 }
 
 impl TidewaterRenderer {
+    /// The jaPRO map sea to draw, or None for Tidewater's own.
+    fn set_sailing_sea(&mut self, device: &wgpu::Device, sea: Option<&std::sync::Arc<jka_movement::SailingSea>>) {
+        let same = match (&self.sailing, sea) {
+            (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        if same { return; }
+        self.sailing = sea.cloned();
+        let sailing = sea.map(|sea| spectrum::Sailing::new(sea));
+        self.sailing_upload = None;
+        if let (Some(sea), Some(sailing)) = (sea, &sailing) {
+            self.sailing_upload = Some(sailing.buffers(&sea.waves).map(|data| device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("Tidewater sailing waves"), contents: bytemuck::cast_slice(&data), usage: wgpu::BufferUsages::COPY_SRC,
+            })));
+        }
+        self.fft.set_sailing(sailing);
+    }
+
     fn new(device: &wgpu::Device, queue: &wgpu::Queue, pipelines: Pipelines, key: (u32, u32, u32, wgpu::TextureFormat)) -> Self {
         let cdlod = cdlod::Cdlod::new(cdlod::CdlodConfig::ocean());
         let res = Resources::new(device, queue, &pipelines, &cdlod);
@@ -1939,7 +1964,7 @@ impl TidewaterRenderer {
             water_variants: (0..=WV_ALL).map(|_| None).collect(),
             water_variant_failed: vec![false; usize::from(WV_ALL) + 1],
             water_variant_missing: None,
-            water_globals: WV_ALL & !(WV_SHORE | WV_CLIP | WV_FROZEN | WV_WAKE | WV_ROOM | WV_MARCH),
+            water_globals: WV_ALL & !(WV_SHORE | WV_CLIP | WV_FROZEN | WV_WAKE | WV_ROOM | WV_MARCH | WV_SAILING),
             room_revision: 0,
             fft_pending: 0.0,
             fft_lead: 0.0,
@@ -1953,6 +1978,8 @@ impl TidewaterRenderer {
             pipelines,
             res,
             fft: spectrum::OceanFft::new(spectrum::OceanOptions::default()),
+            sailing: None,
+            sailing_upload: None,
             last_controls: None,
             wind_dir: Frame::defaults().wind_dir,
             wind_speed: Frame::defaults().wind_speed,
@@ -2037,8 +2064,9 @@ impl TidewaterRenderer {
     /// (`ocean_phases_due`), so each frame carries part of the work. The field
     /// is computed for its expected publish time, and foam decays over the
     /// time between fields (its own frame dt).
+    /// `clock`: the server's seconds, which a sailing map's waves follow.
     fn simulate(&mut self, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, dt: f32, controls: ResolvedTidewaterSettings,
-        tw: &TidewaterSettings) {
+        tw: &TidewaterSettings, clock: f64) {
         self.apply_controls(queue, controls);
         self.wind_foam = wind_foam(tw, self.wind_speed, self.wind_dir);
         let rate = tw.fft_rate;
@@ -2059,7 +2087,7 @@ impl TidewaterRenderer {
         let spread = period > 0.0;
         self.fft_pending += dt;
         let finish = self.fft_phase.as_ref().is_some_and(|&(start, _, _)|
-            !spread || super::ocean_phases_due(self.time, start, period, 2) >= 2);
+            !spread || ocean_phases_due(self.time, start, period, 2) >= 2);
         let finishing = if finish { self.fft_phase.take().map(|(_, d, parity)| (d, parity)) } else { None };
         let begin = self.fft_phase.is_none() && (!self.fft_primed || self.fft_pending >= period);
         let started = if begin {
@@ -2069,6 +2097,11 @@ impl TidewaterRenderer {
             self.fft_lead = lead;
             self.fft_primed = true;
             self.fft_parity ^= 1;
+            if let Some(sailing) = &mut self.fft.params.sailing {
+                // The physics waves are a function of the server's time, not of this one's steps.
+                self.fft.params.time = (clock + f64::from(lead)).rem_euclid(spectrum::SAILING_FOLD_SECONDS) - f64::from(advance);
+                sailing.set_phase(clock);
+            }
             let ocean = self.fft.update(f64::from(advance));
             // Init kernels read no time: one upload serves both (no range is
             // rewritten between dispatches of one submission).
@@ -2079,6 +2112,10 @@ impl TidewaterRenderer {
             queue.write_buffer(&self.res.fft_frames[self.fft_parity], 0, bytemuck::bytes_of(&fft_frame));
             Some(ocean)
         } else { None };
+
+        if let Some(sailing) = &self.fft.params.sailing {
+            queue.write_buffer(&self.res.ocean, spectrum::SAILING_PHASE_OFFSET, &(sailing.swell_phase(clock) as f32).to_le_bytes());
+        }
 
         let published = finishing.is_some() || (started.is_some() && !spread);
         self.fft_published = (self.fft_published.0 + u64::from(published), published);
@@ -2122,6 +2159,16 @@ impl TidewaterRenderer {
             }
             if let Some(ocean) = &started {
                 for d in ocean.init.iter().flat_map(|(_, d)| d.iter()) { run(&mut pass, d); }
+                if let Some([h0, wave]) = self.sailing_upload.as_ref().filter(|_| ocean.init.is_some()) {
+                    // The init left the map sea's cascades empty.
+                    drop(pass);
+                    encoder.copy_buffer_to_buffer(h0, 0, &r.h0, 0, h0.size());
+                    encoder.copy_buffer_to_buffer(wave, 0, &r.wave, 0, wave.size());
+                    pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("Tidewater ocean FFT"), timestamp_writes: None,
+                    });
+                    pass.set_bind_group(0, &r.fft_groups[parity], &[]);
+                }
                 run(&mut pass, &ocean.dispatches[0]);
                 if spread {
                     self.fft_phase = Some((self.time, ocean.dispatches, parity));
@@ -2377,7 +2424,7 @@ impl OceanGpu {
     }
 
     /// Ask a worker for the promoted water's pipelines for a scene target.
-    /// `ensure_original_surface` finds them by their job key once that target is live.
+    /// `ensure_native_surface` finds them by their job key once that target is live.
     pub fn request_pipelines(
         &self, jobs: &mut crate::pipeline_jobs::PipelineJobManager, device: &wgpu::Device, queue: &wgpu::Queue,
         target: (u32, u32, u32, wgpu::TextureFormat),
@@ -2385,7 +2432,7 @@ impl OceanGpu {
         let (_, _, samples, format) = target;
         let config = (samples, format);
         match self.settings.backend {
-            2 => self.request_original_surface(jobs, device, queue, target),
+            2 => self.request_ninja(jobs, device, queue, target),
             3 => self.request_lakes(jobs, device, queue, config),
             4 if !self.tidewater_ready(config) && self.tidewater_failed != Some(config) => {
                 let key = crate::pipeline_jobs::PipelineJobKey::new(JOB_FAMILY, 0, crate::pipeline_jobs::hash_config(&config));
@@ -2424,7 +2471,8 @@ impl OceanGpu {
             | if self.settings.tidewater.slicks > 0.0 { WV_SLICKS } else { 0 }
             | if r.wind_foam[0] > 0.0 { WV_WINDFOAM } else { 0 }
             | if self.settings.tidewater.ab & AB_NO_SEABED == 0 { WV_SEABED } else { 0 }
-            | if self.room_lights.active() { WV_ROOM } else { 0 };
+            | if self.room_lights.active() { WV_ROOM } else { 0 }
+            | if r.fft.params.sailing.is_some() { WV_SAILING } else { 0 };
         let mut wanted = [false; WV_ALL as usize + 1];
         for (index, slot) in r.slots.iter().enumerate() {
             let Some(slot) = slot.as_ref().filter(|s| s.ready && s.count > 0) else { continue };
@@ -2474,12 +2522,13 @@ impl OceanGpu {
         }
     }
 
-    pub(super) fn simulate_tidewater(&mut self, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, dt: f32) {
+    pub(super) fn simulate_tidewater(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, dt: f32) {
         if let Some(r) = self.tidewater.as_mut() {
             if let Some(lighting) = r.res.lighting.as_mut() { lighting.invalidate(queue); }
             let controls = self.settings.tidewater.resolved(&self.settings);
             r.effects.trim(self.settings.tidewater.ab);
-            r.simulate(queue, encoder, dt, controls, &self.settings.tidewater);
+            r.set_sailing_sea(device, self.sailing_sea.as_ref());
+            r.simulate(queue, encoder, dt, controls, &self.settings.tidewater, f64::from(self.elapsed));
         }
     }
 
@@ -2683,9 +2732,9 @@ impl OceanGpu {
                     previous: None,
                 });
             }
-            let jittered = super::original_surface::surface_camera(
+            let jittered = super::native_surface::surface_camera(
                 camera, surface.plane_height, key.0, key.1, jitter, seconds, dt, frame);
-            let still = super::original_surface::surface_camera(
+            let still = super::native_surface::surface_camera(
                 camera, surface.plane_height, key.0, key.1, [0.0; 2], seconds, dt, frame);
             let position = [still.position_time[0], still.position_time[1], still.position_time[2]];
             let mut f = r.frame_with_controls();
@@ -3047,13 +3096,13 @@ impl OceanGpu {
             *state=Staging::Copied(ticket,[at.x,at.z],elapsed);
         }
         // Underwater.update: the lens of the camera's pool.
-        let still = super::original_surface::surface_camera(camera, plane, key.0, key.1, [0.0; 2], seconds, dt, frame);
+        let still = super::native_surface::surface_camera(camera, plane, key.0, key.1, [0.0; 2], seconds, dt, frame);
         let position = [still.position_time[0], still.position_time[1], still.position_time[2]];
         // Waves can show their underside to an eye a little above the plane, and their top to one below it.
         use blue_water_gpu::under_mirror::{TOP_SIDE, UNDERSIDE};
         let sides = if reflections.underside() && reflections.mode != super::WaterReflections::MAP && position[1] < POST_REACH_M { UNDERSIDE } else { 0 }
             | if half_res_ssr && position[1] > -POST_REACH_M { TOP_SIDE } else { 0 };
-        let mirror = super::original_surface::surface_camera(camera, plane, key.0, key.1, jitter, seconds, dt, frame);
+        let mirror = super::native_surface::surface_camera(camera, plane, key.0, key.1, jitter, seconds, dt, frame);
         if let Some(target) = r.scene.mirror.as_mut() { target.prepare(device, queue, Some(&mirror), sides, super::planar_underside(planar, plane, position[1])); }
         let p = still.projection;
         let cam_h = r.eye_sample.map(|(height, ..)| position[1] - height);
@@ -3127,7 +3176,7 @@ impl OceanGpu {
         self.promoted_surfaces.iter().fold(base, |depth, pool| {
             let colors = pool_colors(&self.settings, &pool.descriptor);
             let medium = optical_coefficients(clarity(&self.settings), colors.water, colors.scattering);
-            depth.max(super::tidewater_cull_depth(least_extinction(medium)))
+            depth.max(super::tidewater_cull_depth(least_extinction(medium), crest_metres(&self.settings)))
         })
     }
 
@@ -3224,7 +3273,7 @@ impl OceanGpu {
     pub(super) fn tidewater_eye_sample(&self, slot: usize) -> Option<super::eye_wave::EyeWaveSample> {
         let (height, eye_xz, time) = self.tidewater.as_ref()?.eye_sample?;
         let offset = height * OCEAN_UNITS_PER_METER;
-        Some(super::eye_wave::EyeWaveSample { slot, adapter: offset, naive: offset, native: Some(offset), eye_xz, time })
+        Some(super::eye_wave::EyeWaveSample { slot, height: offset, eye_xz, time })
     }
 
     pub(super) fn tidewater_fishing_sample(&self,q:super::FishingWaveRequest,slot:usize)->Option<super::FishingWaveSample>{
@@ -3392,4 +3441,13 @@ impl OceanGpu {
         }
         true
     }
+}
+
+/// Number of phases that should have been issued by `now`. The first phase
+/// starts immediately; the rest are paced across one simulation tick.
+/// Slower render FPS can require multiple passes in one frame to keep up.
+fn ocean_phases_due(now: f32, start: f32, period: f32, count: usize) -> usize {
+    if period <= 0.0 { return count; } // 0 UPS means unthrottled simulation
+    let fraction = ((now - start).max(0.0) / period).min(1.0);
+    (1 + (fraction * count as f32).floor() as usize).min(count)
 }

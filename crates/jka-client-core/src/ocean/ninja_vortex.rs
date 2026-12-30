@@ -64,17 +64,17 @@ fn upload_mesh(device: &wgpu::Device, bytes: &[u8]) -> Result<Mesh, String> {
     })
 }
 
-/// The funnel pipeline over one Ninja host (groups 0-4 the host surface's, 5 the funnel's).
+/// The funnel pipeline over one Ninja host (groups 0-3 the host surface's, 4 the funnel's).
 pub struct Pipeline {
     pipeline: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
 }
 
 impl Pipeline {
-    pub fn new(device: &wgpu::Device, surface_groups: &[wgpu::BindGroupLayout; 5], coast: bool,
+    pub fn new(device: &wgpu::Device, surface_groups: &[wgpu::BindGroupLayout; 4], coast: bool,
         (format, samples, steps, ssr): (wgpu::TextureFormat, u32, u32, bool)) -> Result<Self, String> {
-        if device.limits().max_bind_groups < 6 {
-            return Err("needs six render bind groups".into());
+        if device.limits().max_bind_groups < 5 {
+            return Err("needs five render bind groups".into());
         }
         let vortex = jka_ninja::vortex_material_wgsl().ok_or("Fluid Ninja private provider not included")?;
         let slw = jka_water::river::slw::SHADER;
@@ -92,10 +92,10 @@ impl Pipeline {
             label: Some("Ninja vortex funnel"),
             entries: &[uniform(0, both), texture(1, both), texture(2, both), texture(3, both), texture(4, both), sampler(5, both)],
         });
-        let [g0, g1, g2, g3, g4] = surface_groups;
+        let [g0, g1, g2, g3] = surface_groups;
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("Ninja vortex funnel"),
-            bind_group_layouts: &[Some(g0), Some(g1), Some(g2), Some(g3), Some(g4), Some(&layout)],
+            bind_group_layouts: &[Some(g0), Some(g1), Some(g2), Some(g3), Some(&layout)],
             immediate_size: 0,
         });
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -256,16 +256,16 @@ impl State {
         for pool in self.pools.iter_mut().flatten() { pool.instances = 0; }
     }
 
-    /// Draw pool `index`'s funnels; the caller has bound groups 0-3 of the pool's surface,
-    /// `host` is its Ninja material group (4).
+    /// Draw pool `index`'s funnels; the caller has bound groups 0-2 of the pool's surface,
+    /// `host` is its Ninja material group (3).
     pub fn draw<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, pipeline: &'a Pipeline, host: &'a wgpu::BindGroup,
         index: usize) -> bool {
         let Some((_, mesh)) = self.assets.as_ref() else { return false; };
         let Some(pool) = self.pools[index].as_ref().filter(|pool| pool.instances > 0) else { return false; };
         let Some((_, group)) = pool.group.as_ref() else { return false; };
         pass.set_pipeline(&pipeline.pipeline);
-        pass.set_bind_group(4, host, &[]);
-        pass.set_bind_group(5, group, &[]);
+        pass.set_bind_group(3, host, &[]);
+        pass.set_bind_group(4, group, &[]);
         pass.set_vertex_buffer(0, mesh.vertices.slice(..));
         pass.set_index_buffer(mesh.indices.slice(..), mesh.format);
         pass.draw_indexed(0..mesh.count, 0, 0..pool.instances);

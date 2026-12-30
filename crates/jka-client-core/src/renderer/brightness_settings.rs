@@ -157,7 +157,7 @@ impl Renderer {
     pub(super) fn set_gamma_method(&mut self, method: crate::gamma::GammaMethod) {
         if method == crate::gamma::GammaMethod::Baked && self.dynamic_model_renderer.textures.values().any(|t| t._image.is_shared()) {
             self.dynamic_model_renderer.textures.clear();
-            self.dynamic_model_renderer.frame_texture_keys.clear();
+            self.dynamic_model_renderer.texture_keys.clear();
             self.dynamic_model_renderer.model_bundles.clear();
         }
         self.gamma_method = method;

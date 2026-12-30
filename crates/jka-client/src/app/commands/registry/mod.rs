@@ -487,7 +487,7 @@ mod tests {
         for (name, valid, invalid) in [
             ("r_tidewaterShimmer", "2", "inf"),
             ("r_tidewaterSourceHints", "off", "maybe"),
-            ("r_blueWaterSSRSteps", "32", "999999"),
+            ("r_ninjaOceanPreset", "0", "999999"),
         ] {
             let def = cvar_definition(name).expect("scalar declaration");
             let parsed = def.runtime.parse(valid).expect("valid cvar input");

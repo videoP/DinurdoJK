@@ -178,7 +178,10 @@ void main( uint3 lid : SV_GroupThreadID, uint3 wid : SV_GroupID ) {
 		GroupMemoryBarrierWithGroupSync();
 	}
 
-	let lambda = ocean.choppiness;
+	// DinurdoJK: a sailing map's wave tiles keep the choppiness physics uses; foam keeps Tidewater's.
+	let sailingTile = ocean.sailing.x > 0.5 && c < 2u;
+	let lambda = sailingTile ? ocean.sailing.z : ocean.choppiness;
+	let foamLambda = ocean.choppiness;
 	for ( var e = 0u; e < 2u; e++ ) {
 		let y = t + e * FFT_HALF;
 		let idx = base + y * 256u + col;
@@ -189,9 +192,9 @@ void main( uint3 lid : SV_GroupThreadID, uint3 wid : SV_GroupID ) {
 		let Dx = A.x; let Dz = A.y; let Dy = A.z; let Dxz = A.w;
 		let Dyx = B.x; let Dyz = B.y; let Dxx = B.z; let Dzz = B.w;
 
-		let jxx = lambda * Dxx + 1.0;
-		let jzz = lambda * Dzz + 1.0;
-		let jxz = lambda * Dxz;
+		let jxx = foamLambda * Dxx + 1.0;
+		let jzz = foamLambda * Dzz + 1.0;
+		let jxz = foamLambda * Dxz;
 		let J = jxx * jzz - jxz * jxz;
 
 		// Persistent foam: generated where the surface compresses (J < bias),

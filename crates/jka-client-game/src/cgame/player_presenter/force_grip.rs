@@ -36,7 +36,7 @@ fn make_two_sided(surface: &mut DynamicModelSurface) {
     surface.indices = Arc::new(indices);
     if let Some(skin) = &mut surface.ghoul2_gpu {
         skin.indices = Arc::clone(&surface.indices);
-        skin.mesh_key = Arc::from(format!("{}#twosided", skin.mesh_key));
+        skin.mesh_key = crate::renderer::MeshKey::new(format!("{}#twosided", skin.mesh_key));
     }
 }
 

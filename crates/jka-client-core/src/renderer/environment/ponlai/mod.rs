@@ -10,7 +10,7 @@ pub mod haze_gpu;
 pub mod generation;
 pub mod day_cycle;
 pub mod weather;
-pub mod exposure_keys;
+pub mod day_curve;
 pub mod display_state;
 pub mod display_gpu;
 pub mod display_finish;

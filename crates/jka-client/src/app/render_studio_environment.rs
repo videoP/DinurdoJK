@@ -54,7 +54,7 @@ fn toward_sun(v: &VideoSettings) -> [f32; 3] {
 }
 
 pub(super) fn read(v: &VideoSettings, p: P) -> f32 {
-    let waves = &v.ocean_settings.blue_water_waves;
+    let waves = &v.ocean_settings.waves;
     match p {
         P::Sun => v.sun_lighting,
         P::Ambient => v.relight_ambient,
@@ -97,12 +97,10 @@ pub(super) fn read(v: &VideoSettings, p: P) -> f32 {
         P::Scatter => v.puddle_scatter,
         P::Snow => v.snow_flake_density,
         P::WindVisuals => v.wind_visuals,
-        P::Spectrum => v.ocean_settings.blue_water_waves.wind_speed,
         P::RainGrade => v.rain_grade,
         P::Height => waves.height,
         P::Chop => waves.choppiness,
         P::Direction => waves.direction,
-        P::Length => waves.wavelength,
         P::Foam => v.ocean_settings.foam_gain,
         P::Fog => v.fog_strength,
         P::EV => v.color_grade.exposure_ev,
@@ -276,12 +274,10 @@ impl App {
         v.fog_color = d.fog_color;
         v.footprints = d.footprints;
         // Ocean: the wave look only; quality stays in the profile.
-        let (waves, default_waves) = (&mut v.ocean_settings.blue_water_waves, &d.ocean_settings.blue_water_waves);
+        let (waves, default_waves) = (&mut v.ocean_settings.waves, &d.ocean_settings.waves);
         waves.height = default_waves.height;
         waves.direction = default_waves.direction;
-        waves.wavelength = default_waves.wavelength;
         waves.choppiness = default_waves.choppiness;
-        waves.wind_speed = default_waves.wind_speed;
         v.ocean_settings.foam_gain = d.ocean_settings.foam_gain;
         // Color grade.
         v.color_grade = d.color_grade;
@@ -444,12 +440,10 @@ impl App {
                     P::Scatter => v.puddle_scatter = x,
                     P::Snow => v.snow_flake_density = x,
                     P::WindVisuals => v.wind_visuals = x,
-                    P::Spectrum => v.ocean_settings.blue_water_waves.wind_speed = x,
                     P::RainGrade => v.rain_grade = x,
-                    P::Height => v.ocean_settings.blue_water_waves.height = x,
-                    P::Chop => v.ocean_settings.blue_water_waves.choppiness = x,
-                    P::Direction => v.ocean_settings.blue_water_waves.direction = x,
-                    P::Length => v.ocean_settings.blue_water_waves.wavelength = x,
+                    P::Height => v.ocean_settings.waves.height = x,
+                    P::Chop => v.ocean_settings.waves.choppiness = x,
+                    P::Direction => v.ocean_settings.waves.direction = x,
                     P::Foam => v.ocean_settings.foam_gain = x,
                     P::Fog => {
                         v.fog_strength = x;

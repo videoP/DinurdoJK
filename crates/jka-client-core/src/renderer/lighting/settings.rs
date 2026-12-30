@@ -221,10 +221,10 @@ impl Renderer {
         }
     }
 
-    /// r_waterCaustics for the beds of stock water, lakes and rivers. Tidewater's receivers have it in their own
-    /// caustics, Hybrid has Blue Water's.
+    /// r_waterCaustics for the beds of every water but Tidewater's, whose receivers have it in their own
+    /// caustics.
     pub(in crate::renderer) fn shared_bed_caustics(&self) -> f32 {
-        if self.ocean_enabled && matches!(self.ocean_settings.backend, 2 | 4) { 0.0 } else { self.ocean_settings.caustics }
+        if self.ocean_enabled && self.ocean_settings.backend == 4 { 0.0 } else { self.ocean_settings.caustics }
     }
 
     /// The map water's light compiled into the world shaders (water_caustics.slang):

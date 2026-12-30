@@ -56,15 +56,7 @@ pub(in crate::app) const OPTIMIZATION_CVARS: &[(&str, &str, &str)] = &[
     ("r_rainOpaqueDepth", "0", "0"),
     ("r_rainStaticDepth", "0", "0"),
     ("r_rainWaterField", "0", "0"),
-    ("r_oceanOpticsCull", "1", "0"),
     ("r_oceanSurfacePixels", "1", "1"),
-    ("r_blueWaterMeshSegments", "64", "128"),
-    ("r_blueWaterMeshLevels", "6", "9"),
-    ("r_oceanScreenLodPixels", "0", "0"),
-    ("r_oceanPixelDetail", "0", "0"),
-    ("r_blueWaterSSRSteps", "16", "16"),
-    ("r_blueWaterBoundaryMode", "3", "0"),
-    ("r_blueWaterAdapter", "1", "1"),
 ];
 
 /// Bool spellings differ between cvar getters ("1", "true", "on"); fold them so

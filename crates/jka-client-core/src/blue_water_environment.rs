@@ -23,14 +23,11 @@ pub struct Settings {
     pub ponlai_night_tint_strength: f32,
     /// Apparent size of the sun's and the moon's discs on the dome (1 upstream). Appearance only.
     pub sun_size: f32,
-    /// r_ponlaiSunsetHazeAB bits: 1 the experimental low-sun haze/disc balance (sky-dome shader),
-    /// 2 the low-sun exposure hold (frozen_request.rs). Approved solar fixes are always enabled.
-    pub ponlai_sunset_haze_ab: u8,
     /// r_ponlaiMapGrade: the light on the map and models takes Ponlai's display grade, as it shows on
     /// an average grey surface, by this much (0 off, 1 full; renderer ponlai/map_grade.rs).
     pub ponlai_map_grade: f32,
-    /// Upstream's manual exposure offset (Exposure.ts GUI `offset`), stops, added to the metered EV
-    /// and to both bounds of its window. Scales the Ponlai sky (and what reads its EV), not the map.
+    /// r_ponlaiExposure: stops over the sky's fixed curve (ponlai/day_curve.rs), for the sky, the sea and the
+    /// sunlight and skylight on a relit map.
     pub ponlai_exposure: f32,
     /// r_ponlaiSunMirage: how strongly the air near the horizon distorts the low sun's disc (0 off).
     /// Display only (bsp_display.slang `mirage_direction`): never recaptures the sky.
@@ -41,7 +38,8 @@ pub struct Settings {
     /// Indexed by PONLAI_WEATHERS.
     pub ponlai_cloud_cover: [f32; 7],
     pub ponlai_day_fog: bool,
-    pub ponlai_sea_fog: bool,
+    /// r_rollingFog: fog that rolls in from the ocean, under any sky.
+    pub rolling_fog: bool,
     pub ponlai_tune: PonlaiTune,
 }
 /// Seven independent cloud profiles. Haze follows the four upstream sky blend rows. Defaults are
@@ -93,14 +91,11 @@ impl Default for PonlaiTune {
 pub const PONLAI_DECKED: [usize; 2] = [2, 3];
 /// Upstream Weather.ts endpoint coverage, matching the native weather port.
 pub const PONLAI_COVERAGE: [f32; 7] = [0.0, 0.32, 0.67, 0.94, 1.0, 1.0, 0.75];
-pub const PONLAI_WEATHERS: [&str; 7] = ["Clear", "Fair", "Cloudy", "Overcast", "Rain", "Storm", "Fog"];
-/// Cloudy to Storm: conditions that are mostly their clouds.
-pub const PONLAI_CLOUDY: std::ops::RangeInclusive<u8> = 2..=5;
-/// The condition the Ponlai sky and light show: with clouds off the cloudy ones read Clear, so the
-/// light always matches the sky. The selection itself is kept.
+pub const PONLAI_WEATHERS: [&str; 7] = ["Sparse", "Fair", "Cloudy", "Overcast", "Rain", "Storm", "Fog"];
+/// The weather the Ponlai sky and light show. The menu's Clear is clouds off (r_clouds 0): upstream's
+/// clear weather without its cirrus, whichever weather is kept for when clouds return.
 pub fn effective_ponlai_weather(weather: u8, clouds_off: bool) -> u8 {
-    let weather = weather.min(6);
-    if clouds_off && PONLAI_CLOUDY.contains(&weather) { 0 } else { weather }
+    if clouds_off { 0 } else { weather.min(6) }
 }
 impl PonlaiTune {
     pub fn draw_distance_km(&self) -> [f32; 7] { self.far_fade.map(|f| (250.0 - 205.0 * f.clamp(0.0, 1.0)).min(200.0)) }
@@ -148,7 +143,6 @@ impl Default for Settings {
             ponlai_night_tint: Self::PONLAI_NIGHT_TINT,
             ponlai_night_tint_strength: 1.0,
             sun_size: 1.0,
-            ponlai_sunset_haze_ab: 0,
             ponlai_map_grade: 1.0,
             ponlai_exposure: 0.0,
             ponlai_sun_mirage: 1.0,
@@ -156,7 +150,7 @@ impl Default for Settings {
             ponlai_weather: 1,
             ponlai_cloud_cover: PONLAI_COVERAGE,
             ponlai_day_fog: false,
-            ponlai_sea_fog: false,
+            rolling_fog: false,
             ponlai_tune: PonlaiTune::default(),
         }
     }

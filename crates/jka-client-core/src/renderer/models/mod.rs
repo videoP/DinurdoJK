@@ -21,3 +21,5 @@ pub mod legacy_blend;
 pub use jka_client_core::renderer::native;
 pub mod static_impostors;
 pub mod static_props;
+pub mod texture_keys;
+pub mod slots;

@@ -660,6 +660,7 @@ impl App {
             }
             if !was_active {
                 self.live_buttons.insert(plus_verb.clone());
+                crate::audio::latency::note_press();
                 // IN_KeyDown wasPressed: a tap shorter than a frame still fires.
                 self.live_input.note_pressed(&plus_verb);
                 self.live_input.note_movement_button_press(&plus_verb);

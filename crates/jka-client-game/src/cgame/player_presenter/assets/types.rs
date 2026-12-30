@@ -8,11 +8,11 @@ use crate::cgame::player_presenter::{
 pub(in crate::cgame::player_presenter) struct Ghoul2GpuMeshSource {
     pub(in crate::cgame::player_presenter) ao_groups: std::sync::OnceLock<Arc<Vec<crate::renderer::GlmAoGroup>>>,
     /// Original GLM geometry key/topology used whenever jiggle is off.
-    pub(in crate::cgame::player_presenter) base_key: Arc<str>,
+    pub(in crate::cgame::player_presenter) base_key: crate::renderer::MeshKey,
     pub(in crate::cgame::player_presenter) base_vertices: Arc<Vec<Ghoul2GpuVertex>>,
     pub(in crate::cgame::player_presenter) cpu_indices: Arc<Vec<u32>>,
     /// GPU topology for this authored LOD: two, one, or no local promotion passes.
-    pub(in crate::cgame::player_presenter) key: Arc<str>,
+    pub(in crate::cgame::player_presenter) key: crate::renderer::MeshKey,
     pub(in crate::cgame::player_presenter) vertices: Arc<Vec<Ghoul2GpuVertex>>,
     pub(in crate::cgame::player_presenter) indices: Arc<Vec<u32>>,
     /// The breast or glute size reshaped this surface: `vertices` is the smoother

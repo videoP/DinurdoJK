@@ -1,4 +1,5 @@
-//! WGPU port/adaptation of 2Retr0/GodotOceanWaves.
+//! The map's promoted water: its bodies, settings and the renderer that draws them.
+//! The clipmap layout is adapted from 2Retr0/GodotOceanWaves.
 //! GodotOceanWaves is MIT licensed:
 //! Copyright (c) 2024 Ethan Truong
 //! Permission is hereby granted, free of charge, to any person obtaining a copy of this
@@ -22,22 +23,12 @@ pub mod interaction;
 pub mod surfaces;
 pub mod reef;
 pub mod bathymetry;
-pub mod blue_water;
-pub use blue_water::{set_update_spread, update_spread};
-
-pub mod blue_wake;
-pub use blue_wake::{ShipClass, StrikeKind, WakeCommand};
 pub mod eye_wave;
-pub mod native_waves;
-pub mod native_optics;
-pub use native_optics::BlueWaterOptics;
-pub use native_waves::BlueWaterWaves;
-pub mod original_surface;
-pub use original_surface::near_plane_reach;
+pub mod native_surface;
+pub use native_surface::near_plane_reach;
+mod ninja_surface;
 pub mod ninja_ocean;
 pub mod ninja_coast;
-pub mod ninja_coast_adaptive;
-pub mod ninja_coast_wave_clipmap;
 pub mod ninja_coast_whitewater;
 pub mod ninja_coast_dump;
 pub mod ninja_vortex;
@@ -45,12 +36,12 @@ pub mod water_medium;
 pub mod lens_drain;
 pub use ninja_ocean::{Assets as NinjaOceanAssets, Authority as NinjaOceanAuthority};
 pub use ninja_vortex::Assets as NinjaVortexAssets;
-pub mod upstream_coast;
+pub mod coast_bed;
 pub mod lake_noise;
 mod room_light;
 pub mod lakes;
 pub mod tidewater;
-pub use tidewater::{DiveLampParams, ReefLightParams, TidewaterLighting, TidewaterHookParams, AB_NO_HAZE, AB_NO_LENS, AB_NO_WATERLINE, AB_SHORE_NO_RIBBON, AB_SHORE_NO_SPRAY};
+pub use tidewater::{DiveLampParams, ReefLightParams, TidewaterLighting, TidewaterHookParams, AB_NO_LENS, AB_NO_WATERLINE, AB_SHORE_NO_RIBBON, AB_SHORE_NO_SPRAY};
 
 /// Tidewater ShoreBreak GPU phases, timed by the renderer's profiler
 /// (`r_gpuTimings 1`, printed by `r_perfTrace 1` as `[JKA SHORE PERF]`).
@@ -74,8 +65,7 @@ pub mod footprint_index;
 pub use authoring::{AtmosphericWind, OceanAuthoring, OceanWind};
 pub const OCEAN_CASCADES: usize = 3;
 /// Promoted water bodies per map; the rest, by area, keep their authored faces. Repeated by
-/// passes/ocean_optics.slang, sky_weather/rain_sim.slang, and blue-water-gpu's ReceiverParams
-/// with caustics_receiver.wgsl.
+/// passes/ocean_optics.slang, and sky_weather/rain_sim.slang.
 pub const OCEAN_MAX_SURFACES: usize = 32;
 /// One bit per promoted slot.
 pub type OceanSlotMask = u32;
@@ -105,21 +95,6 @@ const PROMOTED_CLIPMAP_FULL_DETAIL_AMPLITUDE: f32 = 64.0;
 /// Camera snap step of the promoted-water centre.
 pub const PROMOTED_CENTRE_SNAP_UNITS: f32 = OCEAN_UNITS_PER_METER * (1u32 << (CLIPMAP_LEVELS - 1)) as f32;
 
-/// Capture-only CPU timings for native ocean mesh preparation.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct NativeMeshCpuStats {
-    /// Entire native surface preparation, inclusive of mesh build/upload.
-    pub prepare_ms: f64,
-    /// CPU geometry generation and admission queries; excludes buffer uploads.
-    pub build_ms: f64,
-    /// CPU buffer growth and write_buffer calls, not GPU transfer completion.
-    pub upload_ms: f64,
-    pub rebuilds: u32,
-    pub vertices: u64,
-    pub indices: u64,
-    pub upload_bytes: u64,
-}
-
 /// Per-frame ocean submission counters.
 ///
 /// These exist because the ocean's cost does not scale with how much water is
@@ -130,7 +105,8 @@ pub struct NativeMeshCpuStats {
 /// much of the PVS set the per-surface claim collapsed.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct OceanDrawStats {
-    pub native_cpu: NativeMeshCpuStats,
+    /// CPU time of the whole surface preparation, only while a capture asks for it.
+    pub prepare_ms: f64,
     /// CPU footprint queries/index regeneration, including work before acquire.
     pub topology_ms: f64,
     /// Promoted surfaces the loaded world carries, visible or not.
@@ -139,38 +115,19 @@ pub struct OceanDrawStats {
     pub clipmap_batches: u32,
     /// Clipmap draws actually encoded (one per surface id per pass).
     pub clipmaps_drawn: u32,
-    /// Draws using Blue Water's original surface shader and upstream geometry.
-    pub original_surfaces: u32,
-    /// Mesh-free fullscreen triangles drawn for qualifying ocean pools.
-    pub analytic_draws: u32,
+    /// Draws of the promoted water's own surface.
+    pub surface_draws: u32,
     pub rejected_area: u32,
     pub rejected_frustum: u32,
     /// Collapsed by `claim_ocean_clipmap` because the surface was already drawn.
     pub rejected_duplicate: u32,
     /// Triangles submitted by those clipmap draws.
     pub triangles: u64,
-    /// Debug: full-detail triangles for the same native PVS mask.
-    pub adaptive_mesh_baseline_triangles: u64,
-    /// Debug: actual native indexed triangles submitted.
-    pub adaptive_mesh_selected_triangles: u64,
-    /// Debug: native draws included in the comparison.
-    pub adaptive_mesh_counted_slots: u32,
-    /// Debug: native slots without a measured full-detail baseline.
-    pub adaptive_mesh_uncounted_slots: u32,
-    /// Underwater optics capture/composite ran this frame.
+    /// The glass captured the scene through the water this frame.
     pub optics_active: bool,
     pub submerged: bool,
-    /// Pixels the optics capture actually shaded. Compare against the viewport:
-    /// this is the number the scissor is meant to shrink, and 0 means the whole
-    /// pass was skipped because nothing could observe it.
-    pub optics_pixels: u64,
-    /// The FFT/wind-foam encode was skipped: no water seen recently.
+    /// The simulation was skipped: no water seen recently.
     pub sim_hidden: bool,
-    /// The capture scissor the frame computed, as x/y/w/h, before clamping.
-    pub optics_rect: [i32; 4],
-    /// A visible surface's bounds crossed the eye, so no screen rectangle
-    /// bounds it and the capture had to stay full-screen.
-    pub optics_unbounded: bool,
     /// Ocean samples that passed depth, from the GPU occlusion query. This is
     /// the signal the gates use; compare it against `clipmaps_drawn`, which is
     /// a bounds test and reads 1 even when this is 0.
@@ -566,7 +523,7 @@ fn rect_intersects_pvs_tiles(
     })
 }
 
-/// Shared Godot/Blue Water conservative cell admission. Only cells proved
+/// Conservative cell admission. Only cells proved
 /// outside the exact water footprint, visible BSP water tiles and active sky
 /// contacts are removed. Boundary cells remain for the fragment mask.
 /// `mask_slot == None` retains Godot's unmasked rectangular fallback.
@@ -581,7 +538,6 @@ pub fn promoted_ocean_cell_may_contain(
 ) -> bool {
     let in_bounds = (0..2).all(|axis|
         hi[axis] >= surface.minimum[axis] && lo[axis] <= surface.maximum[axis]);
-    // Godot clamps its unmasked mesh to these bounds; Blue Water doesn't.
     let original = in_bounds && mask_slot.is_none_or(|slot| masks.rect_may_contain(slot, lo, hi));
     if let Some(sky) = sky {
         return original || sky.rect_may_contain(lo, hi);
@@ -1023,12 +979,45 @@ pub use jka_assets::bsp::bathymetry::{
 #[cfg(test)]
 use jka_assets::bsp::bathymetry::cluster_water_faces;
 
+/// The sea state shared by the waters that size their waves from it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SeaWaves {
+    /// Significant wave height, metres.
+    pub height: f32,
+    /// Heading in degrees from +X toward world +Z.
+    pub direction: f32,
+    /// Horizontal displacement strength.
+    pub choppiness: f32,
+}
+
+impl Default for SeaWaves {
+    fn default() -> Self {
+        // A crest cusps at Stokes' limit, H/wavelength = 0.1412.
+        Self { height: 1.8, direction: 35.0, choppiness: (1.0 / (std::f64::consts::PI * 0.1412)) as f32 }
+    }
+}
+
+impl SeaWaves {
+    pub fn sanitize(self) -> Self {
+        let defaults = Self::default();
+        let bounded = |v: f32, fallback: f32, low: f32, high: f32| if v.is_finite() { v.clamp(low, high) } else { fallback };
+        Self {
+            height: bounded(self.height, defaults.height, 0.0, 60.0),
+            direction: bounded(self.direction, defaults.direction, -180.0, 180.0),
+            choppiness: bounded(self.choppiness, defaults.choppiness, 0.0, 4.0),
+        }
+    }
+}
+
+/// r_hybridWaterColor's default (sRGB).
+pub const DEFAULT_WATER_COLOR: [f32; 3] = [73.0 / 255.0, 87.0 / 255.0, 94.0 / 255.0];
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct OceanSettings {
     pub reef: reef::Settings,
     /// r_seabed: 0 off, else sand, seagrass and rubble on the ocean's bed and this many times the rocks and pebbles.
     pub seabed: f32,
-    /// 2 Hybrid, 3 lakes/ponds, 4 Tidewater. Off is represented by the existing r_ocean enable state.
+    /// 2 the Ninja ocean, 3 lakes/ponds, 4 Tidewater. Off is represented by the existing r_ocean enable state.
     pub backend: u8,
     pub lake: LakeSettings,
     pub tidewater: TidewaterSettings,
@@ -1044,7 +1033,7 @@ pub struct OceanSettings {
     pub reflected_light: f32,
     /// r_waterReflectedLightReach: farthest reflected-light travel, in metres.
     pub reflected_light_reach: f32,
-    /// r_waterCaustics: moving sunlight on the bed, in every water but Hybrid's. 0 off, 1 = Tidewater's.
+    /// r_waterCaustics: moving sunlight on the bed, in every water. 0 off, 1 = Tidewater's.
     pub caustics: f32,
     /// r_waterCausticsNoise: the caustics are cell noise instead of light refracted by waves.
     pub caustics_noise: bool,
@@ -1053,111 +1042,18 @@ pub struct OceanSettings {
     pub sea_haze: bool,
     /// Runtime only: first published map/server ocean; never archived.
     pub tidewater_authored: Option<OceanAuthoring>,
-    /// Original Blue Water depth/fetch/surf model.
-    pub blue_water_coast: bool,
-    pub blue_water_coast_shelter: bool,
-    /// Diagnostic A/B: enable ocean surface raster draws (Hybrid,
-    /// including infinite horizon). Turning this off preserves FFT, foam, and
-    /// mesh/topology updates but submits no ocean color/depth fragments.
+    /// Diagnostic A/B: off submits no ocean color/depth fragments; the simulation still runs.
     pub surface_pixels: bool,
-    /// Optional conservative native-clipmap screen-space LOD threshold in
-    /// projected pixels per cell. 0 = preserve native mesh selection.
-    /// Uses existing watertight full rings, not unsafe per-cell decimation.
-    pub screen_lod_pixels: f32,
-    /// A/B: simplify the centre and rings according to estimated wave
-    /// curvature/projected geometry error. Does not change FFT resolution.
-    pub adaptive_mesh: u8,
-    /// Mode 2 only: larger values allow coarser local tessellation (1 = original).
-    pub adaptive_mesh_tolerance: f32,
-    /// Debug-only native LOD counters, computed against identical PVS-pruned full mesh.
-    pub adaptive_mesh_debug: bool,
-    /// Diagnostic native/Hybrid expensive pixel shading rate:
-    /// 0 full; 1=2x2; 2=4x4; 3=distance-aware 2x2; 4=distance-aware 4x4;
-    /// 5=adaptive 2x2: full shading only on blocks the 2x2 shading cannot reconstruct
-    /// (all preserve full-res depth).
-    pub pixel_detail_mode: u8,
-    /// `r_oceanCostProbe`: Blue Water surface feature stubs (`shader_composer::COST_PROBE_*`) for per-feature GPU
-    /// cost A/B. Not archived; 0 is the real shader.
-    pub surface_cost_probe: u32,
-    /// `r_oceanSkipFadedCascades`: lossless A/B, a pixel skips the field reads of a cascade that has fully faded.
-    pub skip_faded_cascades: bool,
-    /// `r_oceanWaveStatistics`: lossy A/B. 1: where a pixel's long side has averaged a wave cascade, its slopes are
-    /// drawn as their spectral statistics and its derivative reads skipped (Bruneton 2010); 2: also its foam spread.
-    pub wave_statistics: u8,
-    /// `r_blueWaterSSRTiles`: upstream's reflection tile table, so rays whose screen box holds only sky skip the march
-    /// (lossless). Off binds the zeroed table that traces every ray.
-    pub blue_water_ssr_tiles: bool,
-    /// `r_oceanOpticsReceiverOnly`: with receiver caustics the only capture reader, write just the receiver
-    /// output (image-identical). Off runs the full capture (A/B).
-    pub optics_receiver_only: bool,
-    /// `r_oceanFarShader`: 0 off; 1 the default far-water stubs (`FAR_SHADER_DEFAULT`); above 1 an explicit
-    /// `shader_composer` stub mask. Water past the sky walls is drawn with that slimmer shader (A/B, lossy).
-    pub far_shader: u32,
-    /// Distance in metres where the distance-aware sparse experiment starts.
-    pub pixel_detail_distance: f32,
-    /// `r_oceanPixelContrast`: mode 5's luminance-curvature share above which a 2x2 block gets full shading.
-    pub pixel_detail_contrast: f32,
-    /// `r_oceanPixelDebug`: mode 5 tints its full-shaded blocks by reason (not archived).
-    pub pixel_detail_debug: bool,
-    pub blue_water_waves: BlueWaterWaves,
-    /// Hybrid-only: 1 = original Blue Water FFT, 0 = authored Gerstner swell.
-    pub hybrid_fft_blend: f32,
-    /// A/B: 0 original; 1 compression limit; 2 bounded spilling crests; 3 conservative spill.
-    pub hybrid_breaker: u8,
-    /// Authored swell for Hybrid; never changes Blue Water's simulation parameters.
-    pub hybrid_swell: OceanAuthoring,
-    /// Map-authored (jaPRO) ocean: `hybrid_swell.amplitude` is absolute, not
-    /// relative to the Blue Water height slider (the map already sets that
-    /// height from the same amplitude, which would count it twice).
-    pub hybrid_swell_absolute: bool,
-    /// `r_oceanLongWaves`: rebuild the Blue Water FFT's largest tile (its long
-    /// waves) from this many stronger waves with the same total energy and
-    /// spread, instead of thousands of weak ones. 0 = original spectrum.
-    pub long_waves: u32,
-    /// `r_oceanMediumWaves`: the same for the FFT's medium tile. 0 = original.
-    pub medium_waves: u32,
-    /// `r_oceanSmallWaveDetail`: height gain on the FFT's fine-chop tile
-    /// (visual only; physics never sums it). 1 = Blue Water's own spectrum.
-    pub small_wave_detail: f32,
-    /// `r_oceanMediumWaveDetail`: height gain on the FFT's medium tile. These
-    /// waves are physics waves, so the server must use the same gain.
-    pub medium_wave_detail: f32,
-    pub blue_water_optics: BlueWaterOptics,
-    /// Blue Water scene-bending refraction; independent of legacy optics.
-    pub blue_water_refraction: f32,
-    /// 0 off, 1 inexpensive screen offset, 2 physical scene ray trace.
-    pub blue_water_refraction_mode: u8,
-    /// Native geometry density.
-    pub blue_water_mesh_segments: u32, // 64/128/256; default 64
-    pub blue_water_mesh_levels: u8, // 6..9; default 6
-    /// 0 exact JKA footprint/PVS/sky, 1 ignore interior triangles/tiles (keep PVS),
-    /// 2 disable all Blue Water admission tests (DIAGNOSTIC, draws through land),
-    /// 3 exact footprint/PVS with per-tile triangle candidates.
-    pub blue_water_boundary_mode: u8,
-    /// 0 full native caustics each frame, 1 update only on native FFT steps,
-    /// 2 off, 3 wave-curvature receiver (no native caustics generation).
-    pub blue_water_caustics_mode: u8,
-    /// 0 full native, 1 native without motes, 2 no composite,
-    /// 3 native only when submerged.
-    pub blue_water_underwater_mode: u8,
-    /// Blue Water-to-JKA displacement/normal compute bridge (other water consumers).
-    /// Disable for A/B only; downstream legacy effects may sample frozen data.
-    pub blue_water_adapter: bool,
-    /// Gate native screen-space reflection ray tracing (sky reflection remains).
-    pub blue_water_ssr: bool,
-    /// Hybrid-only choices.
-    pub hybrid_refraction_mode: u8,
-    /// 0 native, 1 native FFT, 2 off, 3 wave curvature, 4 procedural animated.
-    pub hybrid_caustics_mode: u8,
-    pub hybrid_underwater_mode: u8,
-    /// `water_medium::VANILLA` or `TIDEWATER`: the view under every water but Hybrid, stock water included.
+    /// The shared sea state (r_blueWaterHeight, r_blueWaterDirection, r_blueWaterChoppiness): Tidewater's waves.
+    pub waves: SeaWaves,
+    /// `water_medium::VANILLA` or `TIDEWATER`: the view under every water, stock water included.
     pub underwater_effects: u8,
     pub reflections: WaterReflections,
-    /// Hybrid quality: 0 original; 1 optimized honoring SSR; 2 optimized sky-only.
-    /// 0 original; 1 compact; 2 compact without SSR; 3 adaptive compact with fine ripples and cheap glints.
-    pub hybrid_material: u8,
-    /// Private Fluid Ninja preset for r_hybridMaterial 4: 0 Ocean2 (sparse sea ship), 1 Coast (dense sea, 100 m).
+    /// `r_ninjaOceanPreset`: the Fluid Ninja ocean scene, 0 Ocean2 (`Water_Sparse_Sea_Ship`), 1 Coast
+    /// (`Water_Dense_Sea`, a 100 m simulated shore).
     pub ninja_preset: u8,
+    /// `r_ninjaOceanOptimized`: the Coast solver at 1024 instead of the scene's 2048. Same material.
+    pub ninja_optimized: bool,
     /// Coast simulation debug view (r_ninjaCoastDebug): 0 off, 1 density/wet, 2 velocity,
     /// 3 pressure/divergence, 4 landscape gradient/peaks, 5 bed height; lit components:
     /// 6 SLW volume, 7 opaque surface layer, 8 water path / refraction validity / opacity.
@@ -1165,114 +1061,19 @@ pub struct OceanSettings {
     /// `r_ninjaCoastDump`: a change to a nonzero value writes one f32 readback of the
     /// Coast targets to `<DinurdoJK>/debug/ninja_coast` (startup value never dumps).
     pub ninja_coast_dump: u32,
-    /// `r_ninjaCoastWhitewater`: whitewater spawn-rate scale (UE's 300k/s x this; 0 off).
-    pub ninja_coast_whitewater: f32,
-    /// `r_ninjaCoastWhitewaterOpacity`: host scale on the whitewater sprites' displayed alpha (1 = calibrated).
-    pub ninja_coast_whitewater_opacity: f32,
-    /// `r_ninjaCoastWaveGain`: multiplier on the bed-calibrated wave-drive gain (1 = auto).
-    pub ninja_coast_wave_gain: f32,
-    /// `r_ninjaCoastTileMap`: the Coast material's passive tile map (density streaks, foam boost
-    /// and its mesh distortion). Off reads no tile map.
-    pub ninja_coast_tile_map: bool,
-    /// `r_ninjaCoastTileNormals`: the Coast tile height normals (the honeycomb ripple pattern).
-    pub ninja_coast_tile_normals: bool,
-    /// `r_ninjaCoastWakeFoam`: add the FNL Lake textured velocity-foam lane to
-    /// shore and deep water. False = the original Coastline MI.
-    pub ninja_coast_wake_foam: bool,
-    /// `r_ninjaCoastSimDistance` (m, 0 = always): hold the Coast solver and whitewater while the
-    /// eye is farther than this (3D) from the nearest water in the sim window.
-    pub ninja_coast_sim_distance: f32,
-    /// `r_ninjaCoastFarMeshLevels`: Coast clipmap levels dropped while the eye is past the sim's reach.
-    pub ninja_coast_far_mesh_levels: u8,
-    /// `r_ninjaCoastShoreDepth` (m, 0 = everywhere): Coast sim detail and whitewater only over
-    /// a captured bed shallower than this (open sea has none).
-    pub ninja_coast_shore_depth: f32,
-    /// `r_ninjaCoastOpenFoam`: Coast foam strength on the FFT wave crests over open sea (0 off).
-    pub ninja_coast_open_foam: f32,
-    /// `r_ninjaCoastFollowSwell`: the Coast sim's wave drive follows the Blue Water swell
-    /// direction (shore exposure), wavelength (speed) and height (strength).
-    pub ninja_coast_follow_swell: bool,
-    /// `r_ninjaCoastFarLod` (m, 0 off): Coast pixels past 1.5x this eye distance use the far
-    /// material (`r_ninjaCoastFarDetail` 0 flat, 1 tile density, 2 + tile normals); lossy A/B.
-    pub ninja_coast_far_lod: f32,
-    pub ninja_coast_far_detail: u8,
-    /// `r_ninjaCoastSSRDistance` (m, 0 unlimited): Coast SSR fades out by this eye distance.
-    pub ninja_coast_ssr_distance: f32,
-    /// `r_ninjaCoastFftDistance` (m, 0 unlimited): the Coast FFT slope fades out by this eye distance.
-    pub ninja_coast_fft_distance: f32,
-    /// `r_ninjaCoastFftLite`: slope past `ninja_coast_fft_distance`: 0 none, 1 4:1 anisotropy,
-    /// 2 4:1 without strain reads, 3 2:1 without strain reads.
-    pub ninja_coast_fft_lite: u8,
-    /// `r_ninjaCoastDeepWater` (> 0 on): water past the shore band is drawn by a separate
-    /// compact adaptive Hybrid pipeline; Coast shades and blends only the shore band.
-    pub ninja_coast_deep_water: f32,
-    /// `r_ninjaCoastDeepFoam`: gain on the split pass's persistent foam.
-    pub ninja_coast_deep_foam: f32,
-    pub ninja_coast_wave_clipmap: bool,
-    pub ninja_coast_shore_clipmap: bool,
     /// `r_ninjaVortex`: draw the map's jaPRO whirlpools as Fluid Ninja funnels on the Ninja oceans.
     pub ninja_vortex: bool,
-    pub ninja_coast_adaptive: bool,
-    pub ninja_coast_shore_blend: f32,
-    pub ninja_coast_fft_detail: f32,
-    // Mode 5 offshore shading experiments, uniforms only.
-    pub ninja_ocean_heavy_shading: u8,
-    pub ninja_ocean_medium_shading: u8,
-    pub ninja_ocean_fine_shading: u8,
-    pub ninja_ocean_noise_strength: f32,
-    /// `r_ninjaCoastSimQuality`: 3 = 2048 solver + 2048 velocity export, 2 = 2048 + UE 512 export,
-    /// 1 = 1024 solver, 0 = 512 solver (both with the 512 export).
-    pub ninja_coast_sim_quality: u8,
-    pub ninja_coast_foam_lace: bool,
-    pub ninja_coast_deep_red: f32,
-    pub ninja_coast_fft_late: bool,
-    /// `r_ninjaCoastCostProbe`: diagnostic bits removing Coast shader features (cost bisection).
-    pub ninja_coast_cost_probe: u32,
-    /// `r_ninjaCoastCostProbe2`: finer per-operation ablation bits (diagnostic).
-    pub ninja_coast_cost_probe2: u32,
-    pub hybrid_fast_foam: f32,
-    pub hybrid_fast_foam_detail: bool,
-    /// Hybrid owns its appearance; editing it must not overwrite native Blue Water.
-    /// 1x uses the native Blue Water calibration.
+    /// r_hybridTransparency: the shared water clarity, 1 = each water's own.
     pub hybrid_transparency: f32,
+    /// r_hybridWaterColor: the rivers' and stock water's color.
     pub hybrid_water_color: [f32; 3],
-    /// Blue Water's mid-cascade spans 181 m. Rescale the wave-curvature
-    /// receiver's sampling to recover a finer pattern.
-    pub hybrid_caustics_scale: f32,
-    pub hybrid_caustics_gain: f32,
-    /// Procedural pattern size and deformation speed; Hybrid only.
-    pub hybrid_procedural_scale: f32,
-    pub hybrid_procedural_speed: f32,
-    /// Optional forward-difference receiver: 3 taps rather than 4.
-    pub hybrid_caustics_fast: bool,
-    /// Fixed specialization parameter for native Blue Water screen-space traces.
-    /// Only the surface pipeline rebuilds when this changes.
-    pub blue_water_ssr_steps: u32,
-    /// 0: JKA's own water interaction only; 1: Blue Water's ship wake field, trails, bow waves and impact rings bound
-    /// to the native / Hybrid surface (A/B against 0).
-    pub blue_wake: u8,
-    /// Native / Hybrid spindrift: wisps torn off breaking crests from a gale's wind (13 m/s), 1 on.
-    pub spindrift: u8,
     pub interaction: bool,
     pub interaction_strength: f32,
-    /// 0 off, 1 entry droplets, 2 wake spray, 3 droplets + wake,
-    /// 4 entry jets, 5 droplets + jets + wake.
-    pub interaction_splash_mode: u8,
-    pub interaction_debug: bool,
-    pub interaction_lifetime: f32,
-    pub interaction_fade: f32,
-    pub interaction_damping: f32,
-    pub interaction_edge_fade: f32,
     pub optics: optics::Settings,
     pub wind: AtmosphericWind,
-    pub updates_per_second: f32,
-    pub foam_color: [f32; 3],
     pub foam_gain: f32,
-    /// Stop encoding FFT cascades while no ocean
-    /// surface has been visible recently. The field simply holds its last
-    /// state: a frozen wave field nobody can see is indistinguishable from an
-    /// animated one nobody can see, and because `elapsed` stops advancing with
-    /// it, the waves resume from where they left off instead of jumping.
+    /// Off stops the sea's simulation while no ocean surface has been visible recently. It holds its last
+    /// state, and `elapsed` stops with it, so the waves resume where they left off.
     pub simulate_when_hidden: bool,
 }
 
@@ -1293,109 +1094,21 @@ impl Default for OceanSettings {
             caustics_noise: false,
             sea_haze: false,
             tidewater_authored: None,
-            blue_water_coast: false,
-            blue_water_coast_shelter: false,
             surface_pixels: true,
-            screen_lod_pixels: 0.0,
-            adaptive_mesh: 0,
-            adaptive_mesh_tolerance: 1.0,
-            adaptive_mesh_debug: false,
-            pixel_detail_mode: 0,
-            surface_cost_probe: 0,
-            skip_faded_cascades: false,
-            wave_statistics: 0,
-            blue_water_ssr_tiles: true,
-            optics_receiver_only: true,
-            far_shader: 0,
-            pixel_detail_distance: 100.0,
-            pixel_detail_contrast: 0.1,
-            pixel_detail_debug: false,
-            blue_water_waves: BlueWaterWaves::default(),
-            hybrid_fft_blend: 1.0,
-            hybrid_breaker: 0,
-            hybrid_swell: OceanAuthoring::default(),
-            hybrid_swell_absolute: false,
-            long_waves: 0,
-            medium_waves: 0,
-            small_wave_detail: 1.0,
-            medium_wave_detail: 1.0,
-            blue_water_optics: BlueWaterOptics::default(),
-            blue_water_refraction: 0.1,
-            blue_water_refraction_mode: 2,
-            blue_water_mesh_segments: 64,
-            blue_water_mesh_levels: 6,
-            blue_water_boundary_mode: 3,
-            blue_water_caustics_mode: 0,
-            blue_water_underwater_mode: 0,
-            blue_water_adapter: true,
-            blue_water_ssr: true,
-            hybrid_refraction_mode: 1,
-            hybrid_caustics_mode: 3,
-            hybrid_procedural_scale: 1.0,
-            hybrid_procedural_speed: 1.0,
-            hybrid_underwater_mode: 0,
+            waves: SeaWaves::default(),
             underwater_effects: water_medium::TIDEWATER,
             reflections: WaterReflections::default(),
-            hybrid_material: 1,
             ninja_preset: 1,
+            ninja_optimized: false,
             ninja_coast_debug: 0,
-            ninja_coast_whitewater: 0.3,
-            ninja_coast_whitewater_opacity: 0.2,
-            ninja_coast_wave_gain: 1.0,
-            ninja_coast_tile_map: true,
-            ninja_coast_tile_normals: true,
-            ninja_coast_wake_foam: true,
-            ninja_coast_sim_distance: 0.0,
-            ninja_coast_far_mesh_levels: 2,
-            ninja_coast_shore_depth: 8.0,
-            ninja_coast_open_foam: 4.0,
-            ninja_coast_follow_swell: true,
-            ninja_coast_far_lod: 0.0,
-            ninja_coast_far_detail: 1,
-            ninja_coast_ssr_distance: 0.0,
-            ninja_coast_fft_distance: 0.0,
-            ninja_coast_fft_lite: 2,
-            ninja_coast_deep_water: 1.0,
-            ninja_coast_deep_foam: 1.0,
-            ninja_coast_wave_clipmap: false,
-            ninja_coast_shore_clipmap: false,
             ninja_vortex: true,
-            ninja_coast_adaptive: false,
-            ninja_coast_shore_blend: 1.5,
-            ninja_coast_fft_detail: 1.0,
-            ninja_ocean_heavy_shading: 1,
-            ninja_ocean_medium_shading: 1,
-            ninja_ocean_fine_shading: 1,
-            ninja_ocean_noise_strength: 1.0,
-            ninja_coast_sim_quality: 3,
-            ninja_coast_foam_lace: false,
-            ninja_coast_deep_red: 0.0,
-            ninja_coast_fft_late: false,
-            ninja_coast_cost_probe: 0,
-            ninja_coast_cost_probe2: 0,
             ninja_coast_dump: 0,
-            hybrid_fast_foam: 1.0,
-            hybrid_fast_foam_detail: true,
             hybrid_transparency: 1.0,
-            hybrid_water_color: BlueWaterOptics::default().water_color,
-            hybrid_caustics_scale: 3.0,
-            hybrid_caustics_gain: 1.5,
-            hybrid_caustics_fast: false,
-            blue_water_ssr_steps: 16,
-            blue_wake: 0,
-            spindrift: 0,
+            hybrid_water_color: DEFAULT_WATER_COLOR,
             interaction: false,
             interaction_strength: 1.0,
-            interaction_splash_mode: 3,
-            interaction_debug: false,
-            interaction_lifetime: 2.5,
-            interaction_fade: 1.0,
-            interaction_damping: 2.0,
-            interaction_edge_fade: 81.92,
             optics: optics::Settings::default(),
             wind: AtmosphericWind::default(),
-            updates_per_second: 48.0,
-            foam_color: [0.73, 0.67, 0.62],
             foam_gain: 1.0,
             simulate_when_hidden: false,
         }
@@ -1403,13 +1116,13 @@ impl Default for OceanSettings {
 }
 
 /// Above-water depth cut of the Tidewater ocean for its least extinction per metre.
-fn tidewater_cull_depth(extinction: f32) -> f32 {
-    ((2.0f32 / 0.002).ln() / extinction + tidewater::CREST_METRES) * OCEAN_UNITS_PER_METER
+fn tidewater_cull_depth(extinction: f32, crest: f32) -> f32 {
+    ((2.0f32 / 0.002).ln() / extinction + crest) * OCEAN_UNITS_PER_METER
 }
 
 impl OceanSettings {
     /// Absorption-matched world/clipmap culling distance for the active water
-    /// backend. Blue Water derives this from its native RGB extinction.
+    /// backend.
     pub fn underwater_cull_distance(self) -> f32 {
         self.underwater_cull_distance_for_medium(true)
     }
@@ -1417,15 +1130,12 @@ impl OceanSettings {
     pub fn underwater_cull_distance_for_medium(self, tidewater_ready: bool) -> f32 {
         match self.backend {
             // The vanilla tint hides nothing. (Not 0: that would leave the above-water depth cut.)
-            3 | 4 if self.underwater_effects == water_medium::VANILLA => f32::INFINITY,
+            2..=4 if self.underwater_effects == water_medium::VANILLA => f32::INFINITY,
             // Single underwater view path, unlike the doubled surface path below.
             // Same conservative 2x scene brightness and 0.2% cutoff as surface_cull_depth.
             4 if tidewater_ready =>
                 (2.0f32 / 0.002).ln() / tidewater::min_extinction(&self) * OCEAN_UNITS_PER_METER,
-            3 => (2.0f32 / 0.002).ln() / tidewater::min_extinction(&self) * OCEAN_UNITS_PER_METER,
-            // Blue Water's medium also below a Ninja surface, not that surface's
-            // above-water transmission depth.
-            2 => self.blue_water_optics.absorption_cull_distance_units(),
+            2 | 3 => (2.0f32 / 0.002).ln() / tidewater::min_extinction(&self) * OCEAN_UNITS_PER_METER,
             _ => self.surface_cull_depth(),
         }
     }
@@ -1465,257 +1175,98 @@ impl OceanSettings {
             // refracted view ray (WaterMaterial `Tview`, path >= the vertical
             // depth); the light reaching the bed is not attenuated there. Cut at
             // 0.2% of a doubled scene over the vertical depth, plus the crest.
-            4 => tidewater_cull_depth(tidewater::min_extinction(&self)),
-            2 if self.ninja_requested() => self.ninja_surface_cull_depth().unwrap_or_else(|| self.optics.cull_distance()),
-            // Native and Hybrid keep the Blue Water surface above water in every underwater mode.
-            2 => self.blue_water_optics.absorption_cull_distance_units(),
+            4 => tidewater_cull_depth(tidewater::min_extinction(&self), tidewater::crest_metres(&self)),
+            2 => self.ninja_surface_cull_depth().unwrap_or_else(|| self.optics.cull_distance()),
             _ => self.optics.cull_distance(),
         }
     }
 
     /// Ninja surface (Coast / Ocean2): the bed reaches the eye through the Single
     /// Layer Water path, at least twice its vertical depth (down the view ray and
-    /// up `to_top`, jka-water river/slw.wgsl), with the Coast's Hybrid
-    /// water color / transparency applied as in ninja_coast_surface.wgsl. Cut
-    /// where the least-extinguished channel keeps 0.2% of a doubled
-    /// (ColorScale / caustics headroom) scene, plus the FFT trough.
+    /// up `to_top`, jka-water river/slw.wgsl). Cut where the least-extinguished
+    /// channel keeps 0.2% of a doubled (ColorScale headroom) scene.
     fn ninja_surface_cull_depth(self) -> Option<f32> {
         const MIN_TRANSMISSION: f32 = 0.002;
         const SCALE_HEADROOM: f32 = 2.0;
-        let coast = self.ninja_preset != 0;
-        let (scattering, absorption) = jka_ninja::ocean_surface_volume(coast)?;
-        let (tint, clarity) = if coast {
-            let base = native_optics::BlueWaterOptics::default().water_color;
-            (std::array::from_fn::<f32, 3, _>(|i| self.hybrid_water_color[i] / base[i].max(1e-3)),
-                self.hybrid_transparency.clamp(0.1, 10.0))
-        } else {
-            ([1.0; 3], 1.0)
-        };
-        let extinction = (0..3).map(|i| (scattering[i] * tint[i] + absorption[i]) / clarity)
-            .fold(f32::INFINITY, f32::min);
+        let (scattering, absorption) = jka_ninja::ocean_surface_volume(self.ninja_preset != 0)?;
+        let extinction = (0..3).map(|i| scattering[i] + absorption[i]).fold(f32::INFINITY, f32::min);
         if !(extinction > 0.0) || !extinction.is_finite() {
             return None;
         }
         let depth_cm = (SCALE_HEADROOM / MIN_TRANSMISSION).ln() / (2.0 * extinction);
-        let trough = if self.ninja_fft() { self.blue_water_waves.height.max(0.0) * 0.5 } else { 0.0 };
-        Some(depth_cm / 2.5 + trough * OCEAN_UNITS_PER_METER)
+        Some(depth_cm / 2.5)
     }
 
     /// Render units the animated surface of an opaque, depth-writing water (the
-    /// Source lakes, the Ninja FFT surface) can rise above its plane, plus a
+    /// Source lakes, the Ninja ocean) can rise above its plane, plus a
     /// unit of slack. `None` for the other waters, whose blended surfaces stay
     /// in the post-water queue. Call on settings resolved for GPU.
     pub fn submerged_blend_crest(self) -> Option<f32> {
         match self.backend {
             3 => Some(self.lake_amplitude() * 0.0254 * OCEAN_UNITS_PER_METER + 1.0),
-            4 => Some(tidewater::CREST_METRES * OCEAN_UNITS_PER_METER + 1.0),
-            2 if self.ninja_requested() => {
-                let crest = if self.ninja_fft() { self.blue_water_waves.height.max(0.0) * 0.5 } else { 0.0 };
-                Some(crest * OCEAN_UNITS_PER_METER + 1.0)
-            }
+            4 => Some(tidewater::crest_metres(&self) * OCEAN_UNITS_PER_METER + 1.0),
+            2 => Some(1.0),
             _ => None,
         }
     }
 
-    /// Receiver-capture caustics only belong to Hybrid's modes 3 and 4.
-    /// The native receiver gets the unchanged master strength separately.
-    /// Call on settings resolved for GPU, not on the archived UI values.
-    pub fn receiver_caustics_strength(self) -> f32 {
-        match self.backend {
-            2 if matches!(self.blue_water_caustics_mode, 3 | 4) => self.optics.caustics,
-            _ => 0.0,
-        }
-    }
-
-    /// Resolve experimental Hybrid optics into the existing Blue Water GPU
-    /// fields at the render boundary.
+    /// The settings as the selected water reads them. Call at the render boundary.
     pub fn resolved_for_gpu(mut self) -> Self {
-        if self.backend == 3 {
-            // Lakes retain flat-plane classification; `water_medium` draws the view below them.
-            self.blue_water_caustics_mode = 2;
-            self.blue_water_underwater_mode = 2;
-            self.blue_water_adapter = false;
-            self.blue_water_ssr = false;
-            self.blue_wake = 0;
-            self.spindrift = 0;
-            self.interaction = false;
-            self.optics.caustics = 0.0;
-            self.optics.transparency = optics::Settings::default().transparency * 0.5;
-        } else if self.backend == 4 {
-            // Tidewater: its own FFT, foam and query drive the surface, and its
-            // own medium the view below it.
-            self.blue_water_caustics_mode = 2;
-            self.blue_water_underwater_mode = 2;
-            self.blue_water_adapter = false;
-            self.blue_water_ssr = false;
-            self.blue_wake = 0;
-            self.spindrift = 0;
-            self.interaction = false;
-            self.optics.caustics = 0.0;
-            if self.underwater_effects == water_medium::VANILLA {
+        match self.backend {
+            3 => self.optics.transparency = optics::Settings::default().transparency * 0.5,
+            4 => if self.underwater_effects == water_medium::VANILLA {
                 // No waterline or medium below it, no marine snow, no wet lens.
                 self.tidewater.ab |= tidewater::AB_NO_WATERLINE | tidewater::AB_NO_SNOW | tidewater::AB_NO_LENS;
+            },
+            _ => {
+                self.optics.transparency = (optics::Settings::default().transparency
+                    * self.hybrid_transparency).clamp(1.0, 65536.0);
+                self.optics.fog_color = self.hybrid_water_color;
             }
-        } else if self.backend == 2 {
-            self.blue_water_refraction_mode = self.hybrid_refraction_mode;
-            self.blue_water_caustics_mode = self.hybrid_caustics_mode;
-            self.blue_water_underwater_mode = self.hybrid_underwater_mode;
-            // Hybrid has no planar or map image lookup: it traces the screen for the first, the second is its sky, as is Cubemaps.
-            self.blue_water_ssr = self.reflections.on()
-                && !matches!(self.reflections.mode, WaterReflections::MAP | WaterReflections::CUBEMAP);
-            if self.ninja_requested() && !jka_ninja::INCLUDED {
-                static WARN: std::sync::Once = std::sync::Once::new();
-                WARN.call_once(|| eprintln!("[OCEAN NINJA] private provider absent; using compact Hybrid"));
-                self.hybrid_material = 1;
-            }
-            if self.hybrid_material == 5 {
-                // Mode 5 is the Coast offshore A/B, not the Ocean2 preset.
-                self.ninja_preset = 1;
-                self.ninja_coast_deep_water = 1.0;
-                // The separate existing cache/reduced experiments remain available in mode 4.
-                self.ninja_coast_wave_clipmap = false;
-                self.ninja_coast_adaptive = false;
-                self.ninja_coast_fft_late = false;
-            }
-            if self.ninja_requested() {
-                // Ninja owns surface presentation above water.
-                self.hybrid_breaker = if self.ninja_fft() { 3 } else { 0 };
-                self.hybrid_fft_blend = if self.ninja_fft() { 1.0 } else { 0.0 };
-                self.blue_water_caustics_mode = 2;
-                self.blue_water_refraction_mode = 0;
-                self.blue_wake = 0;
-                self.interaction = false;
-                self.spindrift = 0;
-            }
-            if self.hybrid_material > 0 {
-                self.pixel_detail_mode = 0;
-                if self.hybrid_material == 2 { self.blue_water_ssr = false; }
-            }
-            self.blue_water_optics.transparency = self.hybrid_transparency;
-            // One Hybrid color: the water color is also the underwater fog.
-            self.blue_water_optics.fog_color = self.hybrid_water_color;
-            self.blue_water_optics.water_color = self.hybrid_water_color;
-            // Hybrid's receiver caustics fade over its own clarity and fog color.
-            self.optics.transparency = (optics::Settings::default().transparency
-                * self.hybrid_transparency).clamp(1.0, 65536.0);
-            self.optics.fog_color = self.hybrid_water_color;
         }
         self
     }
 
-    pub fn ninja_requested(&self) -> bool {
-        self.backend == 2 && matches!(self.hybrid_material, 4 | 5)
+    pub fn ninja_requested(&self) -> bool { self.backend == 2 }
+
+    /// The Ninja ocean traces the screen for its reflections, as its Unreal scenes do. Off, and in the
+    /// modes that name one image of the surroundings, it reflects the sky alone.
+    pub fn ninja_ssr(&self) -> bool {
+        self.reflections.on() && !matches!(self.reflections.mode, WaterReflections::MAP | WaterReflections::CUBEMAP)
     }
 
     /// Any promoted water that consumes the shared Fluid Ninja actor wake:
-    /// the Ninja ocean material, or the Ninja wake window of the Source lakes or Tidewater.
+    /// the Ninja ocean, or the Ninja wake window of the Source lakes or Tidewater.
     pub fn ninja_wake_requested(&self) -> bool {
         self.ninja_requested() || self.backend == 3
             || (self.backend == 4 && self.tidewater.ninja_wake_on())
-    }
-
-    /// r_hybridMaterial 4 with a nonzero FFT wave height. At height 0 mode 4
-    /// draws exactly mode 5, so it runs as mode 5: no FFT update, crest
-    /// limits or FFT-sampling surface pipeline.
-    pub fn ninja_fft(&self) -> bool {
-        self.ninja_requested() && self.blue_water_waves.height > 0.0
-    }
-
-    /// Effective Fluid Ninja surface mode: 0 none, 4 with FFT, 5 Ninja only
-    /// (r_hybridMaterial 4 at FFT wave height 0; not a user setting).
-    pub fn ninja_mode(&self) -> u8 {
-        if !self.ninja_requested() { 0 } else if self.ninja_fft() { 4 } else { 5 }
     }
 
     pub fn sanitize(mut self) -> Self {
         self.reef = self.reef.sanitize();
         self.seabed = if self.seabed.is_finite() { self.seabed.clamp(0.0, 3.0) } else { Self::default().seabed };
         if !matches!(self.backend, 2..=4) { self.backend = Self::default().backend; }
-        self.hybrid_breaker = self.hybrid_breaker.min(3);
-        self.hybrid_material = self.hybrid_material.min(5);
-        self.ninja_ocean_heavy_shading = self.ninja_ocean_heavy_shading.min(1);
-        self.ninja_ocean_medium_shading = self.ninja_ocean_medium_shading.min(1);
-        self.ninja_ocean_fine_shading = self.ninja_ocean_fine_shading.min(2);
-        self.ninja_ocean_noise_strength = if self.ninja_ocean_noise_strength.is_finite() { self.ninja_ocean_noise_strength.clamp(0.0, 2.0) } else { 1.0 };
         self.ninja_preset = self.ninja_preset.min(1);
         self.ninja_coast_debug = self.ninja_coast_debug.min(11);
-        self.ninja_coast_whitewater = if self.ninja_coast_whitewater.is_finite() { self.ninja_coast_whitewater.clamp(0.0, 1.0) } else { 0.3 };
-        self.ninja_coast_whitewater_opacity = if self.ninja_coast_whitewater_opacity.is_finite() { self.ninja_coast_whitewater_opacity.clamp(0.0, 1.0) } else { 0.2 };
-        self.ninja_coast_wave_gain = if self.ninja_coast_wave_gain.is_finite() { self.ninja_coast_wave_gain.clamp(0.0, 4.0) } else { 1.0 };
-        self.ninja_coast_far_lod = if self.ninja_coast_far_lod.is_finite() { self.ninja_coast_far_lod.clamp(0.0, 10000.0) } else { 0.0 };
-        self.ninja_coast_far_detail = self.ninja_coast_far_detail.min(2);
-        self.ninja_coast_ssr_distance = if self.ninja_coast_ssr_distance.is_finite() { self.ninja_coast_ssr_distance.clamp(0.0, 100000.0) } else { 0.0 };
-        self.ninja_coast_fft_distance = if self.ninja_coast_fft_distance.is_finite() { self.ninja_coast_fft_distance.clamp(0.0, 100000.0) } else { 0.0 };
-        self.ninja_coast_fft_lite = self.ninja_coast_fft_lite.min(4);
-        self.ninja_coast_open_foam = if self.ninja_coast_open_foam.is_finite() { self.ninja_coast_open_foam.clamp(0.0, 10.0) } else { 4.0 };
-        self.ninja_coast_sim_distance = if self.ninja_coast_sim_distance.is_finite() { self.ninja_coast_sim_distance.clamp(0.0, 10000.0) } else { 0.0 };
-        self.ninja_coast_far_mesh_levels = self.ninja_coast_far_mesh_levels.min(3);
-        self.ninja_coast_sim_quality = self.ninja_coast_sim_quality.min(3);
-        self.ninja_coast_shore_depth = if self.ninja_coast_shore_depth.is_finite() { self.ninja_coast_shore_depth.clamp(0.0, 1000.0) } else { 8.0 };
-        self.ninja_coast_deep_water = if self.ninja_coast_deep_water > 0.0 { 1.0 } else { 0.0 };
-        self.ninja_coast_cost_probe = self.ninja_coast_cost_probe.min(65535);
-        self.ninja_coast_cost_probe2 = self.ninja_coast_cost_probe2.min(524287);
-        self.hybrid_fast_foam = if self.hybrid_fast_foam.is_finite() {
-            self.hybrid_fast_foam.clamp(0.0, 3.0)
-        } else { 1.0 };
         self.reflected_light = if self.reflected_light.is_finite() { self.reflected_light.clamp(0.0, 8.0) } else { 1.0 };
         self.reflected_light_reach = if self.reflected_light_reach.is_finite() { self.reflected_light_reach.clamp(2.0, 60.0) } else { 20.0 };
         self.caustics = if self.caustics.is_finite() { self.caustics.clamp(0.0, 2.0) } else { 1.0 };
         self.lake = self.lake.sanitize();
         self.tidewater = self.tidewater.sanitize();
         self.tidewater_authored = self.tidewater_authored.map(OceanAuthoring::sanitize);
-        self.blue_water_waves = self.blue_water_waves.sanitize();
-        self.hybrid_fft_blend = if self.hybrid_fft_blend.is_finite() {
-            self.hybrid_fft_blend.clamp(0.0, 1.0)
-        } else { 1.0 };
-        self.hybrid_swell = self.hybrid_swell.sanitize();
-        self.blue_water_optics = self.blue_water_optics.sanitize();
-        self.blue_water_refraction = if self.blue_water_refraction.is_finite() {
-            self.blue_water_refraction.clamp(0.0, 0.15)
-        } else { 0.0 };
-        self.blue_water_refraction_mode = self.blue_water_refraction_mode.min(2);
-        self.blue_water_mesh_segments = match self.blue_water_mesh_segments { 64 | 128 | 256 => self.blue_water_mesh_segments, _ => 128 };
-        self.blue_water_mesh_levels = self.blue_water_mesh_levels.clamp(6, 9);
-        self.blue_water_boundary_mode = self.blue_water_boundary_mode.min(3);
-        self.blue_water_caustics_mode = self.blue_water_caustics_mode.min(4);
-        self.blue_water_underwater_mode = self.blue_water_underwater_mode.min(3);
-        self.hybrid_underwater_mode = self.hybrid_underwater_mode.min(3);
+        self.waves = self.waves.sanitize();
         self.underwater_effects = self.underwater_effects.min(water_medium::TIDEWATER);
-        self.hybrid_caustics_mode = self.hybrid_caustics_mode.min(4);
-        self.hybrid_refraction_mode = self.hybrid_refraction_mode.min(2);
         fn bounded(v: f32, fallback: f32, min: f32, max: f32) -> f32 {
             if v.is_finite() { v.clamp(min, max) } else { fallback }
         }
         self.hybrid_transparency = bounded(self.hybrid_transparency, 1.0, 0.1, 10.0);
-        self.hybrid_caustics_scale = bounded(self.hybrid_caustics_scale, 3.0, 1.0, 6.0);
-        self.hybrid_caustics_gain = bounded(self.hybrid_caustics_gain, 1.5, 0.0, 4.0);
-        self.hybrid_procedural_scale = bounded(self.hybrid_procedural_scale, 1.0, 0.25, 4.0);
-        self.hybrid_procedural_speed = bounded(self.hybrid_procedural_speed, 1.0, 0.0, 3.0);
-        for (color, fallback) in [
-            (&mut self.hybrid_water_color, BlueWaterOptics::default().water_color),
-        ] {
-            for (value, default) in color.iter_mut().zip(fallback) {
-                *value = bounded(*value, default, 0.0, 1.0);
-            }
+        for (value, default) in self.hybrid_water_color.iter_mut().zip(DEFAULT_WATER_COLOR) {
+            *value = bounded(*value, default, 0.0, 1.0);
         }
-        self.blue_water_ssr_steps = self.blue_water_ssr_steps.clamp(4, 32);
-        self.blue_wake = self.blue_wake.min(1);
-        self.spindrift = self.spindrift.min(1);
         self.interaction_strength = if self.interaction_strength.is_finite() { self.interaction_strength.max(0.0) } else { 1.0 };
-        self.interaction_splash_mode = self.interaction_splash_mode.min(5);
-        self.interaction_lifetime = if self.interaction_lifetime.is_finite() { self.interaction_lifetime.clamp(0.1,60.0) } else { 2.5 };
-        self.interaction_fade = if self.interaction_fade.is_finite() { self.interaction_fade.clamp(0.0,self.interaction_lifetime) } else { 1.0 };
-        self.interaction_damping = if self.interaction_damping.is_finite() { self.interaction_damping.max(0.0) } else { 2.0 };
-        self.interaction_edge_fade = if self.interaction_edge_fade.is_finite() { self.interaction_edge_fade.clamp(0.0,256.0) } else { 81.92 };
         self.optics = self.optics.sanitize();
         self.wind = self.wind.sanitize();
         self.reflections = self.reflections.sanitize();
-        self.updates_per_second = if self.updates_per_second.is_finite() {
-            self.updates_per_second.clamp(0.0, 60.0)
-        } else { 48.0 };
-        for value in &mut self.foam_color {
-            *value = value.clamp(0.0, 1.0);
-        }
         self.foam_gain = if self.foam_gain.is_finite() { self.foam_gain.clamp(0.0, 16.0) } else { 1.0 };
         self
     }
@@ -1924,10 +1475,15 @@ pub struct FishingWaveSample {
 }
 
 pub struct OceanGpu {
-    blue_water: Option<blue_water::BlueWaterOcean>,
+    /// r_oceanType 3 (backend 2), live once its pipelines compile.
+    ninja: Option<ninja_surface::NinjaSurface>,
+    /// Configuration whose Ninja compile failed: authored water stays.
+    ninja_failed: Option<ninja_surface::Config>,
     lakes: Option<lakes::LakeRenderer>,
     /// r_oceanType 5 (backend 4), live once its pipelines compile.
     tidewater: Option<tidewater::TidewaterRenderer>,
+    /// `set_sailing_sea`: what `simulate_tidewater` draws.
+    sailing_sea: Option<std::sync::Arc<jka_movement::SailingSea>>,
     /// Target (samples, format) whose Tidewater compile failed: authored water stays.
     tidewater_failed: Option<(u32, wgpu::TextureFormat)>,
     /// This frame's dive lamps for every receiver under Tidewater water; set before the prepare.
@@ -1947,7 +1503,7 @@ pub struct OceanGpu {
     /// Static HL2 open-water normal, loaded on first use.
     source_water_normal: Option<wgpu::TextureView>,
     lake_actors: std::sync::Arc<Vec<interaction::ActorSample>>,
-    /// Lazily created: only Hybrid classification asks for the real eye-wave height.
+    /// The Ninja surface's height over the eye; created on first use.
     eye_wave: Option<eye_wave::EyeWaveProbe>,
     fishing_wave: Option<eye_wave::EyeWaveProbe>,
     fishing_ninja_params: Option<wgpu::Buffer>,
@@ -1964,7 +1520,6 @@ pub struct OceanGpu {
     elapsed: f32,
     render_buffer: wgpu::Buffer,
     pub render_bind_group: wgpu::BindGroup,
-    render_sampler: wgpu::Sampler,
     promoted_surfaces: Vec<PromotedRenderSurface>,
     /// The pools' `PromotedOcean::environment` images, while the water shows them.
     pool_environments: [Option<wgpu::TextureView>; OCEAN_MAX_SURFACES],
@@ -1980,28 +1535,11 @@ impl OceanGpu {
     pub fn set_source_water_normal(&mut self, view: Option<wgpu::TextureView>) {
         self.source_water_normal = view;
     }
-    /// What the underwater optics pass reads of the ocean: the adapter's wave
-    /// normals, their sampler and `OceanRenderSettings`.
+    /// What the optics pass reads of the ocean: `OceanRenderSettings`.
     pub fn create_render_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
         device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Ocean render layout"),
             entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2Array,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
                 wgpu::BindGroupLayoutEntry {
                     binding: 3,
                     visibility: wgpu::ShaderStages::FRAGMENT,
@@ -2017,47 +1555,14 @@ impl OceanGpu {
     }
 
     fn create_render_bind_group(
-        device: &wgpu::Device, layout: &wgpu::BindGroupLayout,
-        normal: &wgpu::TextureView, sampler: &wgpu::Sampler, buffer: &wgpu::Buffer,
+        device: &wgpu::Device, layout: &wgpu::BindGroupLayout, buffer: &wgpu::Buffer,
     ) -> wgpu::BindGroup {
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("Ocean render bind group"),
             layout,
             entries: &[
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(normal) },
-                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(sampler) },
                 wgpu::BindGroupEntry { binding: 3, resource: buffer.as_entire_binding() },
             ],
-        })
-    }
-
-    /// 1x1 zero wave normals: every ocean without the Blue Water field, and the inert group.
-    fn flat_normal_view(device: &wgpu::Device) -> wgpu::TextureView {
-        device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("Ocean flat wave normal"),
-            size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: OCEAN_CASCADES as u32 },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba16Float,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        }).create_view(&wgpu::TextureViewDescriptor {
-            dimension: Some(wgpu::TextureViewDimension::D2Array),
-            ..Default::default()
-        })
-    }
-
-    fn repeat_sampler(device: &wgpu::Device) -> wgpu::Sampler {
-        device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("Ocean repeat sampler"),
-            address_mode_u: wgpu::AddressMode::Repeat,
-            address_mode_v: wgpu::AddressMode::Repeat,
-            address_mode_w: wgpu::AddressMode::ClampToEdge,
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::MipmapFilterMode::Linear,
-            ..Default::default()
         })
     }
 
@@ -2073,36 +1578,20 @@ impl OceanGpu {
         device: &wgpu::Device,
         render_layout: &wgpu::BindGroupLayout,
     ) -> wgpu::BindGroup {
-        Self::create_render_bind_group(device, render_layout, &Self::flat_normal_view(device),
-            &Self::repeat_sampler(device),
-            &Self::create_render_buffer(device, &make_render_uniform(false, &OceanSettings::default())))
+        Self::create_render_bind_group(device, render_layout,
+            &Self::create_render_buffer(device, &make_render_uniform(false)))
     }
 
     pub fn new(
         device: &wgpu::Device, render_layout: &wgpu::BindGroupLayout,
         requested_settings: OceanSettings, lake_normal: &wgpu::TextureView,
     ) -> Self {
-        Self::with_blue_water(device, render_layout, requested_settings, lake_normal,
-            || blue_water::BlueWaterOcean::new(device))
-    }
-
-    /// `new` with the Blue Water simulation from `blue_water`, called only when the
-    /// settings use it.
-    pub fn with_blue_water(
-        device: &wgpu::Device, render_layout: &wgpu::BindGroupLayout,
-        requested_settings: OceanSettings, lake_normal: &wgpu::TextureView,
-        blue_water: impl FnOnce() -> blue_water::BlueWaterOcean,
-    ) -> Self {
         let settings = requested_settings.sanitize();
-        let blue_water = (settings.backend == 2).then(blue_water);
-        let normal_view = blue_water.as_ref()
-            .map_or_else(|| Self::flat_normal_view(device), |blue| blue.normal_view.clone());
-        let render_sampler = Self::repeat_sampler(device);
-        let render_buffer = Self::create_render_buffer(device, &make_render_uniform(false, &settings));
+        let render_buffer = Self::create_render_buffer(device, &make_render_uniform(false));
         let render_bind_group = Self::create_render_bind_group(
-            device, render_layout, &normal_view, &render_sampler, &render_buffer);
+            device, render_layout, &render_buffer);
         Self {
-            blue_water, lakes: None, tidewater: None, tidewater_failed: None, tidewater_lamps: bytemuck::Zeroable::zeroed(), tidewater_lights: bytemuck::Zeroable::zeroed(), tidewater_lamp_overlay: false,
+            ninja: None, ninja_failed: None, lakes: None, tidewater: None, sailing_sea: None, tidewater_failed: None, tidewater_lamps: bytemuck::Zeroable::zeroed(), tidewater_lights: bytemuck::Zeroable::zeroed(), tidewater_lamp_overlay: false,
             tidewater_sky_lift: 1.0, tidewater_haze: None,
             water_grade: blue_water_gpu::water_grade::WaterGrade::new(device),
             lake_normal: lake_normal.clone(), source_water_normal: None,
@@ -2114,7 +1603,7 @@ impl OceanGpu {
             enabled: false, settings, environment: OceanEnvironment::default(),
             room_lights: Default::default(),
             masks: std::sync::Arc::new(OceanMasks::default()), elapsed: 0.0,
-            render_buffer, render_bind_group, render_sampler,
+            render_buffer, render_bind_group,
             promoted_surfaces: Vec::new(), pool_environments: std::array::from_fn(|_| None),
             pool_cubemaps: std::array::from_fn(|_| None), cubemap_revision: 0, sky_admission: None,
         }
@@ -2133,54 +1622,15 @@ impl OceanGpu {
         }
         self.water_grade.write(queue, &values);
     }
-    /// The map ocean's physics waves for the shared Blue Water/Hybrid FFT.
-    pub fn set_sailing_sea(&mut self, sea: Option<&jka_movement::SailingSea>) {
-        if let Some(blue) = self.blue_water.as_mut() { blue.set_sailing_sea(sea); }
+    /// The map ocean's physics waves, drawn by Tidewater.
+    pub fn set_sailing_sea(&mut self, sea: Option<&std::sync::Arc<jka_movement::SailingSea>>) {
+        self.sailing_sea = sea.cloned();
     }
 
     /// The map's BSP bed source for the Fluid Ninja Coast preset.
-    pub fn set_ninja_terrain_source(&mut self, source: Option<&std::sync::Arc<upstream_coast::Source>>) {
-        if let Some(ninja) = self.blue_water.as_mut().and_then(|blue| blue.original_surface.as_mut()).and_then(|surface| surface.ninja.as_mut()) {
-            // Hybrid "Water color" tints the Coast water body relative to the default color (default =
-            // UE's coefficients); "Transparency" divides its extinction.
-            let base = native_optics::BlueWaterOptics::default().water_color;
-            let color = self.settings.hybrid_water_color;
-            let tint = std::array::from_fn(|i| color[i] / base[i].max(1e-3));
-            // r_ninjaCoastFollowSwell: Coast wave-drive speed follows deep-water phase speed
-            // (sqrt of the peak wavelength) and its strength the wave height, both relative
-            // to Blue Water's default sea.
-            let default_waves = native_waves::BlueWaterWaves::default();
-            let waves = self.settings.blue_water_waves;
-            let follow_speed = (waves.wavelength.max(1.0) / default_waves.wavelength.max(1.0)).sqrt().clamp(0.25, 4.0);
-            let follow_height = if default_waves.height > 1e-3 { (waves.height / default_waves.height).clamp(0.0, 3.0) } else { 1.0 };
-            ninja.set_terrain_source(source, self.settings.ninja_coast_debug, self.settings.ninja_coast_dump,
-                self.settings.blue_water_waves.direction, tint, self.settings.hybrid_transparency,
-                [self.settings.ninja_coast_whitewater, self.settings.ninja_coast_whitewater_opacity,
-                    self.settings.ninja_coast_wave_gain,
-                    f32::from(u8::from(!self.settings.ninja_coast_tile_map) | u8::from(!self.settings.ninja_coast_tile_normals) << 1
-                        | u8::from(self.settings.ninja_coast_wake_foam) << 2),
-                    self.settings.ninja_coast_sim_distance, f32::from(self.settings.ninja_coast_far_mesh_levels),
-                    self.settings.ninja_coast_shore_depth, self.settings.ninja_coast_open_foam,
-                    if self.settings.ninja_coast_follow_swell { 1.0 } else { 0.0 }, follow_speed, follow_height,
-                    f32::from(self.settings.ninja_coast_sim_quality)],
-                [[self.settings.ninja_coast_far_lod, f32::from(self.settings.ninja_coast_far_detail),
-                    self.settings.ninja_coast_ssr_distance, self.settings.ninja_coast_cost_probe as f32],
-                    [self.settings.ninja_coast_fft_distance, f32::from(self.settings.ninja_coast_fft_lite),
-                        self.settings.ninja_coast_deep_water, self.settings.ninja_coast_cost_probe2 as f32]],
-                [self.settings.ninja_coast_shore_blend, self.settings.ninja_coast_fft_detail,
-                    f32::from(u8::from(self.settings.ninja_coast_foam_lace)), self.settings.ninja_coast_deep_red],
-                [f32::from(self.settings.ninja_ocean_heavy_shading
-                    | (self.settings.ninja_ocean_medium_shading << 1)
-                    | (self.settings.ninja_ocean_fine_shading << 2)),
-                    self.settings.ninja_ocean_noise_strength]);
-        }
+    pub fn set_ninja_terrain_source(&mut self, source: Option<&std::sync::Arc<coast_bed::Source>>) {
+        if let Some(ninja) = self.ninja.as_mut() { ninja.set_terrain_source(source, &self.settings); }
     }
-
-    pub fn set_blue_water_shore(&mut self,device:&wgpu::Device,queue:&wgpu::Queue,maps:Option<std::sync::Arc<upstream_coast::Maps>>) {
-        if let Some(blue)=self.blue_water.as_mut() {blue.set_shore(device,queue,maps,self.settings.blue_water_coast_shelter);}
-    }
-
-
 
     /// Capture the actual simulation clock, including map/server time sync.
     pub fn capture_time(&self) -> f32 { self.elapsed }
@@ -2193,10 +1643,9 @@ impl OceanGpu {
             .ok()?.parse::<f32>().ok().filter(|v| v.is_finite())).unwrap_or(seconds);
         if !seconds.is_finite() { return; }
         if (seconds - self.elapsed).abs() > 0.05 {
-            if self.settings.ninja_requested(){self.eye_wave=None;}
-            self.fishing_wave=None;
+            self.eye_wave = None;
+            self.fishing_wave = None;
             self.elapsed = seconds;
-            if let Some(blue) = &mut self.blue_water { blue.set_time(seconds); }
         }
     }
 
@@ -2206,7 +1655,7 @@ impl OceanGpu {
     }
 
     fn write_render_uniform(&self, queue:&wgpu::Queue) {
-        let mut uniform=make_render_uniform(self.enabled,&self.settings);
+        let mut uniform=make_render_uniform(self.enabled);
         uniform.sun_direction_intensity = self.environment.sun_direction_intensity;
         uniform.mask_ranges = self.masks.ranges;
         uniform.mask_bounds = self.masks.bounds;
@@ -2220,7 +1669,7 @@ impl OceanGpu {
         queue.write_buffer(&self.render_buffer,0,bytemuck::bytes_of(&uniform));
     }
 
-    /// Runtime A/B switch; never mutates the FFT simulation.
+    /// Runtime A/B switch; never mutates the simulation.
     pub fn set_sky_extension(&mut self, enabled: bool,
         infinite: bool, regions: &[Option<sky_extend::SkyExtension>]) {
         let mut selected = [None; OCEAN_MAX_SURFACES];
@@ -2304,7 +1753,7 @@ impl OceanGpu {
         self.write_render_uniform(queue);
     }
 
-    /// Feeds the FFT water the same authored sun/sky context used by the rest of the map.
+    /// Feeds the water the same authored sun/sky context used by the rest of the map.
     /// `sun_direction` is the renderer-space direction the light travels.
     pub fn set_environment(
         &mut self,
@@ -2325,19 +1774,11 @@ impl OceanGpu {
         self.write_render_uniform(queue);
     }
 
-    /// Queue a command for Blue Water's ship wake; applied in the next native surface prepare (no-op without the
-    /// native backend). Commands only accumulate while the wake is switched on.
-    pub fn blue_wake_command(&mut self, command: WakeCommand) {
-        if self.settings.blue_wake == 0 { return; }
-        if let Some(blue) = self.blue_water.as_mut() {
-            if blue.wake_pending.len() < 256 { blue.wake_pending.push(command); }
-        }
-    }
-
     pub fn set_settings(&mut self, queue:&wgpu::Queue, requested:OceanSettings) {
         let settings=requested.sanitize();
         if settings == self.settings { return; }
-        if (self.settings.ninja_requested() || settings.ninja_requested()) && (self.settings.ninja_mode()!=settings.ninja_mode() || self.settings.ninja_preset!=settings.ninja_preset) {self.eye_wave=None;}
+        if (self.settings.backend, self.settings.ninja_preset, self.settings.ninja_optimized)
+            != (settings.backend, settings.ninja_preset, settings.ninja_optimized) { self.eye_wave = None; }
         self.fishing_wave=None;
         self.settings=settings;
         self.trim_tidewater_effects();
@@ -2367,7 +1808,7 @@ impl OceanGpu {
         });
         let identity=|v:Option<(FishingWaveRequest,usize)>|v.map(|(q,slot)|(q.map,q.cast,slot));
         if identity(next)!=identity(self.fishing_wave_request) {
-            // Discard old results, retaining the scratch buffers/pipelines.
+            // Discard old results, retaining the scratch buffers.
             if let Some(probe)=self.fishing_wave.as_mut(){probe.clear();}
         }
         self.fishing_wave_request=next;
@@ -2383,239 +1824,61 @@ impl OceanGpu {
         let (q,slot)=self.fishing_wave_request?;
         if !self.enabled{return None;}
         if self.backend()==4{return self.tidewater_fishing_sample(q,slot);}
-        let ninja_source=if self.settings.ninja_requested(){
-            Some(self.blue_water.as_ref()?.original_surface.as_ref()?.ninja_eye_source(slot)?)
-        }else{None};
-        let sample=self.fishing_wave.as_ref()?.latest(slot,ninja_source)?;
+        let sample=self.fishing_wave.as_ref()?.latest(slot,self.ninja.as_ref()?.eye_source(slot)?)?;
         let age=self.elapsed-sample.time;
         if !(0.0..=0.3).contains(&age){return None;}
-        Some(FishingWaveSample{request:q,xz:sample.eye_xz,offset:sample.offset(),normal:[0.0,1.0,0.0],time:sample.time})
+        Some(FishingWaveSample{request:q,xz:sample.eye_xz,offset:sample.height,normal:[0.0,1.0,0.0],time:sample.time})
     }
 
     fn encode_point_wave_probe(
         &mut self,device:&wgpu::Device,queue:&wgpu::Queue,encoder:&mut wgpu::CommandEncoder,
         eye:[f32;3],slot:Option<usize>,fishing:bool,
     ) {
-        // Tidewater uses its existing multi-point WaterQuery instead.
-        if self.backend() == 4 { return; }
-        let point_probe=if fishing{&mut self.fishing_wave}else{&mut self.eye_wave};
-        let (Some(blue), Some(slot)) = (self.blue_water.as_ref(), slot) else {
-            if let Some(probe) = point_probe.as_mut() { probe.clear(); }
+        // Tidewater and the lakes know their height on the CPU.
+        let probe=if fishing{&mut self.fishing_wave}else{&mut self.eye_wave};
+        let target=self.ninja.as_ref().zip(slot).and_then(|(ninja,slot)|Some((ninja,slot,ninja.eye_source(slot)?)));
+        let Some((ninja,slot,source))=target else {
+            if let Some(probe)=probe.as_mut(){probe.clear();}
             return;
         };
-        let ninja = if self.settings.ninja_requested() {
-            let Some(surface) = blue.original_surface.as_ref() else {
-                if let Some(probe) = point_probe.as_mut() { probe.clear(); }
-                return;
-            };
-            let Some(source) = surface.ninja_eye_source(slot) else {
-                if let Some(probe) = point_probe.as_mut() { probe.clear(); }
-                return;
-            };
-            Some((surface, source))
-        } else {
-            None
-        };
-        let (map_scales, swell, mut swell_motion) = adapter_waves(&self.settings);
-        swell_motion[3] = self.elapsed;
-        let params = eye_wave::EyeWaveParams {
-            map_scales,
-            ocean_info: [f32::from(u8::from(self.enabled)), 256.0, OCEAN_UNITS_PER_METER, 0.0],
-            swell,
-            swell_motion,
-            eye: [eye[0], eye[2], 0.0, 0.0],
-        };
-        let sampler = &self.render_sampler;
-        let probe = point_probe.get_or_insert_with(|| {
-            eye_wave::EyeWaveProbe::new(device, &blue.displacement_view, sampler, blue.surface_waves.layout())
-        });
-        // The mesh's finest ring; the probe reads the waves at that detail.
-        const NATIVE_PROBE_SPACING_METRES: f32 = 0.5;
-        let native = (ninja.is_none() && probe.has_native()).then(|| eye_wave::NativeProbeInput {
-            swell: hybrid_swell_uniform(&self.settings, self.elapsed),
-            breaker_mode: if self.settings.backend == 2 { self.settings.hybrid_breaker } else { 0 },
-            waves_group: blue.waves(slot).group(&blue.field),
-            eye_xz_metres: [eye[0] / OCEAN_UNITS_PER_METER, eye[2] / OCEAN_UNITS_PER_METER],
-            spacing_metres: NATIVE_PROBE_SPACING_METRES,
-        });
         // Queue writes are visible to all dispatches in this submission.
         // The second solve must not overwrite the camera's query uniform.
-        let ninja_params=if fishing && ninja.is_some(){
+        let params=if fishing{
             Some(&*self.fishing_ninja_params.get_or_insert_with(||device.create_buffer(&wgpu::BufferDescriptor{
                 label:Some("Fishing Ninja point params"),size:80,
                 usage:wgpu::BufferUsages::UNIFORM|wgpu::BufferUsages::COPY_DST,mapped_at_creation:false,
             })))
         }else{None};
-        let time = self.elapsed;
-        probe.encode(queue, encoder, &params, native, slot, ninja.map(|(_, source)| source), |encoder, result| {
-            ninja.and_then(|(surface, _)| surface.ninja.as_ref()).is_some_and(|renderer| {
-                renderer.encode_eye(device, queue, encoder, slot, blue.waves(slot).group(&blue.field),
-                    eye.map(|v| v / OCEAN_UNITS_PER_METER), time, NATIVE_PROBE_SPACING_METRES, result,ninja_params)
-            })
-        });
+        let time=self.elapsed;
+        probe.get_or_insert_with(||eye_wave::EyeWaveProbe::new(device))
+            .encode(encoder,slot,source,[eye[0],eye[2]],time,
+                |encoder,result|ninja.encode_eye(device,queue,encoder,slot,eye,time,result,params));
     }
 
     /// Latest rasterized-surface height above pool `slot`'s flat plane at the eye, in
     /// JKA units, a few frames old.
-    /// Blue Water's significant height 4σ (m) per FFT tile (big, medium, small)
-    /// of the spectrum currently built, or None without Blue Water.
-    pub fn blue_tile_heights(&self) -> Option<[f32; 3]> {
-        self.blue_water.as_ref().map(|blue| {
-            let h = blue.field.surface_stats().heights();
-            [h[0], h[1], h[2]]
-        })
-    }
-
-    /// Metres the surface over the eye may have risen since `sample` was solved: a floor for Coast surges and
-    /// readback jitter, plus the swell's peak vertical speed (about 2 ω_p Hs) over the sample's age. None when
-    /// the sample is too old, from before a timeline reset, or the sea has no wavelength.
-    pub fn eye_wave_rise_m(&self, sample: &eye_wave::EyeWaveSample) -> Option<f32> {
-        // No bound yet for Tidewater's sea state or a lake's relief: callers treat the camera as unclassified.
-        if matches!(self.backend(), 3 | 4) { return None; }
-        let age = self.elapsed - sample.time;
-        if !(0.0..=eye_wave::MAX_SAMPLE_AGE_S).contains(&age) {
-            return None;
-        }
-        let field = &self.blue_water.as_ref()?.field;
-        let peak = field.sea().peak_wavelength;
-        if !(peak > 0.0) {
-            return None;
-        }
-        let omega = (std::f64::consts::TAU * 9.81 / peak).sqrt();
-        let height = field.input_parameters().significant_height.max(0.0);
-        Some(eye_wave::RISE_FLOOR_M + (2.0 * omega * height) as f32 * age)
-    }
-
     pub fn eye_wave_sample(&self, slot: usize) -> Option<eye_wave::EyeWaveSample> {
         if self.backend() == 4 { return self.tidewater_eye_sample(slot); }
         if self.backend() == 3 { return self.lake_eye_sample(slot); }
-        let ninja_source = if self.settings.ninja_requested() {
-            Some(self.blue_water.as_ref()?.original_surface.as_ref()?.ninja_eye_source(slot)?)
-        } else {
-            None
-        };
-        self.eye_wave.as_ref()?.latest(slot, ninja_source)
+        self.eye_wave.as_ref()?.latest(slot, self.ninja.as_ref()?.eye_source(slot)?)
     }
 
-    pub fn encode_frame(&mut self, queue:&wgpu::Queue, encoder:&mut wgpu::CommandEncoder, delta:f32) {
-        self.encode_frame_at_rate(queue, encoder, delta, self.settings.updates_per_second);
-    }
-
-    /// Offline screenshots never advance the simulation clock. Execute a whole
-    /// FFT update at the captured time using the existing 0-UPS path. Do not
-    /// change the live UPS cvar or the process-wide Blue Water spread switch.
-    pub fn encode_capture_frame(&mut self, queue:&wgpu::Queue, encoder:&mut wgpu::CommandEncoder) {
+    pub fn encode_frame(&mut self, device:&wgpu::Device, queue:&wgpu::Queue, encoder:&mut wgpu::CommandEncoder, delta:f32) {
         if !self.enabled { return; }
-        // Blue Water's WaveField skips repeated zero-delta updates at an
-        // unchanged phase. That also allows a newly dirty spectrum to publish.
-        self.encode_frame_at_rate(queue, encoder, 0.0, 0.0);
+        self.elapsed += delta.max(0.0);
+        // The Ninja ocean and the lakes step in `prepare_native_surface`, from the clock.
+        if self.settings.backend == 4 { self.simulate_tidewater(device, queue, encoder, delta); }
     }
 
-    fn encode_frame_at_rate(&mut self, queue:&wgpu::Queue, encoder:&mut wgpu::CommandEncoder, delta:f32, updates:f32) {
-        if !self.enabled { return; }
-        if self.settings.backend == 3 {
-            self.elapsed += delta.max(0.0);
-            return;
-        }
-        if self.settings.backend == 4 {
-            self.elapsed += delta.max(0.0);
-            self.simulate_tidewater(queue, encoder, delta);
-            return;
-        }
-        if self.settings.ninja_requested() && !self.settings.ninja_fft() {
-            self.elapsed+=delta.max(0.0);
-            if let Some(blue)=&mut self.blue_water {blue.set_time(self.elapsed);blue.updated_this_frame=false;}
-            self.write_render_uniform(queue);return;
-        }
-        if let Some(blue) = &mut self.blue_water {
-            blue.adapter_enabled = self.settings.blue_water_adapter;
-            blue.encode(queue, encoder, delta, updates, self.settings.blue_water_waves,
-                hybrid_swell_uniform(&self.settings,self.elapsed+delta.max(0.0)),
-                if self.settings.backend == 2 { self.settings.hybrid_breaker } else { 0 },
-                [self.settings.long_waves, self.settings.medium_waves],
-                [self.settings.medium_wave_detail, self.settings.small_wave_detail]);
-            self.elapsed += delta.max(0.0);
-            self.write_render_uniform(queue);
-        }
+    /// Offline screenshots never advance the simulation clock.
+    pub fn encode_capture_frame(&mut self, device:&wgpu::Device, queue:&wgpu::Queue, encoder:&mut wgpu::CommandEncoder) {
+        self.encode_frame(device, queue, encoder, 0.0);
     }
 }
 
-/// Number of phases that should have been issued by `now`. The first phase
-/// starts immediately; remaining phases are paced across one simulation tick.
-/// Slower render FPS can require multiple passes in one frame to keep up.
-fn ocean_phases_due(now:f32, start:f32, period:f32, count:usize) -> usize {
-    if period <= 0.0 { return count; } // 0 UPS means unthrottled simulation
-    let fraction=((now-start).max(0.0)/period).min(1.0);
-    (1+(fraction*count as f32).floor() as usize).min(count)
-}
-
-fn srgb_channel_to_linear(c:f32)->f32 { if c<=0.04045 { c/12.92 } else { ((c+0.055)/1.055).powf(2.4) } }
-fn linear_color(rgb:[f32;3])->[f32;4] { [srgb_channel_to_linear(rgb[0]),srgb_channel_to_linear(rgb[1]),srgb_channel_to_linear(rgb[2]),1.0] }
-
-/// Identical analytic wave parameters for the Hybrid native mesh and eye probe.
-/// xy: travel direction, z: radians/metre, w: amplitude in metres.
-/// xyzw motion: radians/s, horizontal displacement ratio, FFT weight, seconds.
-pub fn hybrid_swell_uniform(settings: &OceanSettings, seconds: f32) -> [[f32; 4]; 2] {
-    let mix = if settings.ninja_requested() && !settings.ninja_fft() { 0.0 }
-        else if settings.ninja_requested() { 1.0 }
-        else if settings.backend == 2 { settings.hybrid_fft_blend.clamp(0.0, 1.0) } else { 1.0 };
-    let authored = settings.hybrid_swell;
-    // Travel direction follows the FFT swell direction (same angle convention).
-    let angle = settings.blue_water_waves.direction.to_radians();
-    let frequency = std::f32::consts::TAU * OCEAN_UNITS_PER_METER / authored.wavelength;
-    // The Godot ocean used authored.amplitude as the master height for both its FFT
-    // and Gerstner swell. Hybrid uses Blue Water's significant wave height
-    // for the FFT, so link the analytic swell to that same master slider.
-    // Keep the Gerstner amplitude knob as a relative calibration: at the
-    // Blue Water default height its pre-existing strength is unchanged.
-    // Cache the reference sea state: building it every draw/pool would add
-    // unnecessary CPU work to the hot per-frame uniform path.
-    static REFERENCE_WAVE_HEIGHT: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
-    let reference_height = *REFERENCE_WAVE_HEIGHT
-        .get_or_init(|| BlueWaterWaves::default().height.max(0.001));
-    let wave_height_scale = if settings.hybrid_swell_absolute { 1.0 } else {
-        settings.blue_water_waves.height.max(0.0) / reference_height
-    };
-    let amplitude = if settings.ninja_requested() { 0.0 } else {
-        authored.amplitude / OCEAN_UNITS_PER_METER * (1.0 - mix) * wave_height_scale
-    };
-    let horizontal = 0.9 * authored.steepness
-        / (authored.amplitude * std::f32::consts::TAU / authored.wavelength).max(0.00001);
-    [
-        [angle.cos(), -angle.sin(), frequency, amplitude],
-        [std::f32::consts::TAU * authored.speed / authored.wavelength, horizontal, mix, seconds],
-    ]
-}
-
-/// Scales, swell and swell motion of the Blue Water wave textures as the JKA
-/// optics pass and the eye probe read them: Blue Water's own 1,024/181/31 m
-/// tiles for Hybrid, no waves for lakes and Tidewater (which has its own FFT).
-fn adapter_waves(settings: &OceanSettings) -> ([[f32; 4]; OCEAN_CASCADES], [f32; 4], [f32; 4]) {
-    let cascades = blue_water_core::QualityTier::High.cascades();
-    let mut scales: [[f32; 4]; OCEAN_CASCADES] = std::array::from_fn(|i| {
-        let size = cascades[i].size as f32;
-        [1.0 / size, -1.0 / size, 0.0, 0.0]
-    });
-    if settings.backend != 2 {
-        return (scales, [0.0; 4], [0.0; 4]);
-    }
-    let [swell, mut motion] = hybrid_swell_uniform(settings, 0.0);
-    let fft_weight = motion[2];
-    for scale in &mut scales { scale[2] = fft_weight; scale[3] = fft_weight; }
-    motion[2] = 1.0; // Blue Water FFT already encodes its own horizontal chop.
-    // With no FFT reads there is no adapter scale tag to sample. The
-    // analytic-only budget is known exactly on the CPU.
-    if settings.hybrid_breaker > 0 && fft_weight <= 0.0 {
-        let compression = (swell[3] * swell[2] * motion[1]).abs();
-        let budget = if settings.hybrid_breaker == 2 { 1.15 } else { 0.9 };
-        motion[1] *= (budget / compression.max(1e-5)).min(1.0);
-    }
-    (scales, swell, motion)
-}
-
-fn make_render_uniform(enabled: bool, settings: &OceanSettings) -> OceanRenderUniform {
+fn make_render_uniform(enabled: bool) -> OceanRenderUniform {
     OceanRenderUniform {
-        map_scales: adapter_waves(settings).0,
+        map_scales: [[0.0; 4]; OCEAN_CASCADES],
         ocean_info: [if enabled { 1.0 } else { 0.0 }, 256.0, OCEAN_UNITS_PER_METER, 0.0],
         sun_direction_intensity: [-0.3, -0.8, -0.2, 1.0],
         authored_bounds: [0.0; 4],
@@ -2628,31 +1891,9 @@ fn make_render_uniform(enabled: bool, settings: &OceanSettings) -> OceanRenderUn
     }
 }
 
-fn storage_entry(binding:u32,read_only:bool)->wgpu::BindGroupLayoutEntry { wgpu::BindGroupLayoutEntry { binding,visibility:wgpu::ShaderStages::COMPUTE,ty:wgpu::BindingType::Buffer{ty:wgpu::BufferBindingType::Storage{read_only},has_dynamic_offset:false,min_binding_size:None},count:None } }
-fn uniform_entry(binding:u32)->wgpu::BindGroupLayoutEntry { uniform_layout_entry(binding,wgpu::ShaderStages::COMPUTE) }
-fn uniform_layout_entry(binding:u32,visibility:wgpu::ShaderStages)->wgpu::BindGroupLayoutEntry { wgpu::BindGroupLayoutEntry { binding,visibility,ty:wgpu::BindingType::Buffer{ty:wgpu::BufferBindingType::Uniform,has_dynamic_offset:false,min_binding_size:None},count:None } }
-fn bg_buffer<'a>(binding:u32,buffer:&'a wgpu::Buffer)->wgpu::BindGroupEntry<'a> { wgpu::BindGroupEntry{binding,resource:buffer.as_entire_binding()} }
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn lake_settings_resolve_without_fft_or_saved_setting_changes() {
-        let mut settings = OceanSettings::default();
-        settings.backend = 3;
-        let saved = settings;
-        let resolved = settings.resolved_for_gpu().sanitize();
-        assert!(!resolved.blue_water_adapter && !resolved.interaction);
-        assert_eq!(resolved.optics.caustics, 0.0);
-        let uniform = make_render_uniform(true, &resolved);
-        assert!(uniform.map_scales.iter().all(|s| s[2] == 0.0 && s[3] == 0.0));
-        assert_eq!(uniform.swell, [0.0; 4]);
-        assert_eq!(uniform.swell_motion, [0.0; 4]);
-        assert_eq!(uniform.foam_color[3], 0.0);
-        assert_eq!(uniform.appearance_b[0], 1.0);
-        assert_eq!(settings, saved);
-    }
 
     #[test]
     fn mask_tiles_follow_the_outline_not_single_triangles() {
@@ -2674,88 +1915,6 @@ mod tests {
         // An exact duplicate face must not hide the outline.
         let doubled = [square[0], square[1], square[0]];
         assert_eq!(build_mask_tiles::<8, 4>(&doubled, [-50.0, -50.0], [150.0, 150.0]), tiles);
-    }
-
-    #[test]
-    fn hybrid_gerstner_default_is_identical_to_fft_only() {
-        let mut settings = OceanSettings::default();
-        settings.backend = 2;
-        let data = hybrid_swell_uniform(&settings, 5.0);
-        assert_eq!(data[0][3], 0.0, "default Gerstner must add no displacement");
-        assert_eq!(data[1][2], 1.0, "default FFT contribution must be untouched");
-        let (scales, swell, _) = adapter_waves(&settings);
-        assert_eq!(swell[3], 0.0);
-        for scale in scales { assert_eq!(scale[2], 1.0); }
-    }
-
-    #[test]
-    fn hybrid_gerstner_mix_scales_both_wave_systems() {
-        let mut settings = OceanSettings::default();
-        settings.backend = 2;
-        settings.hybrid_fft_blend = 0.5;
-        let data = hybrid_swell_uniform(&settings, 10.0);
-        assert_eq!(data[1][2], 0.5);
-        assert!((data[0][3] - 1.6).abs() < 0.0001);
-        assert_eq!(data[1][3], 10.0);
-        let (scales, swell, _) = adapter_waves(&settings);
-        assert_eq!(swell[3], data[0][3]);
-        for scale in scales { assert_eq!(scale[2], 0.5); }
-        settings.hybrid_fft_blend = 0.0;
-        let gerstner = hybrid_swell_uniform(&settings, 10.0);
-        assert_eq!(gerstner[1][2], 0.0);
-        assert!((gerstner[0][3] - 3.2).abs() < 0.0001);
-    }
-
-    #[test]
-    fn hybrid_master_wave_height_scales_gerstner_and_preserves_mix() {
-        let mut settings = OceanSettings::default();
-        settings.backend = 2;
-        settings.hybrid_fft_blend = 0.5;
-        let reference_height = settings.blue_water_waves.height;
-        assert!(reference_height > 0.0);
-        let baseline = hybrid_swell_uniform(&settings, 5.0);
-        assert!((baseline[0][3] - 1.6).abs() < 0.0001);
-        assert_eq!(baseline[1][2], 0.5);
-
-        settings.blue_water_waves.height = reference_height * 2.0;
-        let doubled = hybrid_swell_uniform(&settings, 5.0);
-        assert!((doubled[0][3] - baseline[0][3] * 2.0).abs() < 0.0001);
-        assert_eq!(doubled[1][2], baseline[1][2]);
-        // The eye-height probe sources the same parameters.
-        assert_eq!(adapter_waves(&settings).1[3], doubled[0][3]);
-
-        settings.blue_water_waves.height = 0.0;
-        let flat = hybrid_swell_uniform(&settings, 5.0);
-        assert_eq!(flat[0][3], 0.0, "zero master height must remove Gerstner");
-        assert_eq!(flat[1][2], 0.5, "the cross-sea mix must not change");
-        assert_eq!(adapter_waves(&settings).1[3], 0.0);
-
-        // The separate authored Gerstner height still behaves as a multiplier.
-        settings.blue_water_waves.height = reference_height;
-        settings.hybrid_swell.amplitude *= 1.5;
-        let adjusted = hybrid_swell_uniform(&settings, 5.0);
-        assert!((adjusted[0][3] - baseline[0][3] * 1.5).abs() < 0.0001);
-    }
-
-    #[test]
-    fn hybrid_breaker_analytic_only_adapter_keeps_native_budget() {
-        let mut settings = OceanSettings::default();
-        settings.backend = 2;
-        settings.hybrid_fft_blend = 0.0;
-        settings.blue_water_waves.height = 55.8;
-        settings.hybrid_swell.steepness = 0.8;
-        let raw = hybrid_swell_uniform(&settings, 0.0);
-        let (_, original, motion) = adapter_waves(&settings);
-        assert_eq!(motion[1], raw[1][1]);
-        for (mode, budget) in [(1, 0.9), (2, 1.15), (3, 0.9)] {
-            settings.hybrid_breaker = mode;
-            let (_, swell, motion) = adapter_waves(&settings);
-            let compression = (swell[3] * swell[2] * motion[1]).abs();
-            assert!((compression - budget).abs() < 1e-5);
-            assert_eq!(swell[3], original[3], "limiting must preserve vertical height");
-            assert_eq!(hybrid_swell_uniform(&settings, 0.0), raw,
-                "native mesh/probe must receive the raw swell and apply their shared GPU limiter once");
-        }
     }
 
     #[test]
@@ -3042,122 +2201,18 @@ mod tests {
 }
 
 #[cfg(test)]
-mod ocean_phase_scheduler_tests {
-    use super::*;
-
-    #[test]
-    fn spreads_fifteen_passes_over_one_tick() {
-        assert_eq!(ocean_phases_due(0.0, 0.0, 1.0/24.0, 15), 1);
-        assert_eq!(ocean_phases_due(1.0/48.0, 0.0, 1.0/24.0, 15), 8);
-        assert_eq!(ocean_phases_due(1.0/24.0, 0.0, 1.0/24.0, 15), 15);
-        assert_eq!(ocean_phases_due(0.005, 0.0, 1.0/24.0, 15), 2);
-    }
-
-    #[test]
-    fn mesh_lod_deadlines_keep_32_and_24_hz_without_frame_quantization() {
-        for fps in [60,120,240,1000] {
-            let mut next = [0.0f32;2];
-            let mut delivered = [0usize;2];
-            for frame in 0..fps*5 {
-                let now = frame as f32/fps as f32;
-                for (i,hz) in [32.0,24.0].iter().enumerate() {
-                    if ocean_lod_deadline(&mut next[i],now,*hz) { delivered[i]+=1; }
-                }
-            }
-            for (i,hz) in [32.0,24.0].iter().enumerate() {
-                assert!((delivered[i] as f32/5.0 - hz).abs() < 1.0,
-                    "{fps} fps mesh region {i}: expected {hz}, delivered {:?}",delivered);
-            }
-        }
-    }
-
-    #[test]
-    fn handles_zero_rate_and_clamps_overdue_phases() {
-        assert_eq!(ocean_phases_due(0.0, 0.0, 0.0, 15), 15);
-        assert_eq!(ocean_phases_due(10.0, 0.0, 1.0/60.0, 16), 16);
-        assert_eq!(ocean_phases_due(-1.0, 0.0, 1.0/60.0, 16), 1);
-    }
-}
-
-#[cfg(test)]
-mod ocean_capture_tests {
-    use super::*;
-    use futures_lite::future::block_on;
-
-    /// A screenshot must publish waves on the first render even when its
-    /// configured gameplay UPS is nonzero and the clock never advances.
-    #[test]
-    #[ignore = "requires a Vulkan GPU"]
-    fn frozen_capture_publishes_fft_once() {
-        block_on(async {
-            let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-                backends: wgpu::Backends::VULKAN,
-                ..wgpu::InstanceDescriptor::new_without_display_handle()
-            });
-            let adapter = instance.request_adapter(&Default::default()).await.unwrap();
-            let (device, queue) = adapter.request_device(&wgpu::DeviceDescriptor {
-                required_limits: adapter.limits(), ..Default::default()
-            }).await.unwrap();
-            let layout = OceanGpu::create_render_layout(&device);
-            let lake_normal = blue_water_gpu::lakes::LakePipeline::normal_map(&device, &queue, &[128, 128, 255, 255], 1, 1);
-            let settings = OceanSettings { backend: 2, updates_per_second: 48.0, ..Default::default() };
-            let mut ocean = OceanGpu::new(&device, &layout, settings, &lake_normal);
-            ocean.set_enabled(&queue, true);
-            ocean.set_time(37.25);
-            let clock = ocean.capture_time();
-            for face in 0..6 {
-                let mut encoder = device.create_command_encoder(&Default::default());
-                ocean.encode_capture_frame(&queue, &mut encoder);
-                let submission = queue.submit([encoder.finish()]);
-                device.poll(wgpu::PollType::Wait { submission_index: Some(submission),
-                    timeout: Some(std::time::Duration::from_secs(60)) }).unwrap();
-                assert_eq!(ocean.capture_time(), clock);
-                assert_eq!(ocean.settings.updates_per_second, 48.0);
-                let blue = ocean.blue_water.as_ref().unwrap();
-                assert_eq!(blue.wave_revision, 1, "face {face}");
-                assert_eq!(blue.updated_this_frame, face == 0);
-            }
-        });
-    }
-}
-
-#[cfg(test)]
 mod ocean_backend_selection_tests {
-    use super::{BlueWaterOptics, OceanSettings};
+    use super::OceanSettings;
 
     #[test]
-    fn hybrid_appearance_controls_both_media_without_mutating_native_settings() {
-        let mut settings = OceanSettings::default();
-        settings.backend = 2;
+    fn water_appearance_resolves_without_mutating_the_saved_settings() {
+        let mut settings = OceanSettings { backend: 2, ..Default::default() };
         settings.hybrid_transparency = 2.0;
         settings.hybrid_water_color = [0.8, 0.3, 0.1];
+        let saved = settings;
         let resolved = settings.resolved_for_gpu().sanitize();
         assert_eq!(resolved.optics.fog_color, [0.8, 0.3, 0.1]);
-        assert_eq!(resolved.blue_water_optics.fog_color, [0.8, 0.3, 0.1]);
         assert_eq!(resolved.optics.transparency, super::optics::Settings::default().transparency * 2.0);
-        assert_eq!(resolved.blue_water_optics.transparency, 2.0);
-        assert_eq!(settings.blue_water_optics, BlueWaterOptics::default());
-    }
-
-    #[test]
-    fn hybrid_caustic_modes_are_exclusive() {
-        let mut hybrid = OceanSettings::default();
-        hybrid.backend = 2;
-        hybrid.optics.caustics = 3.0;
-        for mode in [0, 1, 2] {
-            hybrid.hybrid_caustics_mode = mode;
-            let resolved = hybrid.resolved_for_gpu();
-            assert_eq!(resolved.receiver_caustics_strength(), 0.0);
-            assert_eq!(resolved.blue_water_caustics_mode, mode);
-            // Do not zero the master value: native modes still need it.
-            assert_eq!(resolved.optics.caustics, 3.0);
-        }
-        for mode in [3, 4] {
-            hybrid.hybrid_caustics_mode = mode;
-            let resolved = hybrid.resolved_for_gpu();
-            assert_eq!(resolved.blue_water_caustics_mode, mode);
-            assert_eq!(resolved.receiver_caustics_strength(), 3.0);
-            assert_eq!(resolved.sanitize().blue_water_caustics_mode, mode);
-        }
+        assert_eq!(settings, saved);
     }
 }

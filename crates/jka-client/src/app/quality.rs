@@ -61,18 +61,17 @@ impl QualityPreset {
     /// `cg_shadows` already owns the derived cascaded-shadow boolean.
     pub(super) fn settings(self) -> Vec<(&'static str, &'static str)> {
         // Shitter keeps the optimized PVS Auto/portal plan active. The earlier
-        // 660 FPS Off vs 550 FPS Auto measurement predated the cached-frustum
+        // 660 FPS Off vs 550 FPS Auto measurement predated the plane-frustum
         // change and must be rechecked under otherwise identical conditions.
-        // r_igpuAB 19 = fast CPU A/B 3 (single encoder + state cache) plus the
-        // experimental +16 per-frame main-view frustum planes. Never silently
+        // r_igpuAB 3 = single encoder + state cache. Never silently
         // substitute PVS Off: it can render more surfaces and masks visibility
-        // regressions. Users can still A/B Off/Auto and 3/19 manually.
+        // regressions. Users can still A/B Off/Auto manually.
         if self == Self::Shitter {
             let mut settings = Self::Minimal.settings();
             for (name, value) in &mut settings {
                 match *name {
                     "r_pvsMode" => *value = "auto", // portal/cluster draw plans, NOT Off
-                    "r_igpuAB" => *value = "19", // A/B 3 + cached main-view frustum planes
+                    "r_igpuAB" => *value = "3", // single encoder + state cache
                     "r_igpuMemoryAB" => *value = "1", // Depth16Unorm (latched)
                     "r_rgb565" => *value = "1", // native RGB565 swapchain when supported (latched)
                     "r_competitiveAB" => *value = "5", // retained for ordinary renderer A/B; the grid-world path bypasses authored stages
@@ -197,7 +196,6 @@ impl QualityPreset {
                 ("r_grass", "0"),
                 ("r_ocean", "0"),
                 ("r_saberMarks", "legacy"),
-                ("r_oceanUpdates", "24"),
                 ("r_footprints", "off"),
                 ("r_reflectionQuality", "off"),
                 ("r_chromaticAberration", "0"),
@@ -246,7 +244,6 @@ impl QualityPreset {
                 ("r_grass", "0"),
                 ("r_ocean", "0"),
                 ("r_saberMarks", "legacy"),
-                ("r_oceanUpdates", "30"),
                 ("r_footprints", "2d"),
                 ("r_reflectionQuality", "legacy"),
                 ("r_chromaticAberration", "0"),
@@ -288,7 +285,7 @@ impl QualityPreset {
         ]);
         // Reset Shitter's performance overrides when applying ANY other preset.
         // These are intentionally owned here (not merely changed by clicking
-        // Shitter) so another tier never inherits cached-frustum A/B or D16.
+        // Shitter) so another tier never inherits its CPU A/B bits or D16.
         // Framebuffer formats are latched by the video-settings framework.
         // Neither cvar must independently restart the renderer.
         settings.extend([
@@ -640,7 +637,7 @@ mod tests {
         assert!(anisotropy_index < filter_index, "anisotropy=0 must not undo ShitteR NEAREST");
         for (name, on, off) in [
             ("r_pvsMode", "auto", "auto"),
-            ("r_igpuAB", "19", "0"),
+            ("r_igpuAB", "3", "0"),
             ("r_igpuMemoryAB", "1", "0"),
             ("r_rgb565", "1", "0"),
             ("r_fragmentShaderMode", "5", "5"),
@@ -662,7 +659,7 @@ mod tests {
         let shitter_igpu_mode: u8 = shitter.iter()
             .find(|(name, _)| *name == "r_igpuAB")
             .unwrap().1.parse().unwrap();
-        assert_eq!(shitter_igpu_mode, 3 | 16, "Shitter needs the optimized main-view frustum on top of the fastest CPU A/B");
+        assert_eq!(shitter_igpu_mode, 3, "Shitter needs the fastest CPU A/B");
         assert!(shitter.contains(&("r_pvsMode", "auto")), "Shitter must retain PVS portal/cluster plans");
         for preset in QualityPreset::ALL {
             let settings = preset.settings();

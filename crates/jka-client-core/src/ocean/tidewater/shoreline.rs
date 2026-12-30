@@ -1,6 +1,6 @@
 //! Extract a connected breaker contour from the same dry/wet BSP samples as Ninja Coast.
 //! All positions after the row reversal are Tidewater XZ metres.
-use super::{super::upstream_coast::Source, OCEAN_UNITS_PER_METER};
+use super::{super::coast_bed::Source, OCEAN_UNITS_PER_METER};
 use glam::Vec2;
 use std::{collections::HashMap, sync::Arc, thread::JoinHandle};
 

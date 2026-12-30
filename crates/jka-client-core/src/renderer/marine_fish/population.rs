@@ -197,7 +197,7 @@ impl Population {
         let side=span.map(|v|((v*key.cell/(TILE_METERS*U)).ceil() as usize).clamp(1,MAX_TILES_SIDE));
         let step=[span[0]/side[0] as f32,span[1]/side[1] as f32];
         // Each tile has its own random numbers, so the order they are built in does not matter.
-        let mut tiles=crate::ocean::upstream_coast::background_map(side[0]*side[1],|i| {
+        let mut tiles=crate::ocean::coast_bed::background_map(side[0]*side[1],|i| {
             let (x,z)=(i%side[0],i/side[0]);
             let tile=[1.0+x as f32*step[0],1.0+(x+1) as f32*step[0],1.0+z as f32*step[1],1.0+(z+1) as f32*step[1]];
             let mut p=Self::empty(Arc::clone(&habitat),tile);

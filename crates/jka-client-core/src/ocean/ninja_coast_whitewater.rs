@@ -3,7 +3,7 @@
 //! the simulation WGSL (spawn/update ported from UE's generated GPU HLSL) and the
 //! sprite material; this module owns the particle storage, the per-tick dispatch
 //! and the sprite pipeline drawn right after the Coast surface.
-use blue_water_gpu::original_surface::OriginalSurfacePipeline;
+use blue_water_gpu::ninja_surface::SurfaceLayouts;
 use jka_river::river_ninja::checked_scope;
 
 const PARTICLE_BYTES: u64 = 80;
@@ -49,7 +49,7 @@ fn texture_ty(dimension: wgpu::TextureViewDimension) -> wgpu::BindingType {
 
 impl Shared {
     /// `surface` is the composed Coast surface module (it carries `ninja_ww_vertex`/`ninja_ww_fragment`).
-    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, base: &OriginalSurfacePipeline, waves: &wgpu::BindGroupLayout,
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, base: &SurfaceLayouts,
         surface: &wgpu::ShaderModule, format: wgpu::TextureFormat, samples: u32) -> Result<Option<Self>, String> {
         let (Some(source), Some(curl_bytes)) = (jka_ninja::coast_whitewater_sim_wgsl(), jka_ninja::coast_whitewater_curl_field()) else {
             return Ok(None);
@@ -81,8 +81,7 @@ impl Shared {
         let draw_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("Coast whitewater sprites"),
             entries: &[entry(16, vf, storage_ty(true)), entry(17, vf, uniform_ty())] });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("Coast whitewater sprites"),
-            bind_group_layouts: &[Some(&base.camera_layout), Some(&base.surface_layout), Some(waves), Some(&base.environment_layout),
-                Some(&draw_layout)], immediate_size: 0 });
+            bind_group_layouts: &[Some(&base.camera), Some(&base.surface), Some(&base.environment), Some(&draw_layout)], immediate_size: 0 });
         // MI_SpriteMaterial_Light2 overrides BLEND_Translucent: straight alpha over the scene.
         let blend = wgpu::BlendState {
             color: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::SrcAlpha, dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
@@ -145,12 +144,6 @@ pub(super) struct Tick<'a> {
     pub clamp_cm: f32,
     /// r_ninjaCoastDebug (sprite debug views 9/10).
     pub debug: f32,
-    /// r_ninjaCoastWhitewater: scale on UE's spawn rate (host density control; 0 off).
-    pub spawn_scale: f32,
-    /// r_ninjaCoastWhitewaterOpacity: host scale on the sprites' displayed alpha.
-    pub opacity: f32,
-    /// r_ninjaCoastShoreDepth (UE cm, 0 = everywhere): spawn only over a bed shallower than this.
-    pub shore_cm: f32,
     pub inputs: [&'a wgpu::TextureView; 4],
 }
 
@@ -168,7 +161,7 @@ impl Particles {
         let draw = make("Coast whitewater draw", 16, wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST);
         queue.write_buffer(&counters, 0, &[0u8; 32]);
         queue.write_buffer(&args, 0, &[0u8; ARGS_BYTES as usize]);
-        queue.write_buffer(&draw, 0, bytemuck::cast_slice(&[clamp_cm, 0.0, 1.0, 0.0]));
+        queue.write_buffer(&draw, 0, bytemuck::cast_slice(&[clamp_cm, 0.0, 0.0, 0.0]));
         let draw_group = |buffer: &wgpu::Buffer| device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("Coast whitewater sprites"),
             layout: &shared.draw_layout, entries: &[
                 wgpu::BindGroupEntry { binding: 16, resource: buffer.as_entire_binding() },
@@ -187,7 +180,7 @@ impl Particles {
 
     pub fn encode(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, shared: &Shared,
         clamp_sampler: &wgpu::Sampler, tick: &Tick<'_>) {
-        queue.write_buffer(&self.draw, 0, bytemuck::cast_slice(&[tick.clamp_cm, tick.debug, tick.opacity, 0.0]));
+        queue.write_buffer(&self.draw, 0, bytemuck::cast_slice(&[tick.clamp_cm, tick.debug, 0.0, 0.0]));
         if !(tick.delta > 0.0) { return; }
         self.pending = (self.pending + tick.delta).min(0.25);
         if self.pending < MIN_TICK_SECONDS { return; }
@@ -216,10 +209,10 @@ impl Particles {
         let p = tick.trace;
         let params: [[f32; 4]; 4] = [[p[0], p[1], p[2], delta], [tick.trace_size_m, tick.trace_size_m, 1.0, tick.time],
             [tick.owner[0], tick.owner[1], tick.owner[2], tick.clamp_cm],
-            [previous[0], previous[1], previous[2], jka_ninja::COAST_WHITEWATER_SPAWN_RATE * tick.spawn_scale]];
+            [previous[0], previous[1], previous[2], jka_ninja::COAST_WHITEWATER_SPAWN_RATE]];
         let mut bytes = Vec::with_capacity(80);
         bytes.extend_from_slice(bytemuck::cast_slice(&params));
-        bytes.extend_from_slice(bytemuck::cast_slice(&[shared.capacity, self.frame, 0x2f6b_1d3au32, tick.shore_cm.max(0.0).to_bits()]));
+        bytes.extend_from_slice(bytemuck::cast_slice(&[shared.capacity, self.frame, 0x2f6b_1d3au32, 0]));
         queue.write_buffer(&self.params, 0, &bytes);
         let src = if self.ticked { self.current } else { 0 };
         let group = &self.sim_groups.as_ref().expect("whitewater groups").1[src];

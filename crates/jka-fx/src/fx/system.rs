@@ -180,7 +180,7 @@ pub struct FxDecalSpawn {
 /// consumes its single identity bone just as it does for rigid MD3s.
 #[derive(Clone, Debug)]
 pub struct BakedFxMesh {
-    pub mesh_key: Arc<str>,
+    pub mesh_key: crate::renderer::MeshKey,
     pub vertices: Arc<Vec<crate::renderer::Ghoul2GpuVertex>>,
     pub indices: Arc<Vec<u32>>,
     pub bones: Arc<Vec<crate::renderer::Ghoul2GpuBone>>,

@@ -128,7 +128,7 @@ impl FrameReader {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum MixPart { Direct, Wet, Native }
-struct Input { reader: FrameReader, control: Arc<Control>, part: MixPart, water_mix: f32 }
+struct Input { reader: FrameReader, control: Arc<Control>, part: MixPart, water_mix: f32, stamp: Option<Box<super::latency::Stamp>> }
 impl Drop for Input {
     fn drop(&mut self) { self.control.finished.store(true, Ordering::Release); }
 }
@@ -152,7 +152,8 @@ impl Mixer {
         self.reap_retired();
         let control = Arc::new(Control { stopped: AtomicBool::new(false), finished: AtomicBool::new(false),
             paused: AtomicBool::new(false), speed: AtomicU32::new(1.0f32.to_bits()), source_water: AtomicBool::new(false) });
-        let input = Input { reader: FrameReader::new(source, !legacy), control: Arc::clone(&control), part, water_mix: 0.0 };
+        let input = Input { reader: FrameReader::new(source, !legacy), control: Arc::clone(&control), part, water_mix: 0.0,
+            stamp: super::latency::take_pending() };
         // On overflow/disconnect the rejected Input is dropped and marks the
         // returned handle finished. Never block the simulation or audio thread.
         let _ = self.sender.try_send(input);
@@ -176,7 +177,7 @@ fn mixer_with_block(rate: NonZeroU32, block_frames: usize) -> (Mixer, MixerSourc
     (Mixer { sender, clock: Arc::clone(&clock), retired: std::sync::Mutex::new(retired) },
         MixerSource { receiver, active: Vec::with_capacity(MAX_INPUTS), retire,
             clock, rate, block_frames, block: [[0.0; 2]; LIVE_BLOCK_FRAMES],
-            cursor: block_frames * 2, diagnostic_game: false, water_filters: None })
+            cursor: block_frames * 2, diagnostic_game: false, water_filters: None, latency: Default::default() })
 }
 
 pub(super) struct MixerSource {
@@ -190,6 +191,7 @@ pub(super) struct MixerSource {
     cursor: usize,
     diagnostic_game: bool,
     water_filters: Option<[super::underwater::UnderwaterFilter; 2]>,
+    latency: super::latency::CallbackClock,
 }
 impl MixerSource {
     pub(super) fn enable_acoustic_stems(&mut self) { self.diagnostic_game = true; }
@@ -213,8 +215,11 @@ impl MixerSource {
                 Self::retire_input(&self.retire, self.active.remove(i));
             } else { i += 1; }
         }
+        let frames = self.clock.load(Ordering::Relaxed);
+        self.latency.observe(frames);
         for _ in 0..MAX_INPUTS {
-            let Ok(input) = self.receiver.try_recv() else { break; };
+            let Ok(mut input) = self.receiver.try_recv() else { break; };
+            if let Some(stamp) = input.stamp.take() { self.latency.picked_up(stamp, frames, self.rate.get()); }
             if !input.control.stopped.load(Ordering::Acquire) && self.active.len() < MAX_INPUTS {
                 self.active.push(input);
             } else { Self::retire_input(&self.retire, input); }
@@ -347,10 +352,12 @@ impl DeviceConfig {
         let channels = usize::from(self.config.channels);
         let rate = self.rate();
         let mut last_call: Option<std::time::Instant> = None;
+        super::latency::reset_device();
         self.device.build_output_stream(&self.config, move |data: &mut [T], _| {
             let started = std::time::Instant::now();
             let period_us = (data.len() / channels.max(1)) as u64 * 1_000_000 / u64::from(rate.max(1));
             CB_PERIOD_US.store(period_us, Ordering::Relaxed);
+            super::latency::begin_callback((data.len() / channels.max(1)) as u32, rate);
             CB_CALLBACKS.fetch_add(1, Ordering::Relaxed);
             if let Some(last) = last_call {
                 let gap = started.duration_since(last).as_micros() as u64;

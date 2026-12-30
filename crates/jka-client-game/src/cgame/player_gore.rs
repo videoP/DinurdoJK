@@ -9,12 +9,12 @@
 
 use std::sync::Arc;
 
-use crate::renderer::{Ghoul2GpuBone, Ghoul2GpuVertex};
+use crate::renderer::{Ghoul2GpuBone, Ghoul2GpuVertex, MeshKey};
 
 /// One GPU-skinned body surface of a presented frame.
 #[derive(Clone)]
 pub struct GpuSnap {
-    pub mesh_key: Arc<str>,
+    pub mesh_key: MeshKey,
     pub vertices: Arc<Vec<Ghoul2GpuVertex>>,
     pub indices: Arc<Vec<u32>>,
     pub bones: Arc<Vec<Ghoul2GpuBone>>,
@@ -27,8 +27,8 @@ pub struct GpuSnap {
 /// subset of triangles that carry the mark.
 #[derive(Clone)]
 pub struct GoreSurface {
-    pub base_key: Arc<str>,
-    pub key: Arc<str>,
+    pub base_key: MeshKey,
+    pub key: MeshKey,
     pub vertices: Arc<Vec<Ghoul2GpuVertex>>,
     pub indices: Arc<Vec<u32>>,
 }
@@ -261,8 +261,8 @@ pub fn project_gore(
             continue;
         }
         out.push(GoreSurface {
-            base_key: Arc::clone(&snap.mesh_key),
-            key: Arc::from(format!("{}#gore{id}", snap.mesh_key)),
+            base_key: snap.mesh_key.clone(),
+            key: MeshKey::new(format!("{}#gore{id}", snap.mesh_key)),
             vertices: Arc::new(vertices),
             indices: Arc::new(indices),
         });
@@ -292,7 +292,7 @@ mod tests {
     fn quad() -> GpuSnap {
         let bone = Ghoul2GpuBone { row0: [1.0, 0.0, 0.0, 0.0], row1: [0.0, 1.0, 0.0, 0.0], row2: [0.0, 0.0, 1.0, 0.0] };
         GpuSnap {
-            mesh_key: Arc::from("m#lod0#surface0"),
+            mesh_key: MeshKey::new("m#lod0#surface0"),
             vertices: Arc::new(vec![
                 vertex([-20.0, 0.0, -20.0]),
                 vertex([20.0, 0.0, -20.0]),

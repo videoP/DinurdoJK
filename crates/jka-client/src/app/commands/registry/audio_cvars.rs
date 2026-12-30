@@ -1293,6 +1293,17 @@ app_cvars! {
         ]
     }
 
+    APP_S_LATENCYTRACE {
+        runtime: CvarDef::new("s_latencyTrace", "0", "0|1", "Log how long each started sound takes, in milliseconds: from the button press or the snapshot to the play call, on to the mixer, and to the end of the device buffer. Driver and hardware delay come on top. Not archived.", CvarType::Bool, CvarFlags::NONE, LatchScope::None,
+            |_app: &App| CvarValue::Bool(crate::audio::latency::enabled()),
+            |_app, value| {
+                let CvarValue::Bool(on) = value else { unreachable!() };
+                crate::audio::latency::set_enabled(on);
+                Ok(())
+            }),
+        config: CvarBinding::NONE,
+        implementations: []
+    }
     APP_S_EALDEBUG {
         runtime: CvarDef::new(
                 "s_ealDebug", "0", "0..9",

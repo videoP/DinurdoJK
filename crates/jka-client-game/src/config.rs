@@ -739,7 +739,7 @@ fn config_section(name: &str) -> usize {
         3
     } else if matches(&["r_ghoul2", "r_lod", "r_pvs", "r_novis", "r_faceplane", "r_world", "r_model", "r_grass", "r_terrain", "r_distancecull", "r_occlusion", "r_patch", "r_bsp", "r_foliage", "fs_allowasset"] ) {
         4
-    } else if matches(&["r_sun", "r_shadow", "r_light", "r_rt", "r_ambient", "r_ssr", "r_reflect", "r_mirror", "r_cascade", "r_contactshadow", "r_staticbspao", "r_ssao", "r_aofields", "r_aohalfres", "r_capsuleshadows", "r_entitysun"]) {
+    } else if matches(&["r_sun", "r_shadow", "r_light", "r_rt", "r_ambient", "r_ssr", "r_reflect", "r_mirror", "r_cascade", "r_contactshadow", "r_staticbspao", "r_ssao", "r_aofields", "r_aohalfres", "r_playershadow", "r_entitysun"]) {
         5
     } else if matches(&["r_gamma", "r_hdr", "r_tonemap", "r_autoexposure", "r_glow", "r_bloom", "r_fxaa", "r_smaa", "r_taa", "r_halation", "r_color", "r_lut", "r_crt", "r_film", "r_saturation", "r_contrast", "r_vibrance", "r_exposure", "r_splittoning", "r_post", "r_brightness", "r_dof", "r_depthoffield", "r_motionblur"]) {
         6
@@ -1137,7 +1137,7 @@ mod tests {
             "djk-shitter-ab-{}-{:?}.cfg", std::process::id(), std::thread::current().id()
         ));
         let mut video = VideoSettings::default();
-        video.igpu_ab = 19;
+        video.igpu_ab = 3;
         video.igpu_memory_ab = 1;
         video.rgb565 = 1;
         video.collision_world = true;
@@ -1147,7 +1147,7 @@ mod tests {
             &ClientPresentationSettings::default(), &AudioSettings::default()).unwrap();
         let text = fs::read_to_string(&path).unwrap();
         for (name, value) in [
-            ("r_igpuAB", "19"), ("r_igpuMemoryAB", "1"), ("r_rgb565", "1"),
+            ("r_igpuAB", "3"), ("r_igpuMemoryAB", "1"), ("r_rgb565", "1"),
             ("r_collisionWorld", "1"), ("r_shitterPrecompute", "1"),
             ("r_competitiveAB", "5"),
         ] {
@@ -1155,7 +1155,7 @@ mod tests {
         }
         assert!(!text.contains("r_qualityPreset"));
         let loaded = load_video_settings(&path);
-        assert_eq!(loaded.igpu_ab, 19);
+        assert_eq!(loaded.igpu_ab, 3);
         assert_eq!(loaded.igpu_memory_ab, 1);
         assert_eq!(loaded.rgb565, 1);
         assert!(loaded.collision_world);

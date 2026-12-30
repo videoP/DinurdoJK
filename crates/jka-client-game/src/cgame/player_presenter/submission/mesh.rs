@@ -3,6 +3,7 @@ use crate::cgame::player_presenter::{
     Arc, Ghoul2GpuBone, Ghoul2GpuMeshSource, Ghoul2GpuVertex, GlmModel, GlmSurface, HashMap,
     JiggleProfile, Matrix3x4, Vec3,
 };
+use crate::renderer::MeshKey;
 use jka_assets::body_shape::shapes::{weld_key, SizeField};
 
 pub(in crate::cgame::player_presenter) fn gpu_vertex_from_glm(
@@ -613,25 +614,25 @@ pub(in crate::cgame::player_presenter) fn build_gpu_mesh_source(
     // The renderer keeps meshes by key: an updated download needs a new one.
     let download = jka_assets::downloaded::serial(&qpath)
         .map_or_else(String::new, |serial| format!("#download{serial}"));
-    let base_key = Arc::<str>::from(format!(
+    let base_key = format!(
         "{qpath}#lod{}#surface{}{}{download}",
         lod_index,
         surface.surface_index,
         if two_sided { "#twosided" } else { "" },
-    ));
-    let base_key = if scalp_hair { Arc::<str>::from(format!("{base_key}#hair_scalp_v1")) } else { base_key };
-    let base_key = match body.key {
-        Some(body) => Arc::<str>::from(format!("{base_key}#body_v2_{body:016x}")),
+    );
+    let base_key = if scalp_hair { format!("{base_key}#hair_scalp_v1") } else { base_key };
+    let base_key = MeshKey::new(match body.key {
+        Some(body) => format!("{base_key}#body_v2_{body:016x}"),
         None => base_key,
-    };
+    });
     let cpu_indices = Arc::new(cpu_indices);
     let (key, vertices, indices) = match promoted {
         Some((vertices, indices)) => (
-            Arc::<str>::from(format!("{base_key}#promoted_v3")),
+            MeshKey::new(format!("{base_key}#promoted_v3")),
             Arc::new(vertices),
             Arc::new(indices),
         ),
-        None => (Arc::clone(&base_key), Arc::clone(&base_vertices), Arc::clone(&cpu_indices)),
+        None => (base_key.clone(), Arc::clone(&base_vertices), Arc::clone(&cpu_indices)),
     };
     Ok(Arc::new(Ghoul2GpuMeshSource {
         ao_groups: std::sync::OnceLock::new(),

@@ -34,7 +34,7 @@ const CONE_GROWTH_LIMIT: f32 = DIRECT_RANGE;
 const MAX_DIRECT_LIGHTS: usize = 4;
 const CACHE_VERSION: u32 = 2; // Dominant-bone V3 fit layout is unchanged.
 const TILE: u32 = 8; // 8x8 half-res pixels = 16x16 full-res.
-// One atlas of square full-size slots (r_characterShadowMaxTiles). A slot
+// One atlas of square full-size slots (r_playerShadowMaxTiles). A slot
 // holds one full tile, four 1/2 tiles or sixteen 1/4 tiles (buddy split).
 pub(in crate::renderer) const MAX_MAP_TILES: usize = 64;
 // Most tile draws per frame: 64 characters (the shader's 64-bit group mask)
@@ -68,7 +68,7 @@ impl SlotPacker {
         Some(parent)
     }
 }
-/// r_characterShadowMapSize / Softness / MaxTiles / BlurQuality.
+/// r_playerShadowMapSize / Softness / MaxTiles / BlurQuality.
 #[derive(Clone, Copy, PartialEq)]
 pub(in crate::renderer) struct MapConfig {
     pub tile: u32,
@@ -117,7 +117,8 @@ struct Capsule {
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct DirectLight {
-    // xyz = direction (0/2) or position (1); w = type (2 = mapped sun).
+    // xyz = direction (0/2/3) or position (1); w = type (2 = mapped sun,
+    // 3 = lightgrid light only where the detected sun is blocked).
     source: [f32; 4],
     // weight, maximum reach, positional cutoff, reserved.
     params: [f32; 4],
@@ -127,7 +128,7 @@ struct DirectLight {
 struct Group {
     rect: [f32; 4],    // NDC lower left / upper right
     light: [f32; 4],   // toward the sun (grid light without one), unused
-    params: [f32; 4],  // any direct, unused, sun range, mesh instance mask
+    params: [f32; 4],  // any direct, darkest overlap, sun range, mesh instance mask
     span: [u32; 4],    // first record, capsule/node/RT vertex count; z = V4 direct reference, w = independent direct-light count
     low: [f32; 4],     // xyz caster bounds, w minimum direct softness radius
     high: [f32; 4],    // xyz caster bounds, w local-light weight without a visibility map
@@ -546,7 +547,7 @@ fn tile_level(config: MapConfig, lo: Vec3, hi: Vec3, view_proj: Mat4, width: u32
     let level = if px >= tile * 0.5 { 0 } else if px >= tile * 0.25 { 1 } else { 2 };
     level.min(max_level(config))
 }
-/// Smallest tile kept at 16 texels or more (r_characterShadowMapSize 32: 1/2).
+/// Smallest tile kept at 16 texels or more (r_playerShadowMapSize 32: 1/2).
 fn max_level(config: MapConfig) -> usize {
     (0..=2).rev().find(|&level| config.tile >> level >= 16).unwrap_or(0)
 }
@@ -705,6 +706,7 @@ impl CapsuleShadows {
         relight: Option<EntitySunRelight>,
         relit_world: bool,
         sun: Option<Vec3>,
+        detected_sun: bool,
         dlights: &[EntityDlight],
         transient_count: usize,
         lamp_sources: u32,
@@ -788,7 +790,7 @@ impl CapsuleShadows {
                 skins
                     .iter()
                     .map(|s| FitSource {
-                        key: &s.mesh_key,
+                        key: s.mesh_key.name(),
                         vertices: &s.vertices,
                     })
                     .collect()
@@ -883,7 +885,16 @@ impl CapsuleShadows {
                     sun_dir = sun.unwrap_or(Vec3::ZERO);
                     if sun.is_none() { sun_l = 0.0; }
                 }
-                let total = (sun_l + grid_l + ambient_l).max(1e-6);
+                // A detected sun has no share in the lightgrid estimate. Where the
+                // receiver map admits it, it stands for the probe's directed light;
+                // elsewhere the lightgrid direction keeps that same light.
+                let detected = detected_sun && !relit_world;
+                let direct_l = if detected {
+                    if let Some(dir) = sun { sun_dir = dir; }
+                    sun_l = sun_l.max(grid_l);
+                    sun_l
+                } else { sun_l + grid_l };
+                let total = (direct_l + ambient_l).max(1e-6);
                 let mut candidates: Vec<(f32, usize, DirectLight)> = Vec::new();
                 let mut transient_total = 0.0f32;
                 for (index, dl) in dlights.iter().take(transient_count).enumerate() {
@@ -951,7 +962,7 @@ impl CapsuleShadows {
                     let weight = base * grid_l / denominator * coherence * elevation(dir)
                         * (1.0 - smoothstep(0.0, 0.35, lamp_budget));
                     candidates.push((grid_l, usize::MAX, DirectLight {
-                        source: dir.extend(0.0).to_array(), params: [weight, DIRECT_RANGE, 0.0, 0.0],
+                        source: dir.extend(if detected { 3.0 } else { 0.0 }).to_array(), params: [weight, DIRECT_RANGE, 0.0, 0.0],
                     }));
                 }
                 candidates.retain(|(_,_,l)| l.params[0].is_finite() && l.params[0] > 0.001);
@@ -1038,7 +1049,8 @@ impl CapsuleShadows {
             frame.groups.push(Group {
                 rect,
                 light: [0.0; 4],
-                params: [direct, 0.0, 0.0, 0.0],
+                // No light's weight exceeds this, so overlapping shadows stop here too.
+                params: [direct, (base * direct_strength).clamp(0.0, 1.0), 0.0, 0.0],
                 span: [start as u32, (frame.capsules.len() - start) as u32, 0, light_count as u32],
                 low: low.extend(MIN_SOFTNESS).to_array(),
                 high: high.extend(0.0).to_array(),

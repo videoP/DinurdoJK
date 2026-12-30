@@ -1791,7 +1791,7 @@ app_cvars! {
     }
 
     APP_R_CACHEDWORLDTEXEL {
-        runtime: CvarDef::new("r_cachedWorldTexel", "8", "1..64", "Target cached world lighting density in JKA units per texel: direct sun, lamps, sky and World GI. Existing BSP UV layout; device/bake budgets may reduce effective density. Changing this rebuilds generated lighting.", CvarType::Int { min: 1, max: 64 }, CvarFlags::ARCHIVE, LatchScope::None,
+        runtime: CvarDef::new("r_cachedWorldTexel", "8", "1..64", "Target cached world lighting density in JKA units per texel: direct sun, lamps, sky and World GI (Live: lamps only). Existing BSP UV layout; device/bake budgets may reduce effective density. Changing this rebuilds generated lighting.", CvarType::Int { min: 1, max: 64 }, CvarFlags::ARCHIVE, LatchScope::None,
             |_app| CvarValue::Int(crate::renderer::cached_world_texel() as i32),
             |app, value| {
                 if let CvarValue::Int(v) = value { crate::renderer::set_cached_world_texel(v as u32); app.mark_config_dirty(); app.publish_ui(); }
@@ -2921,7 +2921,7 @@ app_cvars! {
     }
 
     APP_R_RELIGHTAMBIENTAUTO {
-        runtime: CvarDef::new("r_relightAmbientAuto", "1", "0|1", "Use authored map ambient and minimum light (_minlight) in Baked and Live relighting; 0 replaces both with manual ambient.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
+        runtime: CvarDef::new("r_relightAmbientAuto", "1", "0|1", "Use authored map ambient and minimum light (_minlight) in Baked and Live relighting, faded by time of day and clouds, and dimmed and tinted by rain, snow and sand through their Weather light settings; 0 replaces both with manual ambient, which does not fade.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
             |app| CvarValue::String(app.video.relight_ambient_auto.to_string()), |app,value| App::cvar_set_relight_ambient_auto(app, APP_R_RELIGHTAMBIENTAUTO.entry.name, &value.to_string())).with_text_setter(App::cvar_set_relight_ambient_auto, None),
         config: CvarBinding { load_video: Some(|settings, _name, value, _context| { settings.relight_ambient_auto = parse_bool(value).unwrap_or(settings.relight_ambient_auto); }), archive: Some((26082, |state| state.video.relight_ambient_auto.to_string())), ..CvarBinding::NONE },
         implementations: [impl App { fn cvar_set_relight_ambient_auto(app: &mut Self, name: &str, value: &str) -> Result<(), String> {
@@ -4207,13 +4207,13 @@ app_cvars! {
     }
 
     APP_R_IGPUAB {
-        runtime: CvarDef::new("r_igpuAB", "", "0..31", "CPU-throughput A/B bitmask (archived, 0=unchanged): +1 single encoder (disable optional world split); +2 cache repeated model bind groups; +4 eligible opaque/alpha-test model render bundles; +8 alternate Ghoul2 bone/draw staging write_buffer_with; +16 cached main-view clip planes (8-corner AABB cull replacement). Combine by addition; compare 3 vs 19. Does not change shader/visual quality, renderer preset, post, or legacy blending.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
+        runtime: CvarDef::new("r_igpuAB", "", "0..15", "CPU-throughput A/B bitmask (archived, 0=unchanged): +1 single encoder (disable optional world split); +2 cache repeated model bind groups; +4 eligible opaque/alpha-test model render bundles; +8 alternate Ghoul2 bone/draw staging write_buffer_with. Combine by addition. Does not change shader/visual quality, renderer preset, post, or legacy blending.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
             |app| CvarValue::String(App::cvar_get_r_igpuab(app)),
             |app, value| App::cvar_set_r_igpuab(app, APP_R_IGPUAB.entry.name, &value.to_string())
         ).with_text_setter(App::cvar_set_r_igpuab, None),
         config: CvarBinding {
             load_video: Some(|settings, _name, value, _context| {
-                settings.igpu_ab = value.trim().parse::<u8>().ok().filter(|v| *v <= 31).unwrap_or(settings.igpu_ab);
+                settings.igpu_ab = value.trim().parse::<u8>().ok().filter(|v| *v <= 15).unwrap_or(settings.igpu_ab);
             }),
             archive: Some((37125, |state| state.video.igpu_ab.to_string())),
             ..CvarBinding::NONE
@@ -4223,8 +4223,8 @@ app_cvars! {
                 crate::renderer::igpu_ab_mode().to_string()
             }
             fn cvar_set_r_igpuab(&mut self, name: &str, value: &str) -> Result<(), String> {
-                let mode = value.trim().parse::<u8>().ok().filter(|mode| *mode <= 31)
-                    .ok_or_else(|| format!("{name}: expected 0..31 (bitmask +1 encoder, +2 state, +4 bundles, +8 staging, +16 clip planes)"))?;
+                let mode = value.trim().parse::<u8>().ok().filter(|mode| *mode <= 15)
+                    .ok_or_else(|| format!("{name}: expected 0..15 (bitmask +1 encoder, +2 state, +4 bundles, +8 staging)"))?;
                 crate::renderer::set_igpu_ab_mode(mode);
                 if self.video.igpu_ab != mode {
                     self.video.igpu_ab = mode;
@@ -4232,12 +4232,11 @@ app_cvars! {
                 }
                 self.render_command(RenderCommand::SetIgpuAbMode(mode));
                 self.console_status = format!(
-                    "iGPU CPU A/B {mode}: encoder={} bind-cache={} model-bundles={} Ghoul2-staging={} cached-frustum={} (0=original)",
+                    "iGPU CPU A/B {mode}: encoder={} bind-cache={} model-bundles={} Ghoul2-staging={} (0=original)",
                     if mode & 1 != 0 { "single" } else { "configured" },
                     if mode & 2 != 0 { "forced" } else { "configured" },
                     if mode & 4 != 0 { "forced" } else { "configured" },
                     if mode & 8 != 0 { "write_buffer_with" } else { "write_buffer" },
-                    if mode & 16 != 0 { "on" } else { "off" },
                 );
                 Ok(())
             }
@@ -4245,7 +4244,7 @@ app_cvars! {
     }
 
     APP_R_ENCODERFINISHTHREADS {
-        runtime: CvarDef::new("r_encoderFinishThreads", "", "0|1|2", "A/B finalization: 0 original encoder; 1 split world/model-post encoders finished serially; 2 finish world on a persistent worker concurrently with remaining recording/finish (default). Same-frame ordered submit. CPU raster at any MSAA level, no promoted map water/optics/RT/planar views. Session-only.", CvarType::String, CvarFlags::NONE, LatchScope::None,
+        runtime: CvarDef::new("r_encoderFinishThreads", "", "0|1|2", "A/B finalization: 0 original encoder; 1 split world/model-post encoders finished serially; 2 finish world and models on two persistent workers concurrently with remaining recording/finish (default). Same-frame ordered submit. Any MSAA level, with or without RT. Session-only.", CvarType::String, CvarFlags::NONE, LatchScope::None,
             |app: &App| CvarValue::String(app.video.encoder_finish_threads.to_string()),
             |app, value| App::cvar_set_r_encoderfinishthreads(app, APP_R_ENCODERFINISHTHREADS.entry.name, &value.to_string())
         ).with_text_setter(App::cvar_set_r_encoderfinishthreads, None),
@@ -6266,6 +6265,34 @@ app_cvars! {
                                 format!("{name}: expected off|candidates|selected|texture|applied|binding")
                             })?;
                         self.sync_planar_reflection_debug();
+                        self.publish_ui();
+                    }
+                    Ok(())
+                }
+            }
+        ]
+    }
+
+    APP_R_MERGETEST {
+        runtime: CvarDef::new("r_mergeTest", "", "0..1", "Measuring switch: 1 merges world draws as bindless textures would at best. Walls show wrong textures; compare FPS with 0. Session-only.", CvarType::String, CvarFlags::NONE, LatchScope::None,
+         |app| CvarValue::String(App::cvar_get_r_mergetest(app)),
+         |app, value| App::cvar_set_r_mergetest(app, APP_R_MERGETEST.entry.name, &value.to_string())
+        ).with_text_setter(App::cvar_set_r_mergetest, None),
+        config: CvarBinding {
+                default: Some(|state| {
+                    bool_value(state.video.merge_test)
+                 }),
+                ..CvarBinding::NONE
+            },
+        implementations: [
+            impl App {
+                fn cvar_get_r_mergetest(&self) -> String {
+                    bool_value(self.video.merge_test)
+                }
+                fn cvar_set_r_mergetest(&mut self, name: &str, value: &str) -> Result<(), String> {
+                    {
+                        self.video.merge_test = Self::parse_cvar_bool(name, value)?;
+                        self.render_command(RenderCommand::SetMergeTest(self.video.merge_test));
                         self.publish_ui();
                     }
                     Ok(())

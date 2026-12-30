@@ -60,11 +60,7 @@ pub(crate) fn digest(text: &str) -> String {
         .replace(", model_prepare_threads: 2, model_index_upload_cache: false, ghoul2_batch_key_cache: false", "")
         .replace(", model_state_cache: false, dynamic_batch_draws: true, world_compact_min_draws: 1", "")
         .replace(", dynamic_light_falloff: ", ", rt_denoiser_mode: 0, dynamic_light_falloff: ")
-        .replace("OceanSettings { interaction: false, interaction_strength: 1.0, interaction_splash_mode: 3, interaction_debug: false, ", "OceanSettings { ")
-        .replace("interaction_splash_mode: 3, ", "")
-        .replace(", hybrid_swell_absolute: false", "")
-        .replace(", long_waves: 0, medium_waves: 0, small_wave_detail: 1.0, medium_wave_detail: 1.0", "")
-        .replace("interaction_lifetime: 2.5, interaction_fade: 1.0, interaction_damping: 2.0, interaction_edge_fade: 81.92, ", "")
+        .replace("OceanSettings { interaction: false, interaction_strength: 1.0, ", "OceanSettings { ")
         // The prediction backend/rounding cvars were deleted. Preserve the old
         // NetworkSettings Debug-layout for unrelated frozen compatibility hashes.
         .replace(", idrive: true", "")
@@ -247,11 +243,6 @@ pub(crate) fn assert_snapshot(name: &str, actual: &str) {
                     && !line.starts_with("seta r_marineFish ")
                     && !line.starts_with("seta r_oceanInteraction ")
                     && !line.starts_with("seta r_oceanInteractionStrength ")
-                    && !line.starts_with("seta r_oceanInteractionFx ")
-                    && !line.starts_with("seta r_oceanInteractionLifetime ")
-                    && !line.starts_with("seta r_oceanInteractionFade ")
-                    && !line.starts_with("seta r_oceanInteractionDamping ")
-                    && !line.starts_with("seta r_oceanInteractionEdgeFade ")
                     && !line.starts_with("seta in_mouserepeat ")
                     && !line.starts_with("seta in_mouserepeatDelay ")
                     && !line.starts_with("seta in_confineCursor ")
@@ -287,7 +278,8 @@ pub(crate) fn assert_snapshot(name: &str, actual: &str) {
                 let cvar_name = line.split_whitespace().next().unwrap_or_default();
                 if matches!(cvar_name, "cg_predictbackend" | "cg_snapmode" | "r_detailtexture"
                     | "r_cascadedshadows" | "r_entityshadowlight" | "r_entitysunlighting"
-                    | "r_sunoverride" | "r_voxelprobegi" | "cg_crosshairimage" | "r_jigglephysics" | "r_staticbspaostrength") {
+                    | "r_sunoverride" | "r_voxelprobegi" | "cg_crosshairimage" | "r_jigglephysics" | "r_staticbspaostrength"
+                    | "r_oceancaustics" | "r_oceanfoamcolor" | "r_oceanupdates") {
                     return false; // No longer registered; previous behavior is intentionally gone.
                 }
                 name != "config-matrix.txt" || (cvar_name != "r_hdr" && crate::app::cvar_registry().find(cvar_name).is_some())
@@ -296,9 +288,10 @@ pub(crate) fn assert_snapshot(name: &str, actual: &str) {
             .collect();
     }
     if name.ends_with(".cfg") {
-        // Retired lighting cvars are hardcoded to their defaults and no longer archived.
-        const RETIRED: [&str; 7] = ["seta cg_crosshairImage ", "seta r_rtDenoiser ", "seta r_sunOverride ", "seta r_entitySunLighting ",
-            "seta r_voxelProbeGI ", "seta r_cascadedShadows ", "seta r_entityShadowLight "];
+        // Retired lighting and ocean cvars are no longer archived.
+        const RETIRED: [&str; 10] = ["seta cg_crosshairImage ", "seta r_rtDenoiser ", "seta r_sunOverride ", "seta r_entitySunLighting ",
+            "seta r_voxelProbeGI ", "seta r_cascadedShadows ", "seta r_entityShadowLight ",
+            "seta r_oceanCaustics ", "seta r_oceanFoamColor ", "seta r_oceanUpdates "];
         expected = expected.lines().filter(|line| !RETIRED.iter().any(|key| line.starts_with(key))).map(|line| format!("{line}\n")).collect();
     }
     if name == "changed.cfg" {
@@ -502,26 +495,16 @@ fn notification_cvar_addition_loads_and_archives_its_current_default() {
 fn ocean_interaction_controls_load_archive_and_reject_nonfinite_strength() {
     let fixture = Fixture::new();
     let path = fixture.0.join("ocean.cfg");
-    fs::write(&path,"seta r_oceanInteraction 1\nseta r_oceanInteractionStrength 64\nseta r_oceanInteractionDebug 1\nseta r_oceanInteractionLifetime 4\nseta r_oceanInteractionFade 1.5\nseta r_oceanInteractionDamping 0.7\nseta r_oceanInteractionEdgeFade 64\n").unwrap();
+    fs::write(&path,"seta r_oceanInteraction 1\nseta r_oceanInteractionStrength 64\n").unwrap();
     let settings=config::load_video_settings(&path);
     assert!(settings.ocean_settings.interaction);
     assert_eq!(settings.ocean_settings.interaction_strength,64.0);
     assert_eq!(settings.ocean_settings.sanitize().interaction_strength,64.0);
-    assert_eq!(settings.ocean_settings.interaction_lifetime,4.0);
-    assert_eq!(settings.ocean_settings.interaction_fade,1.5);
-    assert_eq!(settings.ocean_settings.interaction_damping,0.7);
-    assert_eq!(settings.ocean_settings.interaction_edge_fade,64.0);
-    assert!(!settings.ocean_settings.interaction_debug);
     config::save_video_settings(&path,settings,&crate::keybinds::Bindings::default(),
         &config::ClientPresentationSettings::default(),&config::AudioSettings::default()).unwrap();
     let saved=fs::read_to_string(&path).unwrap();
     assert!(saved.contains("seta r_oceanInteraction \"1\""));
     assert!(saved.contains("seta r_oceanInteractionStrength \"64\""));
-    assert!(saved.contains("seta r_oceanInteractionLifetime \"4\""));
-    assert!(saved.contains("seta r_oceanInteractionFade \"1.5\""));
-    assert!(saved.contains("seta r_oceanInteractionDamping \"0.7\""));
-    assert!(saved.contains("seta r_oceanInteractionEdgeFade \"64\""));
-    assert!(!saved.contains("seta r_oceanInteractionDebug"));
     fs::write(&path,"seta r_oceanInteractionStrength NaN\n").unwrap();
     assert_eq!(config::load_video_settings(&path).ocean_settings.interaction_strength,1.0);
     let registry=crate::app::cvar_registry();

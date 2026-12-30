@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use glam::{Mat3, Vec3};
 
-use crate::renderer::{DynamicModelAlphaMode, DynamicModelSurface, Ghoul2GpuBone};
+use crate::renderer::{DynamicModelAlphaMode, DynamicModelSurface, Ghoul2GpuBone, MeshKey};
 
 const REACH_MS: i32 = 100;
 /// Spending Force under Force Speed throws the smear back this much farther.
@@ -22,7 +22,7 @@ const TELEPORT_DISTANCE: f32 = 256.0;
 #[derive(Clone)]
 struct Part {
     /// First mesh of the part, and which of several equal ones it is (dual hilts).
-    name: Arc<str>,
+    name: MeshKey,
     nth: usize,
     bones: Arc<Vec<Ghoul2GpuBone>>,
     axis: [[f32; 3]; 3],
@@ -72,7 +72,7 @@ impl SpeedSmear {
         }
         if self.strength <= 0.0 { return Vec::new(); }
 
-        let mut meshes: Vec<(usize, &Arc<str>)> = Vec::new();
+        let mut meshes: Vec<(usize, &MeshKey)> = Vec::new();
         let mut smears = Vec::new();
         for (surface, part) in members {
             let (Some(past), Some(skin)) = (past[part].as_ref(), surface.ghoul2_gpu.as_ref()) else { continue };
@@ -159,7 +159,7 @@ fn parts(draws: &[DynamicModelSurface]) -> (Vec<Part>, Vec<(&DynamicModelSurface
         let index = parts.iter().position(|part| Arc::ptr_eq(&part.bones, &skin.bones)
             && part.origin == skin.origin && part.axis == skin.axis).unwrap_or_else(|| {
                 parts.push(Part {
-                    name: Arc::clone(&skin.mesh_key),
+                    name: skin.mesh_key.clone(),
                     nth: parts.iter().filter(|part| part.name == skin.mesh_key).count(),
                     bones: Arc::clone(&skin.bones),
                     axis: skin.axis,

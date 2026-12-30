@@ -36,9 +36,9 @@ bool outsidePool(float2 at) {
 float breaking(float2 x0) {
 	float2 squeeze = 0.0;
 	for (int c = 0; c < 4; c++) {
-		squeeze += oceanDerivatives.SampleLevel(smpLinearRepeat, float3(x0 / ocean.sizes[c].x, float(c)), 0.0).zw;
+		squeeze += oceanDerivativesAt(oceanDerivatives, x0, c, 0.0).zw;
 	}
-	squeeze = squeeze * waterSurface.amplitude + 1.0;
+	squeeze = squeeze * (waterSurface.amplitude * oceanFoamStrain()) + 1.0;
 	return sat((FOLDING - squeeze.x * squeeze.y) * 3.5) * (1.0 - smoothstep(0.0, 0.5, 1.0 - shoreAt(x0).y));
 }
 
@@ -53,7 +53,7 @@ void main(uint3 id : SV_DispatchThreadID) {
 	let at = (float2(cell) + 0.5) * MIST_CELL + spray.mistOffset;
 	// The water over this spot, as waterQueryHeightAtXZ.
 	var x0 = at;
-	for (int i = 0; i < 2; i++) { x0 = at - waterQueryDispAt(x0, 500.0).xz; }
+	for (int i = 0; i < (oceanSailing() ? 5 : 2); i++) { x0 = at - waterQueryDispAt(x0, 500.0).xz; }
 	let height = frame.seaLevel + waterQueryDispAt(x0, 500.0).y;
 
 	let index = id.y * MIST_CELLS + id.x;

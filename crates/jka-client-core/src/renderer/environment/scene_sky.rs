@@ -87,9 +87,10 @@ impl Renderer {
         self.sky_backend == 2 && self.ponlai_relight.environment().is_some()
     }
 
-    /// How much of the map's own sky the clouds laid over it cover, 0..1. Ponlai's sky dims its own key.
+    /// How much of the sky the clouds cover, 0..1: over the map's own sky, or Ponlai's. The relit sun is the engine's
+    /// and not Ponlai's key, so nothing else puts it behind Ponlai's clouds.
     pub(in crate::renderer) fn overlay_cloud_cover(&self) -> f32 {
-        if self.sky_backend == 2 || !self.ponlai_capture_requested() { return 0.0; }
+        if !self.ponlai_clouds_enabled || !self.ponlai_capture_requested() { return 0.0; }
         let settings = &self.blue_water_environment;
         settings.ponlai_cloud_cover[usize::from(settings.ponlai_weather.min(6))].clamp(0.0, 1.0)
     }
@@ -104,7 +105,10 @@ impl Renderer {
     }
 
     fn scene_light(&self) -> CelestialLight {
-        if let Some(light) = self.ponlai_relight.water_light().filter(|_| self.ponlai_lights_scene()) { return light; }
+        if let Some(mut light) = self.ponlai_relight.water_light().filter(|_| self.ponlai_lights_scene()) {
+            light.intensity *= self.water_direct_fraction();
+            return light;
+        }
         let sun = self.map_sky_sun();
         if self.sun_override && self.blue_water_night() {
             return CelestialLight { direction: -Vec3::from_array(sun.direction), color: Vec3::from_array(sun.color), night: true,

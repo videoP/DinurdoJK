@@ -444,20 +444,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "blue-water-fx"
-version = "0.1.0"
-dependencies = [
- "blue-water-core",
- "blue-water-gpu",
- "blue-water-render",
- "bytemuck",
- "futures-lite",
- "glam 0.33.9",
- "naga_oil",
- "wgpu",
-]
-
-[[package]]
 name = "blue-water-gpu"
 version = "0.1.0"
 dependencies = [
@@ -466,16 +452,6 @@ dependencies = [
  "futures-lite",
  "glam 0.33.9",
  "half",
- "naga_oil",
- "wgpu",
-]
-
-[[package]]
-name = "blue-water-render"
-version = "0.1.0"
-dependencies = [
- "bytemuck",
- "glam 0.33.9",
  "naga_oil",
  "wgpu",
 ]
@@ -1921,7 +1897,6 @@ name = "jka-client-core"
 version = "0.1.0"
 dependencies = [
  "blue-water-core",
- "blue-water-fx",
  "blue-water-gpu",
  "bytemuck",
  "fastnoise-lite",

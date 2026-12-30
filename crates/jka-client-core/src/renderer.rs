@@ -5,8 +5,7 @@
 // The renderer snapshots this once per frame so target selection and drawing agree.
 // Experimental CPU-throughput A/B: mode 0 leaves configured settings unchanged.
 // Bits: 1 single encoder, 2 force bind-group caching, 4 force model bundles,
-// 8 use write_buffer_with for Ghoul2 staging uploads,
-// 16 reuse six precomputed homogeneous frustum planes for main-view AABB tests.
+// 8 use write_buffer_with for Ghoul2 staging uploads.
 static IGPU_AB_MODE: std::sync::atomic::AtomicU8 =
     std::sync::atomic::AtomicU8::new(0);
 
@@ -15,7 +14,7 @@ pub fn igpu_ab_mode() -> u8 {
 }
 
 pub fn set_igpu_ab_mode(mode: u8) {
-    IGPU_AB_MODE.store(mode.min(31), std::sync::atomic::Ordering::Relaxed);
+    IGPU_AB_MODE.store(mode.min(15), std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Alternate staging for the same Ghoul2 upload bytes and ordering.
@@ -31,6 +30,42 @@ fn igpu_ab_model_upload(queue: &wgpu::Queue, buffer: &wgpu::Buffer, bytes: &[u8]
         }
     }
     queue.write_buffer(buffer, 0, bytes);
+}
+
+/// r_frameAB: each bit turns one shipped optimization OFF for a measurement; 0 = shipping.
+pub mod frame_ab {
+    use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
+
+    pub const FINISH: u8 = 1;
+    pub const TRANSFER_TILES: u8 = 2;
+    pub const INLINE_GROUPS: u8 = 4;
+    pub const DEFERRED_BUNDLES: u8 = 8;
+    pub const GROUND_PREDRAW: u8 = 16;
+    pub const PLANE_FRUSTUM: u8 = 32;
+    /// Second concurrent finish: models and see-through draws, apart from post and UI.
+    pub const SCENE_FINISH: u8 = 64;
+    /// Model texture keys kept across frames.
+    pub const TEXTURE_KEYS: u8 = 128;
+    pub const ALL: u8 = 255;
+
+    static MASK: AtomicU8 = AtomicU8::new(0);
+    static FLIP_FRAMES: AtomicU32 = AtomicU32::new(0);
+    static FRAME: AtomicU32 = AtomicU32::new(0);
+
+    pub fn mask() -> u8 { MASK.load(Ordering::Relaxed) }
+    pub fn set_mask(mask: u8) { MASK.store(mask & ALL, Ordering::Relaxed); }
+    pub fn flip_frames() -> u32 { FLIP_FRAMES.load(Ordering::Relaxed) }
+    pub fn set_flip_frames(frames: u32) { FLIP_FRAMES.store(frames, Ordering::Relaxed); }
+
+    /// Mask for the frame being recorded. Call once per frame, on the render thread.
+    pub(in crate::renderer) fn next_frame() -> u8 {
+        let mask = mask();
+        if mask == 0 { return 0; }
+        let flip = flip_frames();
+        if flip == 0 { return mask; }
+        let frame = FRAME.fetch_add(1, Ordering::Relaxed);
+        if frame / flip % 2 == 0 { 0 } else { mask }
+    }
 }
 
 pub use jka_client_core::renderer::controls::*;
@@ -463,7 +498,7 @@ pub use api::{
     CloudForegroundBlade, CompanionId, CompanionSceneView, DynamicModelAlphaMode,
     DynamicModelSurface, DynamicModelVertex, DynamicWireframeClass, EguiRenderData, ModelGeometrySource,
     CapsuleProxyMesh, CapsuleProxySource,
-    FxGpuSpriteInstance, FxGpuSprites, FxGpuResidentSprites, FxGpuResidentFrame, Ghoul2GpuBone, Ghoul2GpuSkinning, Ghoul2GpuVertex, ModelDeform, Ghoul2SkinGore, GlmAoGroup, GlmAoSource, TriangleList, outward_triangle,
+    FxGpuSpriteInstance, FxGpuSprites, FxGpuResidentSprites, FxGpuResidentFrame, Ghoul2GpuBone, Ghoul2GpuSkinning, Ghoul2GpuVertex, ModelDeform, Ghoul2SkinGore, GlmAoGroup, GlmAoSource, MeshKey, TriangleList, outward_triangle,
     InlineModelInstance, InspectorEntityHint, PostEffects, RayTracedRigidInstance, RenderCommand, SunBakeStage,
     BakedSunAutoStatus, BakedSunDirectionStatus,
     RenderSnapshot, StaticImpostorAtlas, StaticImpostorFrame, StaticImpostorInstance, StaticPropFrame, StaticPropSet, StaticPropSurface, VisibilityDebugPolicy, FrontendSceneToken, TileCostCommand, ScreenshotFormat, ModelPbr, SourceMaterialParams, SpectatorHighlight,
@@ -665,8 +700,9 @@ use world::draw::{
     average_skybox_color, claim_ocean_clipmap, draw_world_batch, draw_world_batch_secondary, secondary_batch_range, inspector_index_range,
     ocean_suppresses_batch, hidden_bsp_model_surface,
 };
+pub use world::pipelines::audit_world_program;
 use world::geometry::{
-    build_draw_compaction_groups, make_cull_record, posed_inline_vertices, same_draw_state,
+    build_draw_compaction_groups, build_merge_test_groups, make_cull_record, posed_inline_vertices, same_draw_state,
 };
 #[cfg(test)]
 use world::inline_models::plan_inline_runs;
@@ -838,22 +874,6 @@ const MAX_DYNAMIC_LIGHTS: usize = 512;
 const MAX_LOCAL_SHADOW_LIGHTS: usize = 4;
 const LOCAL_SHADOW_CACHE_SLOTS: usize = 8;
 const LOCAL_SHADOW_MAP_SIZE: u32 = 512;
-
-/// The camera against the water, classified once per frame (`classify_camera_water`) for every consumer.
-/// Whole-screen effects (underwater blur, tint, fog, DOF) switch on `Submerged`, i.e. `camera_water_surface`;
-/// work that changes only submerged pixels (the underwater pass) may skip `Air` alone.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum CameraWater {
-    /// No fresh eye solve: consumers keep their own conservative bounds.
-    #[default]
-    Unknown,
-    /// The near plane stands clearly above pool `slot`'s surface, allowing for the sample's age.
-    Air { slot: usize },
-    /// Above the surface but within that allowance: the near plane may reach the water.
-    Near,
-    /// The eye is inside a water volume (`camera_water_surface` is its top).
-    Submerged,
-}
 const LOCAL_SHADOW_NEAR: f32 = 4.0;
 const LOCAL_SHADOW_RESELECT_DISTANCE: f32 = 192.0;
 const LOCAL_SHADOW_HYSTERESIS: f32 = 1.35;
@@ -1146,7 +1166,6 @@ struct Renderer {
     world_flares_planar: [world_flares::WorldFlareRenderer; PLANAR_REFLECTION_SLOTS],
     world_flares_mode: u8,
     ocean_layout: wgpu::BindGroupLayout,
-    ocean_interaction: crate::ocean::interaction::InteractionGpu,
     ocean_optics_layout: wgpu::BindGroupLayout,
     ocean_optics: crate::ocean::optics::Resources,
     glass_world: Option<glass::WorldPipeline>,
@@ -1184,6 +1203,7 @@ struct Renderer {
     ninja_lava: ninja_lava::NinjaLavaState,
     ninja_slime: ninja_lava::NinjaLavaState,
     ninja_lava_steam: ninja_lava_steam::NinjaLavaSteamState,
+    rolling_fog: snow_clouds::RollingFog,
     ninja_lava_embers: ninja_fire::lava_embers::LavaEmbers,
     /// Developer drains, applied to every live river and to new ones.
     river_drains: Vec<crate::river_runtime::LocalDrain>,
@@ -1226,15 +1246,10 @@ struct Renderer {
     /// RenderSnapshot::fish_seed and fish_claims for this frame.
     fish_seed: Option<u32>,
     fish_claims: Arc<Vec<marine_fish::FishClaim>>,
-    /// This frame's camera/water classification (`classify_camera_water`).
-    camera_water: CameraWater,
-    /// Hybrid only: promoted pool under the eye, and how far its rasterized surface
-    /// there sits above the flat plane (render units, from the GPU probe; 0 = flat).
+    /// Promoted pool under the eye, and how far its drawn surface there sits above
+    /// the flat plane (render units; 0 = flat).
     eye_wave_slot: Option<usize>,
     eye_wave_offset: f32,
-    /// Offset the optics shader adds to its two-cascade lookup near the eye.
-    eye_wave_correction: Option<f32>,
-    eye_wave_log: crate::ocean::eye_wave::EyeWaveLog,
     ocean_enabled: bool,
     marine_fish: marine_fish::MarineFish,
     life_shadows: life_shadows::LifeShadowDecal,
@@ -1246,7 +1261,7 @@ struct Renderer {
     /// Bit per ocean slot: the sky-extension ocean may draw from the camera's
     /// current PVS cluster (see `refresh_ocean_extension_gate`).
     ocean_extension_mask: crate::ocean::OceanSlotMask,
-    upstream_shore_source: Option<Arc<crate::ocean::upstream_coast::Source>>,
+    upstream_shore_source: Option<Arc<crate::ocean::coast_bed::Source>>,
     /// GPU occlusion query: how many ocean samples actually survived depth.
     ocean_visibility: OceanVisibility,
     /// The same query around the Ponlai sky: with no sky pixel on screen its cloud motion holds.
@@ -1480,6 +1495,7 @@ struct Renderer {
     encoder_finish_threads: u32,
     igpu_ab_mode: u8,
     encoder_finisher: Option<frame::finish::EncoderFinisher>,
+    scene_encoder_finisher: Option<frame::finish::EncoderFinisher>,
     spectator_highlight: SpectatorHighlightResources,
     white: GpuImage,
     missing: GpuImage,
@@ -1855,6 +1871,8 @@ struct Renderer {
     pbr_cubemaps: bool,
     /// Parallax occlusion on top of PBR (`r_pom`). Only meaningful while PBR is on.
     pom_enabled: bool,
+    /// r_mergeTest, see `build_merge_test_groups`.
+    merge_test: bool,
     /// Live `r_hmmDistance` / `r_hmmFadeDistance` (upstream `hmmdistance`,
     /// `hmmfadedistance`), consumed by the HMM fade compute pass.
     hmm_fade: [f32; 2],

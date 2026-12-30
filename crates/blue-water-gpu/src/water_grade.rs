@@ -1,7 +1,7 @@
 //! Ponlai's display grade for the water's own light, beside its sky's.
 //! Every water material binds it beside its sky atlas and applies it to
 //! its last color, so only water pixels pay for it; all zero leaves the water as it was.
-use crate::original_surface::placeholder;
+use crate::bindings::placeholder;
 
 /// The mode (0 off, 1 display values, 2 linear ones) and exposure, then the grade's 14 columns.
 pub type Values = [[f32; 4]; 15];

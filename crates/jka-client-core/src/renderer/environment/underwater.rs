@@ -1,6 +1,6 @@
 //! What the camera sees under water (r_underwaterEffects): the stock screen tint, or Tidewater's medium.
-//! The Tidewater ocean composites its own; `ocean::water_medium` covers lakes and stock water, and
-//! river_underwater.slang the rivers. Hybrid keeps Blue Water's view. `ocean::water_medium` also draws the dive
+//! The Tidewater ocean composites its own; `ocean::water_medium` covers the Ninja ocean, lakes and
+//! stock water, and river_underwater.slang the rivers. `ocean::water_medium` also draws the dive
 //! lamp (r_tidewaterDiveLamp) wherever the water does not light itself with it, over the vanilla tint too.
 //! The waterline on the lens and the droplets after surfacing (r_tidewaterAB 8 and 256) belong to the Tidewater view
 //! in every water.
@@ -30,18 +30,16 @@ impl Renderer {
         self.tidewater_underwater_effects() && self.ocean_settings.tidewater.ab & crate::ocean::AB_NO_WATERLINE == 0
     }
 
-    /// The Tidewater view with droplets on the lens after surfacing. Hybrid keeps Blue Water's view.
+    /// The Tidewater view with droplets on the lens after surfacing.
     pub(in crate::renderer) fn lens_droplets_wanted(&self) -> bool {
         self.tidewater_underwater_effects() && self.ocean_settings.tidewater.ab & crate::ocean::AB_NO_LENS == 0
-            && !(self.ocean_enabled && self.ocean_settings.backend == 2)
     }
 
-    /// Tidewater's sea haze over this water: the Tidewater ocean unless r_tidewaterAB 128, lakes and stock water with
-    /// r_seaHaze. Hybrid has Blue Water's aerial perspective.
+    /// Haze over this water: the Tidewater ocean with r_tidewaterPonlaiHaze (Ponlai's own under its sky, else
+    /// Tidewater's), every other water with r_seaHaze.
     pub(in crate::renderer) fn sea_haze_wanted(&self) -> bool {
         match (self.ocean_enabled, self.ocean_settings.backend) {
-            (true, 4) => self.ocean_settings.tidewater.ab & crate::ocean::AB_NO_HAZE == 0,
-            (true, 2) => false,
+            (true, 4) => self.ocean_settings.tidewater.ponlai_haze,
             _ => self.ocean_settings.sea_haze,
         }
     }
@@ -91,7 +89,8 @@ impl Renderer {
         &mut self, eye: Vec3, forward: Vec3, lens_reach: f32, ocean_owners: crate::ocean::OceanSlotMask, render_ocean: bool, dt: f32,
     ) {
         self.ensure_water_medium();
-        let backend = self.ocean_settings.backend;
+        // The Tidewater ocean draws its own medium; every other promoted water has the shared one.
+        let tidewater_ocean = self.ocean_settings.backend == 4;
         // Waves and a lake's relief lift the surface over the eye off its plane.
         let promoted = (render_ocean && self.camera_water_surface > NO_WATER_SURFACE)
             .then_some(self.camera_water_surface + self.eye_wave_offset);
@@ -107,7 +106,7 @@ impl Renderer {
         };
         let tidewater = self.tidewater_underwater_effects();
         let surface = match water {
-            Some(Water::Ocean) if backend == 3 => promoted,
+            Some(Water::Ocean) if !tidewater_ocean => promoted,
             Some(Water::Stock) => stock_surface,
             _ => None,
         };
@@ -119,22 +118,21 @@ impl Renderer {
             .then(|| self.water_under_lens(eye, lens_reach, ocean_owners, render_ocean)).flatten());
         if let Some((kind, surface)) = dipped.filter(|_| tidewater && self.water_medium.is_some()) {
             let light = self.water_light(eye);
-            let lake = kind == Water::Ocean;
-            let pool = self.ocean.as_ref().filter(|_| lake).and_then(|ocean| ocean.lake_at(eye, surface));
+            let promoted = kind == Water::Ocean;
+            let pool = self.ocean.as_ref().filter(|_| promoted).and_then(|ocean| ocean.lake_at(eye, surface));
             let medium = match pool {
                 Some(pool) => Medium::of(crate::ocean::tidewater::pool_medium(&self.ocean_settings, pool), &light),
                 None => Medium::tidewater(&self.ocean_settings, &light),
             };
-            self.camera_medium = Some(CameraMedium { medium, to_sun: light.to_sun, surface, lake,
+            self.camera_medium = Some(CameraMedium { medium, to_sun: light.to_sun, surface, promoted,
                 waterline: (waterline && (surface - eye.y).abs() < lens_reach + LENS_MARGIN).then_some(light),
                 lamps: bytemuck::Zeroable::zeroed(), lamp_extinction: medium.extinction() });
         }
         // The tint: chosen, or standing in for a medium that is compiling or failed.
         let tinted = match water {
             None => false,
-            Some(Water::Ocean) if backend == 2 => false,
             Some(Water::Stock) => self.camera_medium.is_none(),
-            Some(Water::Ocean) if backend == 3 => !tidewater || surface.is_some() && self.camera_medium.is_none(),
+            Some(Water::Ocean) if !tidewater_ocean => !tidewater || surface.is_some() && self.camera_medium.is_none(),
             Some(_) => !tidewater,
         };
         let tint = self.screen_tint(contents, tinted);
@@ -142,7 +140,7 @@ impl Renderer {
         // The dive lamp, where no receiver and no composite of the water's own has it (dive_lamp.rs).
         let overlaid = match water {
             None => false,
-            Some(Water::Ocean) => backend == 3 || backend == 4 && !tidewater && !self.runtime_transient_lights_enabled(),
+            Some(Water::Ocean) => !tidewater_ocean || !tidewater && !self.runtime_transient_lights_enabled(),
             Some(_) => true,
         };
         if !overlaid || self.water_medium.is_none() { return; }
@@ -154,14 +152,14 @@ impl Renderer {
             Vec3::from_array(absorption) + Vec3::from_array(scattering)
         } else { Vec3::ZERO };
         self.camera_medium.get_or_insert(CameraMedium {
-            medium: Medium::CLEAR, to_sun: Vec3::Y, surface: eye.y, waterline: None, lake: false, lamps, lamp_extinction,
+            medium: Medium::CLEAR, to_sun: Vec3::Y, surface: eye.y, waterline: None, promoted: false, lamps, lamp_extinction,
         }).lamps = lamps;
     }
 
-    /// The surface less than `reach` under an eye in the air: a lake's, or stock water's.
+    /// The surface less than `reach` under an eye in the air: a promoted pool's, or stock water's.
     fn water_under_lens(&mut self, eye: Vec3, reach: f32, owners: crate::ocean::OceanSlotMask, render_ocean: bool) -> Option<(Water, f32)> {
         let reach = reach + LENS_MARGIN;
-        if render_ocean && self.ocean_settings.backend == 3 {
+        if render_ocean && self.ocean_settings.backend != 4 {
             let slot = self.eye_wave_slot.filter(|slot| owners & (1 << slot) != 0);
             let plane = slot.and_then(|slot| self.world.as_ref()?.ocean_surfaces.get(slot)).map(|s| s.plane_height);
             if let Some(surface) = plane.map(|plane| plane + self.eye_wave_offset) {

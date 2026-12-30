@@ -50,8 +50,8 @@ struct SnowOut { float4 pos:SV_Position; [[vk::location(0)]] float2 uv:TEXCOORD0
 	// orbital sway from the passing swell (decays ~exp(-k z) with depth)
 	let depth = max( frame.seaLevel - p.y, 0.0 );
 	var sway = (float3)(0.0);
-	sway += oceanDisplacement.SampleLevel(smpLinearRepeat, float3(p.xz/ocean.sizes[ 0 ].x, 0), 3.0).xyz * exp(depth * (-TWO_PI/ocean.sizes[ 0 ].x));
-	sway += oceanDisplacement.SampleLevel(smpLinearRepeat, float3(p.xz/ocean.sizes[ 1 ].x, 1), 3.0).xyz * exp(depth * (-TWO_PI/ocean.sizes[ 1 ].x));
+	sway += oceanDisplacementAt(oceanDisplacement, p.xz, 0, 3.0).xyz * exp(depth * (-TWO_PI/ocean.sizes[ 0 ].x));
+	sway += oceanDisplacementAt(oceanDisplacement, p.xz, 1, 3.0).xyz * exp(depth * (-TWO_PI/ocean.sizes[ 1 ].x));
 	p += float3(sway.x, sway.y * 0.5, sway.z) * 0.8;
 
 	// camera-facing quad, 3-8 mm (a few flecks larger)

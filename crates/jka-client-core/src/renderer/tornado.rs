@@ -73,16 +73,16 @@ const SEA_POINTS: usize = 16;
 type Key = (wgpu::TextureFormat, u32);
 
 /// The light it stands in, as the water has it.
-struct Light {
-    to_sun: Vec3,
+pub(in crate::renderer) struct Light {
+    pub(in crate::renderer) to_sun: Vec3,
     /// Illuminance.
-    sun: Vec3,
+    pub(in crate::renderer) sun: Vec3,
     /// Radiance from above, where there is no atlas.
-    sky: Vec3,
+    pub(in crate::renderer) sky: Vec3,
     /// The relit sky's CubeUV atlas with its texel size and largest level.
-    atlas: Option<(wgpu::TextureView, [f32; 3])>,
+    pub(in crate::renderer) atlas: Option<(wgpu::TextureView, [f32; 3])>,
     /// `DjkWaterGrade`, all zero for none.
-    grade: [[f32; 4]; 15],
+    pub(in crate::renderer) grade: [[f32; 4]; 15],
 }
 
 /// The view the tornado is drawn in.
@@ -205,7 +205,8 @@ impl Renderer {
         self.tornado.prepare(&self.device, &self.queue, &mut self.pipeline_jobs, key, &self.ponlai_grade_lut_view);
     }
 
-    fn tornado_light(&self, at: Vec3) -> Light {
+    /// The outdoor light at a place: the scene's sky with its key and display grade, or the map's own light.
+    pub(in crate::renderer) fn tornado_light(&self, at: Vec3) -> Light {
         let near = self.water_light(at);
         let sky = self.scene_sky.sky(&self.ponlai_relight).filter(|sky| sky.shown && (sky.light.intensity > 0.0 || sky.light.night));
         let atlas = sky.map(|sky| {
@@ -213,10 +214,9 @@ impl Renderer {
             (map.view.clone(), [1.0 / map.layout.width as f32, 1.0 / map.layout.height as f32, map.layout.max_mip as f32])
         });
         let mut grade = [[0.0; 4]; 15];
-        if let Some((columns, mode, exposure)) = self.ponlai_cached_sky.as_ref().filter(|_| sky.is_some() && self.ponlai_lights_scene())
-            .and_then(|sky| sky.water_grade().zip(sky.sky_exposure())).map(|((columns, mode), exposure)| (columns, mode, exposure)) {
-            grade[0] = [mode, self.ponlai_relight.water_exposure(
-                exposure * (11.0 / 16.0) / crate::blue_water_environment::Settings::SUN_REFERENCE_INTENSITY), 0.0, 0.0];
+        if let Some((columns, mode)) = self.ponlai_cached_sky.as_ref().filter(|_| sky.is_some() && self.ponlai_lights_scene())
+            .and_then(|sky| sky.water_grade()) {
+            grade[0] = [mode, 1.0, 0.0, 0.0];
             grade[1..].copy_from_slice(&columns);
         }
         let (to_sun, sun) = sky.map_or((near.to_sun, near.sun), |sky| (sky.light.direction, sky.light.radiance()));

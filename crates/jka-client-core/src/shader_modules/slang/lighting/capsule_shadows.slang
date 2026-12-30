@@ -247,12 +247,15 @@ float3 map_occlusion(MapTile t, float3 p, float3 n, float3 toward) {
 }
 // Per selected light: range fade, facing and authored-sun admission. x
 // weighted map darkness, y that darkness times the penumbra radius (world).
+// Weights are per light, not shares of one total, so overlapping shadows do
+// not add: each darkens what the others left above the common floor.
 float2 evaluate_maps(int2 q, float3 p, Receiver receiver, uint2 candidate) {
     if (all(candidate==uint2(0u))) {return float2(0.0);}
     let n=receiver_normal(q,p,receiver);
     let model=receiver.kind==1u;
     let sample_p=p+n*(model ? 0.5 : 0.0);
     var map_dark=0.0;var penumbra=0.0;
+    var cap=0.0;var remaining=1.0;
     for(uint word=0u;word<2u;word++) {
         var bits=candidate[word];
         while (bits!=0u) {
@@ -260,6 +263,7 @@ float2 evaluate_maps(int2 q, float3 p, Receiver receiver, uint2 candidate) {
             let index=word*32u+bit;
             let g=groups[index];
             let slots=group_maps[index];
+            cap=max(cap,g.params.y);
             for(uint k=0u;k<g.span.w;k++) {
                 let light=g.lights[k];float3 dir;float reach,att;
                 if (!light_ray(g,light,p,dir,reach,att)) {continue;}
@@ -267,7 +271,10 @@ float2 evaluate_maps(int2 q, float3 p, Receiver receiver, uint2 candidate) {
                 if (facing<=0.0) {continue;}
                 var weight=light.params.x*att;
                 var fade_start=0.65;
-                if (light.source.w>=2.0) {
+                if (light.source.w>=3.0) {
+                    // Lightgrid light beside a detected sun: only where that sun is blocked.
+                    if (camera.sun.w>=0.5) {weight*=1.0-receiver_sun(p,n);}
+                } else if (light.source.w>=2.0) {
                     let mapped=camera.sun.w>=0.5 && dot(camera.sun.xyz,dir)>0.98;
                     if (mapped) {weight*=receiver_sun(p,n);}
                     else if (camera.screen.z>0.5) {continue;}
@@ -280,12 +287,15 @@ float2 evaluate_maps(int2 q, float3 p, Receiver receiver, uint2 candidate) {
                 if (hit.x>0.0) {
                     let dark=hit.x*facing*weight*(1.0-smoothstep(reach*fade_start,reach,hit.y));
                     map_dark+=dark;
+                    remaining*=1.0-clamp(dark/max(g.params.y,1e-4),0.0,1.0);
                     penumbra+=dark*max(hit.z,hit.y*t.params.w);
                 }
             }
         }
     }
-    return float2(map_dark,penumbra);
+    if (map_dark<=0.0) {return float2(0.0);}
+    let combined=cap*(1.0-remaining);
+    return float2(combined,penumbra*combined/map_dark);
 }
 // Raw half-resolution input of the gather: (map darkness, darkness x
 // penumbra radius, eye distance, receiver kind).

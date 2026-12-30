@@ -1,6 +1,6 @@
 //! Tidewater `src/ocean/OceanFFT.js:26–51,83–124,177–233,605–634`,
 //! `src/engine/render/Frame.js:51–55,108`, `src/ui/AppUI.js:56–77,95–117`.
-//! WP1 SPEC.md OceanParams layout (224 bytes). Four cascades only, matching WP1/WP2.
+//! WP1 SPEC.md OceanParams layout (224 bytes), then `Sailing`'s 48. Four cascades only, matching WP1/WP2.
 //! The PCG, spectrum, bit reversal and twiddle generation are GPU code, not CPU.
 //! JS Number arithmetic stays f64 until the exact WGSL f32 uniform packing boundary.
 
@@ -8,7 +8,9 @@ pub const FFT_SIZE: u32 = 256;
 pub const CASCADES: usize = 4;
 pub const DEFAULT_CASCADE_SIZES: [f64; CASCADES] = [733.0, 157.0, 33.3, 7.1];
 pub const GRAVITY: f64 = 9.81;
-pub const OCEAN_PARAMS_BYTES: usize = 224;
+pub const OCEAN_PARAMS_BYTES: usize = 272;
+/// `OceanParams.sailing.w`, the swell's phase: rewritten every frame, between wave fields.
+pub const SAILING_PHASE_OFFSET: u64 = 224 + 12;
 const TWO_PI: f64 = std::f64::consts::PI * 2.0;
 const DEG2RAD: f64 = std::f64::consts::PI / 180.0;
 
@@ -72,6 +74,7 @@ pub struct OceanParams {
     pub time: f64,
     pub depth: f64,
     pub seed: u32,
+    pub sailing: Option<Sailing>,
 }
 impl OceanParams {
     /// Explicit little-endian OceanParams ABI; vec4 stride 16, scalar stride 4.
@@ -94,7 +97,83 @@ impl OceanParams {
             f(&mut out, 192 + i * 4, x);
         }
         out[220..224].copy_from_slice(&self.seed.to_le_bytes());
+        if let Some(s) = &self.sailing { arr(&mut out, 224, &s.uniform); }
         out
+    }
+}
+
+/// Cascades a jaPRO map sea replaces: its two physics wave tiles.
+pub const SAILING_TILES: usize = 2;
+/// `SAILING_SEA_FOLD_PERIOD` (bg_sailing.h): every physics wave turns whole times in it.
+pub const SAILING_FOLD_SECONDS: f64 = 4096.0;
+
+/// A jaPRO map ocean's sea (`BG_SailingSea`, what the server and prediction float in) as
+/// Tidewater draws it: `tw_sailing_sea.slang` samples it as bg_sailing.c's `SS_Sample` does.
+#[derive(Clone, Debug)]
+pub struct Sailing {
+    tiles: [f64; SAILING_TILES],
+    /// Where the physics waves end (rad/m).
+    band_end: f64,
+    /// `OceanParams.sailing`, `sailingSwell`, `sailingSwell2`.
+    uniform: [[f64; 4]; 3],
+    /// The swell's radians per second.
+    swell_rate: f64,
+}
+impl Sailing {
+    pub fn new(sea: &jka_movement::SailingSea) -> Self {
+        let units = f64::from(super::super::OCEAN_UNITS_PER_METER);
+        let tiles = [f64::from(sea.tile_sizes[0]), f64::from(sea.tile_sizes[1])];
+        // SS_BuildSpectrum's bandHi[1].
+        let band_end = (8.0 * TWO_PI / f64::from(sea.tile_sizes[2]).max(1.0))
+            .min(std::f64::consts::PI * f64::from(FFT_SIZE) / tiles[1].max(1.0) / 2.0);
+        // SS_Sample's analytic swell.
+        let blend = f64::from(sea.fft_blend).clamp(0.0, 1.0);
+        let (amplitude, wavelength) = (f64::from(sea.swell_amplitude), f64::from(sea.swell_wavelength));
+        let swell = blend < 1.0 && wavelength > 0.0 && amplitude > 0.0;
+        let heading = f64::from(sea.direction_degrees) * DEG2RAD;
+        let steep = (amplitude * TWO_PI / wavelength.max(1e-3)).max(1e-5);
+        Self { tiles, band_end,
+            uniform: [
+                [1.0, blend, f64::from(sea.choppiness), 0.0],
+                if swell { [heading.cos(), -heading.sin(), amplitude / units * (1.0 - blend), TWO_PI * units / wavelength] }
+                    else { [1.0, 0.0, 0.0, 0.0] },
+                [if swell { 0.9 * f64::from(sea.swell_steepness) / steep } else { 0.0 }, 0.0, 0.0, 0.0],
+            ],
+            swell_rate: if swell { TWO_PI * f64::from(sea.swell_speed) / wavelength } else { 0.0 } }
+    }
+    pub fn set_phase(&mut self, seconds: f64) { self.uniform[0][3] = self.swell_phase(seconds); }
+    /// `OceanParams.sailing.w` at `seconds` of server time.
+    pub fn swell_phase(&self, seconds: f64) -> f64 { (self.swell_rate * seconds).rem_euclid(TWO_PI) }
+
+    /// The waves as cascades 0 and 1 of the `h0` buffer (after Copy_H0: h0(k), conj h0(-k)) and of
+    /// `waveData` (k, 1/|k|, rad/s), for the whole of both.
+    ///
+    /// Physics: a wave is 2 Re(a e^{i(k.x - wt)}). FFT_Rows: h0(K) = A gives 2 Re(A e^{i(K.x + wt)}),
+    /// so K = -k and A = conj a. A texel is sampled half a texel past its lattice point, which
+    /// A's phase makes up for.
+    pub fn buffers(&self, waves: &[jka_movement::SailingSeaWave]) -> [Vec<[f32; 4]>; 2] {
+        let n = FFT_SIZE as i32;
+        let texels = (n * n) as usize;
+        let mut h0 = vec![[0.0f32; 4]; texels * SAILING_TILES];
+        let mut wave = vec![[0.0f32; 4]; texels * SAILING_TILES];
+        for w in waves {
+            let tile = w.cascade as usize;
+            if tile >= SAILING_TILES || w.nx.abs() >= n / 2 || w.nz.abs() >= n / 2 || (w.nx, w.nz) == (0, 0) { continue; }
+            let at = |x: i32, z: i32| tile * texels + ((z + n / 2) * n + x + n / 2) as usize;
+            let (nx, nz) = (-w.nx, -w.nz);
+            let turn = std::f64::consts::PI * f64::from(nx + nz) / f64::from(n);
+            let (re, im) = (f64::from(w.re), -f64::from(w.im));
+            let a = [(re * turn.cos() - im * turn.sin()) as f32, (re * turn.sin() + im * turn.cos()) as f32];
+            let dk = TWO_PI / self.tiles[tile];
+            let omega = TWO_PI / SAILING_FOLD_SECONDS * f64::from(w.m);
+            for (x, z, forward) in [(nx, nz, true), (-nx, -nz, false)] {
+                let (kx, kz) = (f64::from(x) * dk, f64::from(z) * dk);
+                let i = at(x, z);
+                if forward { h0[i][..2].copy_from_slice(&a); } else { h0[i][2..].copy_from_slice(&[a[0], -a[1]]); }
+                wave[i] = [kx as f32, kz as f32, (1.0 / kx.hypot(kz)) as f32, omega as f32];
+            }
+        }
+        [h0, wave]
     }
 }
 
@@ -142,7 +221,7 @@ impl OceanFft {
             params: OceanParams { sizes: [[0.0;4];4], cuts: [[0.0;4];4],
                 sys_a: [[0.0;4];2], sys_b: [[0.0;4];2], choppiness: options.choppiness,
                 foam_bias: 0.58, foam_gain: 3.0, foam_decay: 0.35, foam_add: 2.5,
-                time: 0.0, depth: options.depth, seed: 1337 },
+                time: 0.0, depth: options.depth, seed: 1337, sailing: None },
             time_scale: 1.0, needs_spectrum: true };
         fft.update_spectrum_uniforms();
         fft
@@ -159,6 +238,14 @@ impl OceanFft {
             let high = if i == CASCADES-1 { 9999.0 } else { (TWO_PI / self.sizes[i+1]) * 6.0 };
             self.params.cuts[i] = [low, high, 0.0, 0.0];
             self.params.sizes[i] = [self.sizes[i], 0.0, 0.0, 0.0];
+        }
+        if let Some(s) = &self.params.sailing {
+            // The map's own tiles (`Sailing::h0` fills them); Tidewater's start above their band.
+            for c in 0..SAILING_TILES {
+                self.params.cuts[c] = [1.0, 0.0, 0.0, 0.0];
+                self.params.sizes[c] = [s.tiles[c], 0.0, 0.0, 0.0];
+            }
+            self.params.cuts[SAILING_TILES][0] = s.band_end;
         }
         self.params.depth = self.depth;
         for (i, s) in [self.local, self.swell].iter().enumerate() {
@@ -182,6 +269,11 @@ impl OceanFft {
         self.update_spectrum_uniforms();
         let a = wind_dir * DEG2RAD;
         ([a.cos() as f32, a.sin() as f32], wind as f32)
+    }
+    /// A jaPRO map sea in cascades 0 and 1, or None for Tidewater's own; requeues the spectrum.
+    pub fn set_sailing(&mut self, sailing: Option<Sailing>) {
+        self.params.sailing = sailing;
+        self.update_spectrum_uniforms();
     }
     /// AppUI whitecaps callback. Not a spectrum invalidation.
     pub fn apply_whitecaps(&mut self, wind: f64, whitecaps: f64) {

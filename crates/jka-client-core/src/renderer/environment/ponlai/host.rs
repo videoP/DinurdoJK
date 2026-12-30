@@ -147,9 +147,6 @@ impl Host {
     pub fn displayed_look<'a>(&'a self,display:&Display)->Option<&'a FrozenLook>{
         let (key,look)=self.displayed_look.as_ref()?;(display.key()==Some(key)).then_some(look.as_ref())
     }
-    pub fn displayed_meter<'a>(&self,display:&'a Display)->Option<super::display_gpu::MeterInput<'a>>{
-        Some(self.displayed_look(display)?.frozen_meter(display.irradiance()?))
-    }
     fn receive_cube(&mut self,mut cube:Cube){
         if let Some(w)=self.wanted.as_ref(){if w.request.key==cube.key{
             // These are frozen request fields, also available on disk-cache hits.

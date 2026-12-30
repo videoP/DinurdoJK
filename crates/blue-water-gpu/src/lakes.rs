@@ -1,9 +1,9 @@
 //! Upstream lake material with bounded, low density clipmaps, independent of the ocean FFT.
 //! Copyright (c) 2026 Bill Yang. MIT; see vendor/blue-water-sea-and-sky/LICENSE.
-use crate::original_surface::{
-    buffer, entry_buffer, entry_sampler, entry_texture, placeholder, sampled, sampler,
-    storage, uniform, SurfaceBoundary, SurfaceCamera,
+use crate::bindings::{
+    buffer, entry_buffer, entry_sampler, entry_texture, placeholder, sampled, sampler, storage, uniform,
 };
+use crate::surface_inputs::{SurfaceBoundary, SurfaceCamera};
 use bytemuck::{Pod, Zeroable};
 use crate::shader_host::{try_module, Stage};
 use wgpu::util::DeviceExt;
@@ -250,7 +250,7 @@ impl LakePipeline {
                 sampled(14, frag, t2, false),
                 sampled(15, frag, wgpu::TextureViewDimension::D2Array, false),
                 uniform(16, both),
-                crate::original_surface::roof_sampled(frag),
+                crate::bindings::roof_sampled(frag),
                 // Source water's animated $normalmap frames (placeholder: 1x1 photo).
                 sampled(19, frag, wgpu::TextureViewDimension::D2Array, false),
                 // Fluid Ninja lake wake: velocity/density, pressure/divergence, flow map, window.

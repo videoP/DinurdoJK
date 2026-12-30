@@ -6,7 +6,7 @@ RasterSpec {name:"sky-haze-panorama", vertex_slang:include_str!("../../../../../
 Binding {group:0,binding:0,name:"render",source:"",resource:"",visibility:1,kind:Kind::Uniform(128)},
 Binding {group:1,binding:0,name:"nodeUniform0_sampler",source:"sky.cloudLayer",resource:"skyCloudLayer",visibility:2,kind:Kind::Sampler},
 Binding {group:1,binding:1,name:"nodeUniform0",source:"sky.cloudLayer",resource:"skyCloudLayer",visibility:2,kind:Kind::Texture(D::D2)},
-Binding {group:1,binding:2,name:"object",source:"",resource:"",visibility:3,kind:Kind::Uniform(880)},
+Binding {group:1,binding:2,name:"object",source:"",resource:"",visibility:3,kind:Kind::Uniform(896)},
 Binding {group:1,binding:3,name:"nodeUniform3_sampler",source:"",resource:"atmoSkyRow",visibility:2,kind:Kind::Sampler},
 Binding {group:1,binding:4,name:"nodeUniform3",source:"",resource:"atmoSkyRow",visibility:2,kind:Kind::Texture(D::D2)},
 Binding {group:1,binding:5,name:"nodeUniform4_sampler",source:"",resource:"atmoSkyRowMie",visibility:2,kind:Kind::Sampler},
@@ -102,6 +102,7 @@ Field {group:1,binding:2,name:"nodeUniform84",source:"sky.seaNight",offset:784,c
 Field {group:1,binding:2,name:"nodeUniform85",source:"sky.bakeStore",offset:796,columns:1,rows:1,stride:4,scalar:"f32"},
 Field {group:1,binding:2,name:"nodeUniform86",source:"sky.irradiancePass",offset:800,columns:1,rows:1,stride:4,scalar:"f32"},
 Field {group:1,binding:2,name:"nodeUniform89",source:"",offset:816,columns:4,rows:4,stride:16,scalar:"f32"},
+Field {group:1,binding:2,name:"engineFogSun",source:"engine.fogSun",offset:880,columns:1,rows:3,stride:12,scalar:"f32"},
 ]},
 RasterSpec {name:"sky-haze-land-panorama", vertex_slang:include_str!("../../../../../../vendor/ponlai/slang/sky-haze-land-panorama.vert.wgsl.slang"), fragment_slang:include_str!("../../../../../../vendor/ponlai/slang/sky-haze-land-panorama.frag.wgsl.slang"), outputs:1, bindings:&[
 Binding {group:0,binding:0,name:"render",source:"",resource:"",visibility:1,kind:Kind::Uniform(128)},

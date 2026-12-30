@@ -23,7 +23,7 @@ const MOON_SKY_FILL: f64 = 0.75;
 /// sigma + band push; layer + light read; ground; enabled.
 pub const SEA_HAZE_PARAMS: usize = 108;
 
-fn sea_haze_params(h: &super::ponlai::display_state::SeaHaze) -> [f32; SEA_HAZE_PARAMS] {
+fn sea_haze_params(h: &super::ponlai::display_state::SeaHaze, exposure: f32) -> [f32; SEA_HAZE_PARAMS] {
     use super::ponlai::capture::{FaceCamera, SEA_HAZE_FACES};
     let mut p = [0.0; SEA_HAZE_PARAMS];
     for (i, &face) in SEA_HAZE_FACES.iter().enumerate() {
@@ -33,12 +33,11 @@ fn sea_haze_params(h: &super::ponlai::display_state::SeaHaze) -> [f32; SEA_HAZE_
         if i == 0 { p[64..80].copy_from_slice(&camera.projection.to_cols_array()); }
     }
     // The light volume holds pre-exposed scene units (PreExposure.ts); the water's are the atlas's.
-    let scale = crate::blue_water_environment::Settings::SUN_REFERENCE_INTENSITY / (11.0 / 16.0);
     p[80..84].copy_from_slice(&h.slices);
     p[84..88].copy_from_slice(&[h.grid[0], h.grid[1], h.grid[2], h.far]);
     p[88..92].copy_from_slice(&h.switches);
     p[92..96].copy_from_slice(&[h.sigma[0], h.sigma[1], h.sigma[2], h.band_push]);
-    p[96..100].copy_from_slice(&[h.layer[0], h.layer[1], h.layer[2], scale / h.pre_exposure]);
+    p[96..100].copy_from_slice(&[h.layer[0], h.layer[1], h.layer[2], exposure / h.pre_exposure]);
     p[100..104].copy_from_slice(&[h.ground[0], h.ground[1], h.ground[2], 0.0]);
     p[104] = 1.0;
     p
@@ -60,14 +59,6 @@ fn engine_solar_tint(native: Vec3, selected: Vec3) -> Vec3 {
     // selected color instead of replacing it with white.
     let peak = selected.max_element();
     if peak > 1e-12 { selected / peak } else { Vec3::ZERO }
-}
-
-/// Ponlai's night is physical (its moon ~2.5e-6 of the sun), so its meter opens to about 2^20. The
-/// engine's moon and airglow are set by eye for exposure 1: with them (`engine_share` 1) the sky's
-/// exposure would turn the sea white. Between the two, a fill of `engine_share` never lands above 1.
-fn water_exposure(exposure: f32, engine_share: f32) -> f32 {
-    if exposure <= 1.0 { return exposure + (1.0 - exposure) * engine_share; }
-    exposure / (1.0 + (exposure - 1.0) * engine_share)
 }
 
 /// A bake's environment source and seen panorama, with the read that undoes their store.
@@ -95,9 +86,6 @@ pub(in crate::renderer) struct PonlaiRelight {
     /// Upstream's own key (sky.sunColor: tint x 11/16 x transmittance) in the atlas's units, for the
     /// water, which reads it beside this atlas. `light` keeps the engine's intensity for the map.
     water_light: CelestialLight,
-    /// How far the water's light is the engine's night light, already at display brightness, instead
-    /// of Ponlai's physical light, which needs the sky's exposure (`water_exposure`).
-    water_engine_share: f32,
     /// Upstream's `shared.skyLift` for the installed look (Ponlai sea reflection band).
     water_sky_lift: f32,
     /// The installed cube's sea haze volumes and their composite's parameters (r_tidewaterPonlaiHaze).
@@ -105,6 +93,8 @@ pub(in crate::renderer) struct PonlaiRelight {
     /// The cube `sea_haze` is from, and whether the light is the live sky's (live.rs), not a cube's.
     haze_of: Option<CaptureKey>,
     live: bool,
+    /// The share of the sun's light that the horizon's haze leaves, by the weather (its hue is in `light.color`).
+    sun_haze: f32,
     /// Names the installed cube for the relight caches; never 0 (0 = nothing filtered yet).
     key: u64,
 }
@@ -142,7 +132,7 @@ impl PonlaiRelight {
         let sea_params = device.create_buffer(&wgpu::BufferDescriptor { label: Some("Ponlai sea source"), size: 16, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         Ok(Self { map, prefilter, pipeline, layout, sampler, params, sea_map, sea_prefilter, sea_params, installed: None,
             light: CelestialLight { direction: Vec3::Y, color: Vec3::ONE, intensity: 0.0, night: false },
-            water_light: CelestialLight { direction: Vec3::Y, color: Vec3::ONE, intensity: 0.0, night: false }, water_engine_share: 0.0, water_sky_lift: 1.0, sea_haze: None, haze_of: None, live: false, key: 0 })
+            water_light: CelestialLight { direction: Vec3::Y, color: Vec3::ONE, intensity: 0.0, night: false }, water_sky_lift: 1.0, sea_haze: None, haze_of: None, live: false, sun_haze: 1.0, key: 0 })
     }
 
     fn ready(&self) -> bool { self.installed.is_some() }
@@ -159,7 +149,7 @@ impl PonlaiRelight {
     }
 
     fn set_sea_haze(&mut self, cube: &Cube, look: &FrozenLook) {
-        self.sea_haze = look.sea_haze.as_ref().map(|h| (cube.haze.clone(), sea_haze_params(h)));
+        self.sea_haze = look.sea_haze.as_ref().map(|h| (cube.haze.clone(), sea_haze_params(h, look.ev.exp2() as f32)));
         self.haze_of = Some(cube.key.clone());
     }
 
@@ -169,11 +159,10 @@ impl PonlaiRelight {
         let sea_face = self.sea_map.layout.face_size;
         let mut params = [0u8; 16];
         params[..4].copy_from_slice(&face.to_le_bytes());
-        // Ponlai's atmosphere uses 11/16 normalized solar illuminance; the engine's
-        // water and relight readers use 6.6 at reference daylight (255 Q3 units).
-        // Undo the panorama's storage exposure, then convert once at the adapter.
-        let scale = crate::blue_water_environment::Settings::SUN_REFERENCE_INTENSITY / (11.0 / 16.0);
-        let read = source.read * scale;
+        // Undo the panorama's storage exposure, then apply the sky's own (day_curve.rs): the map, the models and
+        // the sea take the light the dome shows. It brings Ponlai's 11/16 sun to the engine's 6.6 as well.
+        let exposure = look.ev.exp2() as f32;
+        let read = source.read * exposure;
         let airglow = look.engine.map_or(0.0, |v| (v.night_sky * look.night_visibility) as f32);
         // Upstream scatters its sky from a physically scaled moon (~2.5e-6 of the sun) and
         // only its display exposure makes that visible. The map's moonlight is the engine's
@@ -220,6 +209,9 @@ impl PonlaiRelight {
         // the rest the tint. The key is upstream's (sun handing off to moon), unlifted.
         let color = v(look.key_color).max(Vec3::ZERO);
         let intensity = color.max_element();
+        // What the haze in front of the drawn sun leaves of it, so the ground's sun dims and reddens with the disc.
+        let haze = look.sea_haze.as_ref().map_or(Vec3::ONE, |h| v(super::ponlai::display_state::sky_transmittance_rgb(2.0, look.sun_dir, h)));
+        self.sun_haze = 1.0;
         self.light = CelestialLight {
             direction: v(look.key_dir).try_normalize().unwrap_or(Vec3::Y),
             color: if intensity > 0.0 { color / intensity } else { Vec3::ONE },
@@ -230,24 +222,30 @@ impl PonlaiRelight {
             let night = look.sun_dir[1] <= 0.0;
             self.light = if night {
                 CelestialLight { direction:v(look.moon_dir), color:Vec3::new(0.70,0.82,1.0),
-                    intensity:if look.moon_dir[1]>0.0 {engine.moon_intensity as f32}else{0.0}, night:true }
+                    intensity:engine.moon_intensity as f32 * super::ponlai::day_curve::moon_at_sea(look.moon_dir[1]), night:true }
             } else {
                 let tint = engine_solar_tint(v(look.key_color), v(engine.sun_color));
+                // As `Renderer::relit_sun`: through the air, by the sun's height, and the haze.
+                let luma = Vec3::new(0.2126, 0.7152, 0.0722);
+                let hazed = tint * haze;
+                self.sun_haze = hazed.dot(luma) / tint.dot(luma).max(1e-6);
+                let tint = if hazed.max_element() > 1e-6 { hazed / hazed.max_element() } else { tint };
+                let level = super::ponlai::day_curve::sun_at_sea(look.sun_dir[1], tint.to_array().map(f64::from)) * self.sun_haze * look.offset.exp2() as f32;
                 CelestialLight { direction:v(look.sun_dir),color:tint,
-                    intensity:engine.sun_intensity.max(0.0) as f32 / 255.0 * crate::blue_water_environment::Settings::SUN_REFERENCE_INTENSITY,night:false }
+                    intensity:level * engine.sun_intensity.max(0.0) as f32 / 255.0 * crate::blue_water_environment::Settings::SUN_REFERENCE_INTENSITY,night:false }
             };
         }
-        // The sun's own magnitude, converted to the atlas's units (`scale` above); by night the
+        // The sun's own magnitude in the atlas's units (`exposure` above); by night the
         // engine's moon as the map takes it.
-        let native = v(look.key_color).max(Vec3::ZERO);
+        let native = v(look.key_color).max(Vec3::ZERO) * if look.key_is_moon { Vec3::ONE } else { haze };
         let peak = native.max_element();
         let engine_key = look.key_is_moon || look.sun_dir[1] <= 0.0 || peak <= 1e-12;
         self.water_light = if engine_key { self.light } else {
-            CelestialLight { direction: self.light.direction, color: native / peak, intensity: peak * scale as f32, night: false }
+            // The curve alone: what `look.ev` allows a weather's dimmed sky is not the sun's.
+            let elevation = look.sun_dir[1].clamp(-1.0, 1.0).asin().to_degrees();
+            let exposure = (super::ponlai::day_curve::sky_ev(elevation) + look.offset).exp2() as f32;
+            CelestialLight { direction: self.light.direction, color: native / peak, intensity: peak * exposure, night: false }
         };
-        // The airglow comes in with the night; the engine's key is whole as soon as it lights the sea.
-        self.water_engine_share = if engine_key && self.light.intensity > 0.0 { 1.0 }
-            else if night_fill > 0.0 { look.night_visibility.clamp(0.0, 1.0) as f32 } else { 0.0 };
         self.water_sky_lift = look.sky_lift as f32;
         let uniforms = EnvironmentUniforms::new(&self.map.layout, self.map.generation, &self.light,
             v(look.sun_dir), v(look.moon_dir), look.moon_phase as f32);
@@ -287,12 +285,10 @@ impl Slot {
     pub(in crate::renderer) fn light(&self) -> Option<CelestialLight> { self.ready().map(|r| r.light) }
     /// The key at upstream's magnitude, in the atlas's units (Tidewater water).
     pub(in crate::renderer) fn water_light(&self) -> Option<CelestialLight> { self.ready().map(|r| r.water_light) }
-    /// The exposure of the water's own light, from the sky's (`exposure`, for the atlas's units).
-    pub(in crate::renderer) fn water_exposure(&self, exposure: f32) -> f32 {
-        water_exposure(exposure, self.ready().map_or(0.0, |r| r.water_engine_share))
-    }
     /// The installed cube's sea haze volumes and parameters (r_tidewaterPonlaiHaze).
     pub(in crate::renderer) fn sea_haze(&self) -> Option<&(wgpu::TextureView, [f32; SEA_HAZE_PARAMS])> { self.ready().and_then(|r| r.sea_haze.as_ref()) }
+    /// The share of the sun's light that the displayed sky's haze leaves.
+    pub(in crate::renderer) fn sun_haze(&self) -> f32 { self.ready().map_or(1.0, |r| r.sun_haze) }
     pub(in crate::renderer) fn current(&self, key: u64) -> bool { self.ready().is_some_and(|r| r.key == key) }
     /// Upstream's low-sun sky lift for the installed look (1 for none).
     pub(in crate::renderer) fn water_sky_lift(&self) -> f32 { self.ready().map_or(1.0, |r| r.water_sky_lift) }
@@ -384,17 +380,8 @@ impl Renderer {
 
 #[cfg(test)]
 mod tests {
-    use super::{engine_solar_tint, water_exposure};
+    use super::engine_solar_tint;
     use glam::Vec3;
-
-    #[test]
-    fn water_exposure_leaves_engine_night_light_alone() {
-        let midnight = 2f32.powf(19.76) * (11.0 / 16.0) / 6.6;
-        assert_eq!(water_exposure(midnight, 0.0), midnight);
-        assert!((water_exposure(midnight, 1.0) - 1.0).abs() < 1e-3);
-        assert!(water_exposure(midnight, 0.01) * 0.01 <= 1.0);
-        assert_eq!(water_exposure(0.5, 1.0), 1.0);
-    }
 
     #[test]
     fn engine_solar_tint_preserves_selected_channels() {

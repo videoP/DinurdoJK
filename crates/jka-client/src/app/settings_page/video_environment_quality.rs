@@ -28,21 +28,10 @@ impl App {
         let v = &self.video;
         let d = VideoSettings::default();
 
-        rows.section("Clouds");
-        rows.choice(act(|app, value| if let Value::Index(k) = value {
-            app.set_cv("r_clouds", ["0", "2"][k.min(1)]);
-        }), "Cloud model", "Ponlai cached clouds over any sky. They dim and colour the light on the map and the water.", "r_clouds", &["Off", "Ponlai (cached)"], usize::from(v.ponlai_clouds));
-        rows.set_default(Some(Value::Index(usize::from(d.ponlai_clouds))));
+        // Studio has no Weather page, so its conditions and cloud shaping stay here.
+        if self.studio_graphics_native() { self.condition_rows(rows); }
         if v.ponlai_clouds {
-            rows.note(if v.fast_sky != 0 {
-                "Fastsky hides clouds. Choose a sky on the Sky page to see them."
-            } else if v.sky_backend == 2 && !v.sky_fractal_override {
-                "Ponlai clouds and cirrus are cached with the sky."
-            } else {
-                "Ponlai clouds overlay the selected sky. Lighting, fog and reflections follow the sky. Painted clouds in map textures remain visible."
-            }, Tone::Dim);
-        }
-        if v.ponlai_clouds {
+            rows.section("Clouds");
             let s = &v.blue_water_environment;
             rows.slider(act(|app, value| if let Value::Number(n) = value {
                     app.edit_sky_environment(|s| s.ponlai_motion_cycles = n.round().clamp(1.0, 12.0) as u8);
@@ -91,7 +80,6 @@ impl App {
             rows.reset_by(TORNADO[usize::from(d.tornado.min(2))].1, act(|app, _| app.set_baked_field(|v| v.tornado = VideoSettings::default().tornado)));
         }
 
-        // Studio has no Weather page, so its cloud shaping stays here.
         if self.studio_graphics_native() { self.condition_tuning_rows(rows); }
         ("Environment quality".to_owned(), "Cloud, fog, wind and weather rendering methods and their cost.".to_owned())
     }

@@ -169,11 +169,8 @@ pub const CS_WEATHER: u16 = CS_OCEANS + 8;
 /// `sailingdebug` is on (the renderer then publishes `SAILING_DEBUG_DRAWN`).
 pub static SAILING_DEBUG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Camera position (JKA) and the rendered water height there (probe), or None
-/// when the camera is not over a Hybrid-classified pool.
+/// when the camera is not over a pool with a sampled surface.
 pub static SAILING_DEBUG_DRAWN: std::sync::Mutex<Option<([f32; 3], Option<f32>)>> = std::sync::Mutex::new(None);
-/// Blue Water's per-tile significant heights (m: big, medium, small) and the
-/// Hybrid FFT blend they are drawn at, from the shared ocean.
-pub static SAILING_DEBUG_TILES: std::sync::Mutex<Option<([f32; 3], f32)>> = std::sync::Mutex::new(None);
 
 /// `SAILING_OCEAN_SPEED_AUTO`: authored speed that derives from the wavelength.
 pub const OCEAN_SPEED_AUTO: f32 = -1.0;
@@ -294,32 +291,15 @@ impl AuthoredOcean {
         })
     }
 
-    /// Drive Hybrid (`r_oceanType 3`) from this map ocean without changing how
-    /// Hybrid draws waves: its analytic swell is the map's primary Gerstner wave,
-    /// `slosh` is the analytic/FFT blend (jaPRO: 0 one coherent swell, 1 the
-    /// full directional spectrum), and the Blue Water FFT carries the full-
-    /// spectrum height, peak wavelength, heading, chop and the map's wind.
-    ///
-    /// Every value comes from `sea` (jaPRO `BG_SailingSea`, the same code the
-    /// server and prediction float in); the FFT's two long tiles are replaced
-    /// by `sea.waves` (`RenderCommand::SetSailingSea`), so the drawn long and
-    /// medium waves are the physics waves.
-    pub fn apply_to_hybrid(&self, sea: &jka_movement::SailingSea, settings: &mut super::OceanSettings) {
-        settings.hybrid_swell = OceanAuthoring {
-            amplitude: sea.swell_amplitude,
-            wavelength: sea.swell_wavelength,
-            speed: sea.swell_speed,
-            steepness: sea.swell_steepness,
-            ..self.waves
-        };
-        settings.hybrid_swell_absolute = true;
-        settings.hybrid_fft_blend = sea.fft_blend;
-        settings.blue_water_waves = super::BlueWaterWaves {
+    /// Drive Tidewater (`r_oceanType 5`) from this map ocean: the sea's height, heading, chop and
+    /// wind size what Tidewater adds itself (short waves, whitecaps, surf, LOD). The waves boats
+    /// float in come from `RenderCommand::SetSailingSea`, whatever r_tidewaterMapAuthoring says.
+    pub fn apply_to_tidewater(&self, sea: &jka_movement::SailingSea, settings: &mut super::OceanSettings) {
+        settings.tidewater.map_authoring = false;
+        settings.waves = super::SeaWaves {
             height: sea.significant_height,
             direction: sea.direction_degrees,
-            wavelength: sea.peak_wavelength,
             choppiness: sea.choppiness,
-            wind_speed: sea.wind_speed,
         };
     }
 

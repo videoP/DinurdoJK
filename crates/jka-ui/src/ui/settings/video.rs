@@ -273,6 +273,8 @@ pub struct VideoSettings {
     pub perf_trace: bool,
     /// Session-only: parallax occlusion on top of `r_pbr` (`r_pom`, default on).
     pub pom: bool,
+    /// r_mergeTest, session-only measuring switch.
+    pub merge_test: bool,
     /// Session-only GPU profiler switch; always starts disabled.
     pub gpu_timings: bool,
     pub ghoul2_skinning: Ghoul2SkinningMode,
@@ -1159,6 +1161,7 @@ impl Default for VideoSettings {
             pipeline_trace: false,
             perf_trace: false,
             pom: true,
+            merge_test: false,
             gpu_timings: false,
             ghoul2_skinning: Ghoul2SkinningMode::Gpu,
             ghoul2_early_cull: true,
@@ -1595,13 +1598,17 @@ impl VideoSettings {
         if stored < 0.0 { (0.53 * size).clamp(0.0, 4.0) } else { stored.min(4.0) }
     }
 
-    /// Sun and moon source: 0 Authored (map), 1 system clock, 2 Custom time, 3 Fully custom.
-    pub fn relight_time_source(&self) -> usize {
+    /// Sky page position padlock open: the sun and moon are placed by hand.
+    pub fn sun_position_unlocked(&self) -> bool {
         let follow = Self::SUN_LOCK_YAW | Self::SUN_LOCK_PITCH;
-        if self.relight_sun_color_mode == 1 { 0 }
-        else if self.sun_time_locks & follow != follow { 3 }
-        else if self.relight_match_system_time { 1 }
-        else { 2 }
+        self.sun_time_locks & follow != follow || self.blue_water_environment.moon_custom
+    }
+
+    /// Sky page time padlock open: the time of day (or the followed clock)
+    /// drives the sun and moon. Never open together with the position one;
+    /// with both closed the map's sun and moon are used.
+    pub fn sun_time_unlocked(&self) -> bool {
+        !self.sun_position_unlocked() && self.sky_sun_custom && self.relight_sun_color_mode != 1
     }
 
     /// 0 Off, 1 Baked (cached), 2 Live.

@@ -15,12 +15,12 @@ struct NinjaVortexDraw {
     // x: host displacement footprint (m), yzw unused.
     params: vec4<f32>,
 };
-@group(5) @binding(0) var<uniform> ninja_vortex: NinjaVortexDraw;
-@group(5) @binding(1) var ninja_vortex_tile1: texture_2d<f32>; // RT_FluidTemp13_clamped_hi (VortexField)
-@group(5) @binding(2) var ninja_vortex_flow: texture_2d<f32>;  // FlowMapTexture T_foam2c_normal
-@group(5) @binding(3) var ninja_vortex_tile2: texture_2d<f32>; // TileMap2 T_Crumple_WithVelocity
-@group(5) @binding(4) var ninja_vortex_rough: texture_2d<f32>; // RoughnessMap T_NoiseTemplate1
-@group(5) @binding(5) var ninja_vortex_wrap: sampler;          // world group: wrap, mipped
+@group(4) @binding(0) var<uniform> ninja_vortex: NinjaVortexDraw;
+@group(4) @binding(1) var ninja_vortex_tile1: texture_2d<f32>; // RT_FluidTemp13_clamped_hi (VortexField)
+@group(4) @binding(2) var ninja_vortex_flow: texture_2d<f32>;  // FlowMapTexture T_foam2c_normal
+@group(4) @binding(3) var ninja_vortex_tile2: texture_2d<f32>; // TileMap2 T_Crumple_WithVelocity
+@group(4) @binding(4) var ninja_vortex_rough: texture_2d<f32>; // RoughnessMap T_NoiseTemplate1
+@group(4) @binding(5) var ninja_vortex_wrap: sampler;          // world group: wrap, mipped
 
 const NINJA_VORTEX_GEOMETRY_BLEND: vec2<f32> = vec2<f32>(0.7, 0.85);
 const NINJA_VORTEX_COLOR_BLEND: vec2<f32> = vec2<f32>(0.85, 1.0);
@@ -94,7 +94,7 @@ fn ninja_vortex_vertex(v: NinjaVortexIn) -> NinjaVortexOut {
 struct NinjaVortexBehind { depth: f32, weights: vec4<f32>, received: bool }
 // SceneDepthWithoutWater at `screen` (UE cm); a cleared (sky) texel is open water.
 fn ninja_vortex_behind(screen: vec2<f32>, size: vec2<f32>, pixel_depth: f32, open_deep: f32) -> NinjaVortexBehind {
-    let raw = textureGather(scene_depth, wake_sampler, screen);
+    let raw = textureGather(scene_depth, scene_sampler, screen);
     let linear = select(100.0 * camera.near * camera.far / (raw * (camera.far - camera.near) + camera.near),
         vec4<f32>(open_deep), raw <= vec4<f32>(0.0));
     let gathered = river_slw_bilateral(screen, size, linear, vec4<f32>(1.0), pixel_depth, 0.0);
@@ -129,7 +129,7 @@ fn ninja_vortex_fragment(input: NinjaVortexOut, @builtin(front_facing) front: bo
     let bitangent = cross(up, tangent) * input.tangent.w;
     let n = normalize(tangent * attrs.normal_ts.x + bitangent * attrs.normal_ts.y + up * attrs.normal_ts.z) * sign_face;
 
-    let scene_light = ninja_vortex_scene_light();
+    let scene_light = NINJA_SCENE_LIGHT;
     let rough = max(attrs.roughness, 0.001); // singular GGX at roughness 0 (back faces clamp to 0)
     let coverage = saturate(attrs.opacity);
     let f0 = vec3<f32>(0.08 * attrs.specular);
@@ -138,7 +138,8 @@ fn ninja_vortex_fragment(input: NinjaVortexOut, @builtin(front_facing) front: bo
     let l = sky_env.light_direction;
     let admission = ninja_vortex_admission(input.grid, input.world.y);
     let sun = sky_env.light_color * sky_env.light_intensity * admission;
-    let shadow = water_sun_shadow(input.world, u32(surface.shadows.x)) * cloud_shadow(cloud_map, cloud_sampler, cloud_params, input.world);
+    // The host has no shadow map over the water.
+    let shadow = 1.0;
     let ambient = env_irradiance(sky_atlas, sky_sampler, sky_env, n) * admission;
     // The GBuffer saturates BaseColor.
     let diffuse = saturate(attrs.base_color) * coverage * scene_light;
@@ -170,9 +171,9 @@ fn ninja_vortex_fragment(input: NinjaVortexOut, @builtin(front_facing) front: bo
     var behind = vec3<f32>(0.0);
     if behind_pixel.received {
         let w = behind_pixel.weights;
-        behind = vec3<f32>(dot(textureGather(0, scene_color, wake_sampler, behind_screen), w),
-            dot(textureGather(1, scene_color, wake_sampler, behind_screen), w),
-            dot(textureGather(2, scene_color, wake_sampler, behind_screen), w));
+        behind = vec3<f32>(dot(textureGather(0, scene_color, scene_sampler, behind_screen), w),
+            dot(textureGather(1, scene_color, scene_sampler, behind_screen), w),
+            dot(textureGather(2, scene_color, scene_sampler, behind_screen), w));
     }
     let behind_z = eye.z + (p.z - eye.z) * behind_pixel.depth / pixel_depth;
     let c = ninja_vortex_volume();
@@ -184,7 +185,7 @@ fn ninja_vortex_fragment(input: NinjaVortexOut, @builtin(front_facing) front: bo
     let sky = env_radiance(sky_atlas, sky_sampler, sky_env, ray, rough) * admission;
     var reflected = sky;
 #ifdef JKA_NINJA_SSR
-    let trace = screen_space_reflection(scene_color, wake_sampler, scene_depth,
+    let trace = screen_space_reflection(scene_color, scene_sampler, scene_depth,
         (camera.view * vec4<f32>(curved(input.world), 1.0)).xyz,
         (camera.view * vec4<f32>(ray, 0.0)).xyz, surface.reflections.x > 0.5,
         surface.reflections.y, REFLECTION_STEPS, (camera.view * vec4<f32>(n, 0.0)).xyz, rough, TRACE_BELOW);
@@ -193,5 +194,5 @@ fn ninja_vortex_fragment(input: NinjaVortexOut, @builtin(front_facing) front: bo
     let color = diffuse * ambient / 3.141592653589793 + (direct.diffuse + direct.specular) * sun * shadow
         + vol.luminance + reflected * brdf * step(-0.5, surface.reflections.x) + attrs.emissive;
     let alpha = 1.0 - smoothstep(NINJA_VORTEX_COLOR_BLEND.x, NINJA_VORTEX_COLOR_BLEND.y, reach);
-    return vec4<f32>(jka_surface_legacy_fog(apply_fog(color, input.world), input.world), alpha);
+    return vec4<f32>(jka_surface_legacy_fog(color, input.world), alpha);
 }

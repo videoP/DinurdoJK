@@ -17,6 +17,9 @@ fn ramp(e:f64,window:[f64;2])->f64 {1.-smoothstep(window[0],window[1],e)}
 fn mix(a:f64,b:f64,t:f64)->f64 {a+(b-a)*t}
 fn dusk(e:f64,depth:f64)->f64 {let t=((e+11.)/4.).clamp(0.,1.);let ease=3./4.;let x=if t<ease {t/ease}else{1.};let u=if t<ease{ease*x*x*(2.-x)}else{t};let least=2_f64.powf(-depth);(least.powf(u)-least)/(1.-least)}
 fn share(e:f64,rising:bool,cloud:f64,morning:[f64;2],clouded:[f64;2],depth:f64)->f64 {let clear=if rising{ramp(e,morning)}else{dusk(e,depth)};mix(clear,ramp(e,clouded),cloud)}
+/// The cycle's base exposure at night, and `night_sky_level` there.
+pub const NIGHT_EXPOSURE:f64=25.*5556.651325225662;
+pub const NIGHT_SKY_LEVEL:f64=4.4*1.25/NIGHT_EXPOSURE;
 pub fn sun_elevation_at(hour:f64)->f64 {(INCLINATION.sin()*((hour-12.)/24.*TAU).cos()).asin()*DEG}
 pub fn preset_hour(elevation:f64,rising:bool)->f64 {let h=(elevation.to_radians().sin()/INCLINATION.sin()).clamp(-1.,1.).acos()/TAU*24.;if rising{12.-h}else{12.+h}}
 pub fn sun_rising(dir:Vec3)->bool {dot(dir,west())<0.}
@@ -25,7 +28,7 @@ pub fn moon_placement(toward:Vec3)->(f64,f64) {let t=norm(toward);(t[1].clamp(-1
 /// Column-major Three Matrix3, not the JKA coordinate frame.
 fn star_frame()->[f64;9]{let e=(90.-38.)/DEG;let meridian=[e.cos()*NOON_AZIMUTH.cos(),e.sin(),e.cos()*NOON_AZIMUTH.sin()];let pole=norm(cross(west(),meridian));let angle=14./24.*TAU;let x=add(scale(meridian,angle.cos()),scale(west(),angle.sin()));let y=add(scale(meridian,angle.sin()),scale(west(),-angle.cos()));[x[0],y[0],pole[0],x[1],y[1],pole[1],x[2],y[2],pole[2]]}
 fn base_exposure(e:f64)->f64 {
-    let rows=[(-12.,25.*2_f64.powf(12.44)),(-11.,25.*2_f64.powf(12.37)),(-10.,25.*2_f64.powf(10.38)),(-9.,25.*2_f64.powf(6.27)),(-8.,25.*2_f64.powf(2.26)),(-7.,25.),(-6.,25.),(-2.65,19.),(0.,11.),(2.,10.),(6.6,5.5),(13.2,3.4),(16.5,2.85),(19.75,2.4),(26.2,1.82),(32.5,1.48),(50.,1.19)];
+    let rows=[(-12.,NIGHT_EXPOSURE),(-11.,25.*2_f64.powf(12.37)),(-10.,25.*2_f64.powf(10.38)),(-9.,25.*2_f64.powf(6.27)),(-8.,25.*2_f64.powf(2.26)),(-7.,25.),(-6.,25.),(-2.65,19.),(0.,11.),(2.,10.),(6.6,5.5),(13.2,3.4),(16.5,2.85),(19.75,2.4),(26.2,1.82),(32.5,1.48),(50.,1.19)];
     if e<=rows[0].0{return rows[0].1;} for row in rows.windows(2){let (e0,x0)=row[0];let (e1,x1)=row[1];if e<=e1{return x0*(x1/x0).powf((e-e0)/(e1-e0));}}1.19
 }
 /// Shortest-arc quaternion rotation as Three's setFromUnitVectors + slerpQuaternions.
@@ -37,9 +40,7 @@ fn turn_key(sun:Vec3,moon:Vec3,t:f64)->Vec3 {
 }
 /// Host bridge only: the upstream standalone clock retains its authored defaults.
 #[derive(Clone,Copy,Debug)]
-pub struct EngineLighting {pub sun:Vec3,pub sun_color:Vec3,pub sun_intensity:f64,pub moon_intensity:f64,pub night_sky:f64,pub sun_size:f64,pub moon_size:f64,pub sun_experiments:u8,
-    /// The display's metered EV as the capture's pre-exposure gives it (round(EV) = P + 3); None before a reading.
-    pub display_ev:Option<f64>}
+pub struct EngineLighting {pub sun:Vec3,pub sun_color:Vec3,pub sun_intensity:f64,pub moon_intensity:f64,pub night_sky:f64,pub sun_size:f64,pub moon_size:f64}
 #[derive(Clone,Copy,Debug)]
 pub struct DaySnapshot {pub engine:Option<EngineLighting>,pub hour:f64,pub day:u64,pub sun_dir:Vec3,pub moon_dir:Vec3,pub moon_sun_dir:Vec3,pub key_dir:Vec3,pub handoff:f64,pub elevation:f64,pub azimuth:f64,pub moon_elevation:f64,pub moon_azimuth:f64,pub moon_phase:f64,pub moon_illumination:f64,pub moon_visibility:f64,pub moon_key_gain:f64,pub star_frame:[f64;9],pub daylight:f64,pub night_visibility:f64,pub exposure:f64,pub overcast_adaptation:f64,pub night_sky_level:f64}
 #[derive(Clone,Copy,Debug)]

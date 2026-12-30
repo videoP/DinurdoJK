@@ -144,7 +144,7 @@ impl Renderer {
         let sun_share = |at: Vec3| self.life_shadow_strength(at);
         let mut picture = reef.as_mut().filter(|_| corals).and_then(|reef| {
             let picture = reef.prepare_shadow(&self.device, &self.queue, self.ocean_settings.reef, eye, slope, plane,
-                self.ocean_settings.blue_water_waves.height, Some(&sun_share));
+                self.ocean_settings.waves.height, Some(&sun_share));
             picture.filter(|_| reef.casts_shadows())
         });
         if let Some(stones) = stones.as_mut().filter(|_| rocks) {

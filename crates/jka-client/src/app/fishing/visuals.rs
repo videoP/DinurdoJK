@@ -288,7 +288,7 @@ impl Meshes {
         let mesh=model.mesh(lod);
         let origin=body.at-if body.by_mouth{body.basis*mouth*body.length}else{Vec3::ZERO};
         let mut draw=surface(Vec::new(),Arc::clone(&mesh.indices),label,false,body.at);
-        draw.ghoul2_gpu=Some(Ghoul2GpuSkinning{capsule_proxy:None,skin_gore:None,speed_smear:None, view_model: false,foliage_wind:false,mesh_key:Arc::clone(&mesh.key),
+        draw.ghoul2_gpu=Some(Ghoul2GpuSkinning{capsule_proxy:None,skin_gore:None,speed_smear:None, view_model: false,foliage_wind:false,mesh_key:mesh.key.clone(),
             vertices:Arc::clone(&mesh.vertices),indices:Arc::clone(&mesh.indices),bones:Arc::new(bones),heat_bone:0,
             axis:[body.basis.x_axis,body.basis.y_axis,body.basis.z_axis].map(|a|crate::scene::jka_position((a*body.length*U).to_array())),
             origin:crate::scene::jka_position((origin*U).to_array()),color:[1.0,1.0,1.0,body.alpha],

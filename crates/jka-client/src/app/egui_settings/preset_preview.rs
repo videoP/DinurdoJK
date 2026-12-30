@@ -62,7 +62,6 @@ fn row_for_preset_cvar(name: &str) -> Option<theme::Reset> {
         "r_grass" => Reset::Environment(ui::ENV_ROW_GRASS),
         "r_footprints" => Reset::Environment(ui::ENV_ROW_FOOTPRINTS),
         "r_ocean" => Reset::Environment(ui::ENV_ROW_OCEAN),
-        "r_oceanUpdates" => Reset::Ocean(2),
         // Some preset controls intentionally have no corresponding video row.
         // Do not attach their values to an unrelated or misleading UI control.
         _ => return None,
@@ -90,11 +89,10 @@ pub(in crate::app) fn preset_cvar_section(name: &str) -> Option<VideoSection> {
         "r_glow" | "r_halation" | "r_motionBlur" | "r_dofMode" | "r_depthOfField"
         | "r_dofQuality" | "r_chromaticAberration" | "r_vignette" | "r_filmGrain" => S::PostProcessing,
         "r_sunVisibility" => S::Lighting,
-        "r_clouds" => S::EnvironmentQuality,
+        "r_clouds" => S::Weather,
         "r_drawfog" => S::EnvironmentQuality,
         "r_grass" | "r_footprints" => S::Surface,
         "r_ocean" => S::Water,
-        "r_oceanUpdates" => S::Water,
         _ => return None,
     })
 }
@@ -106,6 +104,8 @@ fn preset_value(preset: QualityPreset, name: &str) -> Option<&'static str> {
 fn preview_target_label_for_row(preset: QualityPreset, reset: theme::Reset) -> Option<String> {
     use theme::Reset;
     Some(match reset {
+        // Presets only turn clouds off, which the Conditions row calls Clear.
+        Reset::Environment(ui::ENV_ROW_CLOUDS) if preset_value(preset, "r_clouds") == Some("0") => "Clear".to_owned(),
         Reset::Video(ui::VIDEO_ROW_ANTI_ALIASING) => {
             if preset_value(preset, "r_taa") == Some("1") {
                 "TAA".to_owned()
@@ -146,7 +146,6 @@ fn preview_target_label_for_row(preset: QualityPreset, reset: theme::Reset) -> O
         | Reset::Video(ui::VIDEO_ROW_PBR_CUBEMAPS)
         | Reset::Video(ui::VIDEO_ROW_GEN_NORMAL_MAPS)
         | Reset::Video(ui::VIDEO_ROW_DELUXE_MAPPING)
-        | Reset::Environment(ui::ENV_ROW_CLOUDS)
         | Reset::Environment(ui::ENV_ROW_GRASS)
         | Reset::Environment(ui::ENV_ROW_OCEAN) => {
             let cvar = match reset {
@@ -162,7 +161,6 @@ fn preview_target_label_for_row(preset: QualityPreset, reset: theme::Reset) -> O
                 Reset::Video(ui::VIDEO_ROW_PBR_CUBEMAPS) => "r_cubeMapping",
                 Reset::Video(ui::VIDEO_ROW_GEN_NORMAL_MAPS) => "r_genNormalMaps",
                 Reset::Video(ui::VIDEO_ROW_DELUXE_MAPPING) => "r_deluxeMapping",
-                Reset::Environment(ui::ENV_ROW_CLOUDS) => "r_clouds",
                 Reset::Environment(ui::ENV_ROW_GRASS) => "r_grass",
                 Reset::Environment(ui::ENV_ROW_OCEAN) => "r_ocean",
                 _ => unreachable!(),
@@ -327,7 +325,7 @@ mod tests {
         }
         assert_eq!(preset_cvar_section("r_dlss"), Some(VideoSection::Display));
         assert_eq!(preset_cvar_section("r_drawfog"), Some(VideoSection::EnvironmentQuality));
-        assert_eq!(preset_cvar_section("r_clouds"), Some(VideoSection::EnvironmentQuality));
+        assert_eq!(preset_cvar_section("r_clouds"), Some(VideoSection::Weather));
         assert_eq!(preset_cvar_section("r_ocean"), Some(VideoSection::Water));
         assert_eq!(preset_cvar_section("r_reflectionQuality"), Some(VideoSection::Effects));
     }

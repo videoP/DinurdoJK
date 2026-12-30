@@ -11,9 +11,11 @@ use bytemuck::{Pod, Zeroable};
 mod floor_light;
 mod ground_fog;
 mod lava_fog;
+mod rolling_fog;
 mod smoke;
 pub(in crate::renderer) use ground_fog::GroundFog;
 pub(in crate::renderer) use lava_fog::LavaFog;
+pub(in crate::renderer) use rolling_fog::RollingFog;
 pub(in crate::renderer) use smoke::{Smoke, SmokeSprite, SmokeSprites};
 
 /// Colour target of the scene and the samples of its colour and depth.
@@ -139,7 +141,17 @@ fn pipeline(device: &wgpu::Device, desc: PassDesc) -> Result<wgpu::RenderPipelin
     pipeline_with_depth(device, desc, None)
 }
 
+/// For a target with `samples` of its own; `desc.samples` are then the depth's alone.
+fn pipeline_onto(device: &wgpu::Device, desc: PassDesc, samples: u32) -> Result<wgpu::RenderPipeline, String> {
+    pipeline_of(device, desc, None, samples)
+}
+
 fn pipeline_with_depth(device: &wgpu::Device, desc: PassDesc, depth: Option<wgpu::TextureFormat>) -> Result<wgpu::RenderPipeline, String> {
+    let samples = desc.samples;
+    pipeline_of(device, desc, depth, samples)
+}
+
+fn pipeline_of(device: &wgpu::Device, desc: PassDesc, depth: Option<wgpu::TextureFormat>, samples: u32) -> Result<wgpu::RenderPipeline, String> {
     use crate::slang_runtime::Stage;
     let mut defines = std::collections::BTreeMap::new();
     if desc.samples > 1 { defines.insert("DJK_MSAA".to_owned(), "1".to_owned()); }
@@ -158,7 +170,7 @@ fn pipeline_with_depth(device: &wgpu::Device, desc: PassDesc, depth: Option<wgpu
             depth_compare: Some(crate::renderer::camera_depth_compare()),
             stencil: Default::default(), bias: Default::default(),
         }),
-        multisample: wgpu::MultisampleState { count: desc.samples, ..Default::default() },
+        multisample: wgpu::MultisampleState { count: samples, ..Default::default() },
         fragment: Some(wgpu::FragmentState {
             module: &fs, entry_point: Some(desc.entries[1]), compilation_options: Default::default(),
             targets: &[Some(wgpu::ColorTargetState { format: desc.format, blend: desc.blend, write_mask: wgpu::ColorWrites::ALL })],

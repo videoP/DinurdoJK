@@ -13,7 +13,6 @@ struct Camera { float4x4 vp; float4x4 clip_to_ray; float4 viewport_read_sdr; flo
 [[vk::binding(5,0)]] Texture2DArray<float4> previous_sky;
 [[vk::binding(6,0)]] Texture2D<float4> previous_down;
 [[vk::binding(7,0)]] Texture3D<float4> grade_lut;
-[[vk::binding(8,0)]] Texture2D<float4> exposure;
 // The live sky (live.rs): screen-sized dome and cloud layer, mirrored in x like the cube capture.
 [[vk::binding(9,0)]] Texture2D<float4> live_sky;
 [[vk::binding(10,0)]] Texture2D<float4> live_cloud;
@@ -167,7 +166,7 @@ SkyMaskOut sky_mask([[vk::location(0)]] float3 position:POSITION,
 }
 float3 display_color(float3 rgb, float4 pixel) {
     if(camera.viewport_read_sdr.w>0.5){
-        rgb=sdr_grade(rgb*exp2(exposure.Load(int3(0,0,0)).x));
+        rgb=sdr_grade(rgb);
         float n=noise.Load(int3(int2(floor(pixel.xy)) & int2(63,63),0));
         rgb=saturate(rgb+(n-0.5)/255.0);
         if(camera.viewport_read_sdr.w>1.5)rgb=srgb_decode(rgb);
@@ -204,7 +203,7 @@ float3 cube_uv_direction(float2 uv_in,uint face){
 }
 // The atlas is linear whatever the scene's target holds.
 float3 atlas_color(float3 rgb){
-    if(camera.viewport_read_sdr.w>0.5)return srgb_decode(sdr_grade(rgb*exp2(exposure.Load(int3(0,0,0)).x)));
+    if(camera.viewport_read_sdr.w>0.5)return srgb_decode(sdr_grade(rgb));
     return display_color(rgb,float4(0.0));
 }
 [shader("compute")][numthreads(8,8,1)] void cloud_atlas(uint3 id:SV_DispatchThreadID){

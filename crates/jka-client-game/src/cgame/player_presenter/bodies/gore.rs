@@ -512,7 +512,7 @@ impl PlayerPresenter {
                         // user's jiggle path changes, including at this LOD.
                         if lod != body_lod || snap.mesh_key != mesh.base_key {
                             alternate_lods.push(GpuSnap {
-                                mesh_key: Arc::clone(&mesh.base_key),
+                                mesh_key: mesh.base_key.clone(),
                                 vertices: Arc::clone(&mesh.base_vertices),
                                 indices: Arc::clone(&mesh.cpu_indices),
                                 ..snap.clone()
@@ -520,7 +520,7 @@ impl PlayerPresenter {
                         }
                         if mesh.key != mesh.base_key && snap.mesh_key != mesh.key {
                             alternate_lods.push(GpuSnap {
-                                mesh_key: Arc::clone(&mesh.key),
+                                mesh_key: mesh.key.clone(),
                                 vertices: Arc::clone(&mesh.vertices),
                                 indices: Arc::clone(&mesh.indices),
                                 ..snap.clone()
@@ -596,7 +596,7 @@ impl PlayerPresenter {
                 let Some(body) = draws.iter().find(|draw| {
                     draw.ghoul2_gpu
                         .as_ref()
-                        .is_some_and(|skin| *skin.mesh_key == *surface.base_key)
+                        .is_some_and(|skin| skin.mesh_key == surface.base_key)
                 }) else {
                     continue;
                 };
@@ -619,7 +619,7 @@ impl PlayerPresenter {
                     ao_glm: None,
                     rt_skinned_key: None,
                     ghoul2_gpu: Some(Ghoul2GpuSkinning { capsule_proxy: None, skin_gore: None, speed_smear: None, view_model: false, foliage_wind: false,
-                        mesh_key: Arc::clone(&surface.key),
+                        mesh_key: surface.key.clone(),
                         vertices: Arc::clone(&surface.vertices),
                         indices: Arc::clone(&surface.indices),
                         bones: Arc::clone(&skin.bones),

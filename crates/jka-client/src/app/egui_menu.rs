@@ -108,7 +108,6 @@ pub(super) enum VideoSection {
     DebugTools,
     Physics,
     Sun,
-    BlueWater,
     EnvironmentQuality,
     Weather,
     Surface,

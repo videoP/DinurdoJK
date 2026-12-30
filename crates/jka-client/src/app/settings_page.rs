@@ -490,7 +490,7 @@ impl Rows {
         let range = SliderRange { min, max, step, current: value, logarithmic: false, pivot: None };
         let fraction = range.fraction(value);
         let text = format!("{value:.decimals$}");
-        self.row(id, label, help, cvar, Control::Slider { fraction, text, lock: None, stop: None });
+        self.row(id, label, help, cvar, Control::Slider { fraction, text, lock: None, span: None, stop: None });
         if let Some(slot) = self.ranges.last_mut() {
             *slot = Some(range);
         }
@@ -531,6 +531,22 @@ impl Rows {
     /// its own reset routine, which then owns the lock).
     pub(in crate::app) fn lock_last(&mut self, id: impl Into<Id>, locked: bool) {
         self.set_lock(id.into(), "", locked);
+    }
+
+    /// The last slider shares its padlock with its neighbours: row `index` of
+    /// `rows` consecutive sliders, each already given the same `lock_last`.
+    pub(in crate::app) fn lock_span_last(&mut self, index: u8, rows: u8) {
+        if let Some(Item { kind: ItemKind::Row { control: Control::Slider { span, .. }, .. }, .. }) = self.items.last_mut() {
+            *span = Some((index, rows));
+        }
+    }
+
+    /// Mark the last row changed (its reset dot) when `lock_last` alone would
+    /// not, e.g. a locked slider following something the player changed.
+    pub(in crate::app) fn modified_last(&mut self, modified: bool) {
+        if let Some(item) = self.items.last_mut() {
+            item.values.modified = modified;
+        }
     }
 
     /// `lock_last` for a lock stored in a cvar (`1` = locked).
@@ -1203,6 +1219,9 @@ impl App {
         let vote = !studio && self.native_vote_visible();
         let controls = !studio && self.native_controls_visible();
         let downloads = !studio && self.native_downloads_visible();
+        if !studio && self.setup_selected == SETUP_TAB_VIDEO && self.video_section == VideoSection::Sun {
+            self.detect_missing_map_sun();
+        }
         if screenshot || join || vote || controls || downloads {
             self.settings_page.focus = false;
             self.settings_page.search.clear();

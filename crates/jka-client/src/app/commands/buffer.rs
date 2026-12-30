@@ -301,6 +301,7 @@ impl App {
     /// Advance a pending wait only when a movement command actually exists.
     /// Rendering, prediction previews and send-packet retries are not frames.
     pub(in crate::app) fn console_usercmd_authored(&mut self) {
+        crate::audio::latency::note_command();
         if let Some(wait) = &mut self.console_wait {
             wait.authored_usercmd();
         }

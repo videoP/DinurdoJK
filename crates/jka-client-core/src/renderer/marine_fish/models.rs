@@ -3,7 +3,7 @@
 //! `authored`.
 use super::authored::{self, FISH, LODS, Layout, Pack};
 use crate::materials::TextureData;
-use crate::renderer::{Ghoul2GpuBone, Ghoul2GpuVertex, SourceMaterialParams};
+use crate::renderer::{Ghoul2GpuBone, Ghoul2GpuVertex, MeshKey, SourceMaterialParams};
 use glam::{Mat3, Quat, Vec3};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -13,7 +13,7 @@ pub const COUNT: usize = FISH;
 
 pub struct Mesh {
     /// Identifies the mesh to the renderer, which keeps one copy on the GPU.
-    pub key: Arc<str>,
+    pub key: MeshKey,
     /// Both sides: the model pipelines cull back faces and the fins are single sheets.
     pub vertices: Arc<Vec<Ghoul2GpuVertex>>,
     pub indices: Arc<Vec<u32>>,
@@ -120,7 +120,7 @@ impl Model {
             vertices.extend_from_within(..);
             for back in &mut vertices[count..] { back.normal = back.normal.map(|x| -x); }
             let nose = posed.iter().map(|p| p.z).fold(f32::NEG_INFINITY, f32::max);
-            meshes.push(Mesh { key: format!("{}#{fish}#lod{l}", pack.meshes).into(), vertices: Arc::new(vertices), indices: Arc::new(indices),
+            meshes.push(Mesh { key: MeshKey::new(format!("{}#{fish}#lod{l}", pack.meshes)), vertices: Arc::new(vertices), indices: Arc::new(indices),
                 mouth: (0..n).filter(|&i| posed[i as usize].z > nose - 0.012).collect() });
         }
         // glTF roughness 0.6, metal 0, as every material of the pack has, in the terms of the renderer's phong: a GGX

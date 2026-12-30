@@ -36,8 +36,10 @@ pub enum Control {
     /// `fraction` 0..1 along the track; `text` is the formatted value.
     /// `lock` adds a padlock at the row's right end: locked (`Some(true)`)
     /// means the value follows something else, so the track is inert.
+    /// `span` is `(index, rows)` when consecutive rows share one bracketed
+    /// padlock; each of them carries the same `lock`.
     /// `stop` is the track fraction of a segmented slider's detent.
-    Slider { fraction: f32, text: String, lock: Option<bool>, stop: Option<f32> },
+    Slider { fraction: f32, text: String, lock: Option<bool>, span: Option<(u8, u8)>, stop: Option<f32> },
     /// Read-only state text.
     Status { text: String, tone: Tone },
     /// Single-line text field; `action` is an optional button beside it.
@@ -597,14 +599,16 @@ pub fn layout(v: &SettingsView, width: u32, height: u32) -> Layout {
                             px += pw;
                         }
                     }
-                    Control::Slider { lock, .. } => {
+                    Control::Slider { lock, span, .. } => {
                         let value_w = 58.0 * s;
                         let lock_w = if lock.is_some() { LOCK_W * s } else { 0.0 };
                         il.parts.push([control[0] + 8.0 * s, control[1] + control[3] * 0.5 - 2.0 * s,
                             control[2] - value_w - 22.0 * s - lock_w, 4.0 * s]);
                         il.parts.push([right - lock_w - value_w, control[1], value_w, control[3]]);
                         if lock.is_some() {
-                            il.parts.push([right - lock_w + 4.0 * s, control[1], lock_w - 4.0 * s, control[3]]);
+                            // A shared padlock sits between rows: take the whole row height.
+                            let (y, h) = if span.is_some() { (b[1], ih) } else { (control[1], control[3]) };
+                            il.parts.push([right - lock_w + 4.0 * s, y, lock_w - 4.0 * s, h]);
                         }
                     }
                     // State text may be longer than a control: give it the
@@ -1443,7 +1447,37 @@ fn draw_content(p: &mut Painter, v: &SettingsView, l: &Layout) {
         }
     }
 
+    draw_lock_spans(p, v, l);
     draw_scrollbar(p, v, l);
+}
+
+/// The padlock shared by consecutive slider rows: a bracket over their
+/// visible part with the padlock at its middle.
+fn draw_lock_spans(p: &mut Painter, v: &SettingsView, l: &Layout) {
+    let s = p.scale;
+    for (first, item) in v.items.iter().enumerate() {
+        let ItemKind::Row { control: Control::Slider { lock: Some(locked), span: Some((0, rows)), .. }, enabled, .. }
+            = &item.kind else { continue };
+        let group = first..first + usize::from(*rows);
+        let shown: Vec<(usize, Bounds)> = group.clone()
+            .filter_map(|i| l.items.get(i).filter(|il| il.visible).and_then(|il| Some((i, *il.parts.get(2)?))))
+            .collect();
+        let (Some(&(top_row, top)), Some(&(bottom_row, bottom))) = (shown.first(), shown.last()) else { continue };
+        let (top_y, bottom_y) = (top[1] + top[3] * 0.5, bottom[1] + bottom[3] * 0.5);
+        let middle = (top_y + bottom_y) * 0.5;
+        let hot = matches!(v.hover, Some(Hit::Lock(i)) if group.contains(&i));
+        let x = top[0] + 2.0 * s;
+        let color = if !*enabled { alpha(p.c.faint, 0.5) } else if *locked { alpha(p.c.cyan, 0.6) }
+            else { alpha(p.c.dim, 0.6) };
+        p.fill([x, top_y, 1.5 * s, bottom_y - top_y], color);
+        if top_row == first {
+            p.fill([x - 5.0 * s, top_y, 5.0 * s, 1.5 * s], color);
+        }
+        if bottom_row + 1 == group.end {
+            p.fill([x - 5.0 * s, bottom_y - 1.5 * s, 6.5 * s, 1.5 * s], color);
+        }
+        padlock(p, [top[0] + 4.0 * s, middle - 12.0 * s, top[2] - 4.0 * s, 24.0 * s], *locked, *enabled, hot);
+    }
 }
 
 pub fn scrollbar(v: &SettingsView, l: &Layout) -> Option<super::kit::Scrollbar> {
@@ -1522,9 +1556,9 @@ fn draw_control(p: &mut Painter, v: &SettingsView, il: &ItemLayout, i: usize, co
                 p.fill([b[0], b[1] + b[3] - 2.0 * s, b[2], 2.0 * s], c.cyan);
             }
         }
-        Control::Slider { fraction, text, lock, stop } => {
+        Control::Slider { fraction, text, lock, span, stop } => {
             let (Some(track), Some(value)) = (il.parts.first().copied(), il.parts.get(1).copied()) else { return };
-            if let (Some(locked), Some(rect)) = (*lock, il.parts.get(2).copied()) {
+            if let (Some(locked), Some(rect), None) = (*lock, il.parts.get(2).copied(), *span) {
                 padlock(p, rect, locked, enabled, v.hover == Some(Hit::Lock(i)));
             }
             let enabled = enabled && *lock != Some(true);
@@ -2067,7 +2101,7 @@ mod tests {
                 row("Switch", Control::Switch(true)),
                 row("Choice", Control::Segmented { options: vec!["Off".into(), "On".into()], selected: 0 }),
                 row("Drop", Control::Dropdown { options: vec!["A".into(), "B".into(), "C".into()], selected: 1 }),
-                row("Slide", Control::Slider { fraction: 0.5, text: "0.50".into(), lock: None, stop: None }),
+                row("Slide", Control::Slider { fraction: 0.5, text: "0.50".into(), lock: None, span: None, stop: None }),
                 item(ItemKind::Buttons(vec![ButtonView { label: "Go".into(), primary: true, enabled: true }])),
             ],
             join: false,

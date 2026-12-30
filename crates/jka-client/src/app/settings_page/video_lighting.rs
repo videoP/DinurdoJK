@@ -364,12 +364,12 @@ impl App {
         let realistic = v.dynamic_shadows.menu_mode() == DynamicShadowsMode::Realistic;
         if realistic {
             rows.subsettings(|rows| {
-                rows.cvar_choice("Maximum shadow lights", "1 = strongest source. 2–4 = sunlight and additional independent local lights.", "r_capsuleShadowMaxLights", &[("1", "1"), ("2", "2"), ("3", "3"), ("4", "4")], &v.capsule_shadow_max_lights.to_string());
-                rows.cvar_slider("Direct shadow strength", "Direct skeletal shadow strength.", "r_capsuleShadowDirectStrength", v.capsule_shadow_direct_strength, 0.0, 3.0, 0.01);
-                rows.cvar_slider("Shadow map resolution", "Tile resolution for the nearest characters; farther characters step down to 1/2 and 1/4 of it.", "r_characterShadowMapSize", f32::from(v.character_shadow_map_size), 32.0, 1024.0, 32.0);
-                rows.cvar_slider("Shadow map softness", "Penumbra width. 0 = hard edges; higher values soften faster with distance from the caster.", "r_characterShadowSoftness", v.character_shadow_softness, 0.0, 4.0, 0.05);
-                rows.cvar_slider("Shadow map tiles", "Full-size atlas slots. Far characters share a slot (4 at 1/2, 16 at 1/4 resolution). Characters that do not fit cast no shadow. Sizes the atlas.", "r_characterShadowMaxTiles", f32::from(v.character_shadow_max_tiles), 1.0, 64.0, 1.0);
-                rows.cvar_choice("Shadow map blur quality", "Penumbra gather taps.", "r_characterShadowBlurQuality", &[("0", "Low"), ("1", "Medium"), ("2", "High")], &v.character_shadow_blur_quality.to_string());
+                rows.cvar_choice("Maximum shadow lights", "1 = strongest source. 2–4 = sunlight and additional independent local lights.", "r_playerShadowMaxLights", &[("1", "1"), ("2", "2"), ("3", "3"), ("4", "4")], &v.capsule_shadow_max_lights.to_string());
+                rows.cvar_slider("Direct shadow strength", "Direct skeletal shadow strength.", "r_playerShadowStrength", v.capsule_shadow_direct_strength, 0.0, 3.0, 0.01);
+                rows.cvar_slider("Shadow map resolution", "Tile resolution for the nearest characters; farther characters step down to 1/2 and 1/4 of it.", "r_playerShadowMapSize", f32::from(v.character_shadow_map_size), 32.0, 1024.0, 32.0);
+                rows.cvar_slider("Shadow map softness", "Penumbra width. 0 = hard edges; higher values soften faster with distance from the caster.", "r_playerShadowSoftness", v.character_shadow_softness, 0.0, 4.0, 0.05);
+                rows.cvar_slider("Shadow map tiles", "Full-size atlas slots. Far characters share a slot (4 at 1/2, 16 at 1/4 resolution). Characters that do not fit cast no shadow. Sizes the atlas.", "r_playerShadowMaxTiles", f32::from(v.character_shadow_max_tiles), 1.0, 64.0, 1.0);
+                rows.cvar_choice("Shadow map blur quality", "Penumbra gather taps.", "r_playerShadowBlurQuality", &[("0", "Low"), ("1", "Medium"), ("2", "High")], &v.character_shadow_blur_quality.to_string());
             });
         }
 

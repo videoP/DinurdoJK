@@ -11,7 +11,7 @@ use crate::ui::color_picker;
 use crate::ui::kit::Tone;
 use crate::ui::VideoSettings;
 
-/// Times offered in the sun and moon Source row, on the 3..27 hour arc.
+/// The sun and moon time presets, on the 3..27 hour arc.
 const TIME_PRESETS: [(&str, f32); 5] =
     [("Dawn", 5.75), ("Midday", 12.0), ("Sunset", 17.75), ("Dusk", 18.5), ("Midnight", 24.0)];
 
@@ -41,11 +41,6 @@ fn set_moon_axis(app: &mut App, elevation: Option<f32>, azimuth: Option<f32>) {
     app.enable_sky_relighting();
 }
 
-/// Back to riding its arc from the sun angle and phase.
-fn reset_moon_position(app: &mut App, _: Value) {
-    app.edit_sky_environment(|s| s.moon_custom = false);
-}
-
 impl App {
     /// Edit the sky environment (sky, clouds, weather) as the egui
     /// page does: sanitize, sync and save.
@@ -59,7 +54,7 @@ impl App {
     }
 
     /// Only explicit illumination edits on Sky opt into the saved lighting method.
-    pub(super) fn enable_sky_relighting(&mut self) {
+    pub(in crate::app) fn enable_sky_relighting(&mut self) {
         if !self.video.sun_override {
             self.set_relighting_mode(self.video.enabled_relighting_mode());
         }
@@ -73,8 +68,7 @@ impl App {
     /// The same for other settings, such as a Render Studio frame's.
     pub(in crate::app) fn automatic_moon_for(&self, v: &VideoSettings) -> (f32, f32) {
         let d = VideoSettings::default();
-        let custom_sun = (v.sun_override || v.sky_sun_custom)
-            && (v.relight_sun_color_mode != 1 || self.map_authored_sun.is_none());
+        let custom_sun = v.sky_sun_custom && v.relight_sun_color_mode != 1;
         let (sun_yaw, sun_pitch) = if custom_sun {
             (v.sun_yaw, v.sun_pitch)
         } else {
@@ -180,10 +174,12 @@ impl App {
 
         self.lighting_developer_switch(rows);
         if !v.sun_override {
-            rows.note("Vanilla keeps the original map lighting. Choose another source or edit the lighting here to use the Baked or Live method selected in Lighting.", Tone::Faint);
+            rows.note("The map keeps its original lighting while both sun and moon padlocks are closed. Open one, or edit the lighting here, to use the Baked or Live method selected in Lighting.", Tone::Faint);
         }
 
+        self.sun_moon_rows(rows);
         self.sky_mode_row(rows);
+        self.sea_haze_row(rows);
         self.aurora_rows(rows);
         self.sky_light_rows(rows, developer);
         let ponlai = v.sky_backend == 2 && v.fast_sky == 0 && !v.sky_fractal_override;
@@ -192,7 +188,6 @@ impl App {
             rows.cvar_slider("Night sky brightness", "Diffuse night glow in the visible sky, water reflections and environment lighting. Stars and direct moonlight are unchanged.", "r_blueSkyNightSky", v.blue_water_environment.night_sky, 0.0, 1.0, 0.01);
             rows.set_default(Some(Value::Number(Sky::default().night_sky)));
         }
-        self.sun_moon_source_rows(rows, &d, moon);
         self.sun_rows(rows, &d, moon);
         self.baked_sunlight_rows(rows, developer);
         if moon {
@@ -204,107 +199,106 @@ impl App {
         ("Sky".to_owned(), "World relighting, sky renderer, sun and moon, and atmosphere.".to_owned())
     }
 
-    /// Where the sun and moon come from. Position sliders exist only for Fully custom.
-    fn sun_moon_source_rows(&self, rows: &mut Rows, d: &VideoSettings, moon: bool) {
+    /// Time of day and the sun and moon positions, always shown. The time slider
+    /// has its own padlock and the four position sliders share one; only one is
+    /// open at a time, and both closed means the map's sun and moon.
+    fn sun_moon_rows(&self, rows: &mut Rows) {
         let v = &self.video;
-        rows.section("Sun and moon source");
-        let source = v.relight_time_source();
-        // While r_skyTimeScale plays, show the moving hour; dragging resumes from the new one.
-        let hour = if self.sky_time_scale > 0.0 && v.environment_mode == 1 {
-            self.relight_clock_effective.unwrap_or(v.relight_time)
-        } else {
-            v.relight_time
-        };
-        // Vanilla disables relighting. Authored relights with the map's sun.
-        const AFTER_PRESETS: usize = 2 + TIME_PRESETS.len();
-        let options: Vec<&str> = ["Vanilla", "Authored"].into_iter()
-            .chain(TIME_PRESETS.iter().map(|&(name, _)| name))
-            .chain(["Current time", "Custom time", "Fully custom"])
-            .collect();
-        let selected = match source {
-            _ if !v.sun_override => 0,
-            0 => 1,
-            2 => TIME_PRESETS.iter().position(|&(_, preset)| (hour - preset).abs() < 1.0 / 120.0)
-                .map_or(AFTER_PRESETS + 1, |k| k + 2),
-            other => AFTER_PRESETS + other - 1,
-        };
-        rows.dropdown(act(|app, value| if let Value::Index(k) = value {
-                if k <= 1 {
-                    app.sky_time_scale = 0.0;
-                    app.sky_time_play_pending = 0.0;
-                    app.relight_clock_effective = None;
-                    app.set_relighting_time_source(0);
-                    if k == 0 {
-                        app.video.sky_sun_custom = false;
-                        app.set_relighting_mode(0);
-                        return;
-                    }
-                } else if k < AFTER_PRESETS {
-                    // Put a hand-placed sun back on the arc before setting the hour.
-                    app.set_relighting_time_source(2);
-                    app.set_relighting_time(TIME_PRESETS[k - 2].1);
-                } else {
-                    app.set_relighting_time_source(k - AFTER_PRESETS + 1);
+        let d = VideoSettings::default();
+        let time_open = v.sun_time_unlocked();
+        let position_open = v.sun_position_unlocked();
+        let following = time_open && v.relight_match_system_time;
+        // While r_skyTimeScale plays or the clock is followed, show the moving
+        // hour; dragging resumes from the new one.
+        let moving = following || (self.sky_time_scale > 0.0 && v.environment_mode == 1);
+        let hour = if moving { self.relight_clock_effective.unwrap_or(v.relight_time) } else { v.relight_time };
+
+        rows.section("Sun and moon");
+        let preset_names: Vec<&str> = TIME_PRESETS.iter().map(|&(name, _)| name).collect();
+        let selected = TIME_PRESETS.iter()
+            .position(|&(_, preset)| time_open && !following && (hour - preset).abs() < 1.0 / 120.0)
+            .unwrap_or(usize::MAX);
+        rows.choice(act(|app, value| if let Value::Index(k) = value {
+                if let Some(&(_, preset)) = TIME_PRESETS.get(k) {
+                    app.set_relighting_time(preset);
+                    app.enable_sky_relighting();
                 }
+            }),
+            "Time presets", "Jump to a time of day. Unlock Time first.", "", &preset_names, selected);
+        rows.disable_last(!time_open);
+        rows.switch(act(|app, value| if let Value::Bool(on) = value {
+                if on { app.follow_sun_clock(); } else { app.unlock_sun_time(); }
+            }),
+            "Follow clock",
+            "Keep the time of day at your computer's clock. Live updates as the minute changes; Baked takes the time at each map load. Unlock Time first.",
+            "", following);
+        rows.set_default(Some(Value::Bool(false)));
+        rows.disable_last(!time_open);
+
+        rows.slider(act(|app, value| if let Value::Number(n) = value {
+                app.set_relighting_time((n * 60.0).round() / 60.0);
                 app.enable_sky_relighting();
             }),
-            "Source",
-            "Vanilla keeps original map lighting. Authored relights using the map's sun. All non-Vanilla sources use Baked or Live from Lighting. Current time follows the local clock in Live and captures it once in Baked. Custom time sets the hour. Fully custom lets you position the sun and moon.",
-            "", &options, selected);
-        rows.set_default(Some(Value::Index(0)));
-        if !v.sun_override { return; }
-        if source == 2 {
-            rows.slider(act(|app, value| if let Value::Number(n) = value {
-                    app.set_relighting_time((n * 60.0).round() / 60.0);
-                }),
-                "Time",
-                "Artistic 24-hour cycle, 3 AM to the next 3 AM. Sunrise 6 AM, noon 12 PM, sunset 6 PM; sun and moon positions update together.",
-                "", hour, 3.0, 27.0, 1.0 / 60.0);
-            rows.set_default(Some(Value::Number(15.0)));
-            rows.display_last(&clock(hour));
-        }
-        if matches!(source, 1 | 2) && v.environment_mode == 1 {
+            "Time",
+            "Locked, the sun and moon are the map's. Unlock for an artistic 24-hour cycle, 3 AM to the next 3 AM: sunrise 6 AM, noon 12 PM, sunset 6 PM.",
+            "", hour, 3.0, 27.0, 1.0 / 60.0);
+        rows.display_last(&if time_open { clock(hour) } else if position_open { "Manual".to_owned() } else { "Map".to_owned() });
+        rows.lock_last(act(|app, value| if let Value::Bool(locked) = value {
+                if locked { app.lock_sun_to_map(); } else { app.unlock_sun_time(); }
+            }),
+            !time_open);
+        if time_open && !following && v.environment_mode == 1 {
             rows.cvar_slider("Time speed", "Plays the time of day: 0 off (holds the current hour), 1 real time, 10 = 10x, 60 = one hour per minute. Realtime only; not saved.",
                 "r_skyTimeScale", self.sky_time_scale, 0.0, 600.0, 1.0);
             rows.set_default(Some(Value::Number(0.0)));
         }
-        if source != 3 {
-            return;
-        }
-        let (map_yaw, map_pitch) = self.map_sun_editor_values()
-            .map_or((d.sun_yaw, d.sun_pitch), |(yaw, pitch, _, _)| (yaw, pitch));
+
+        // Shown values: stored while a padlock is open, else the map's (or the
+        // sun detected in its lightmaps).
+        let (yaw, pitch) = if time_open || position_open {
+            (v.sun_yaw, v.sun_pitch)
+        } else {
+            self.map_sun_editor_values().map_or((d.sun_yaw, d.sun_pitch), |(yaw, pitch, _, _)| (yaw, pitch))
+        };
+        let s = &v.blue_water_environment;
+        let (elevation, azimuth) = if s.moon_custom { (s.moon_elevation, s.moon_azimuth) } else { self.automatic_moon() };
+        let detecting = !time_open && !position_open && self.map_authored_sun.is_none()
+            && self.baked_sun_direction_status == crate::renderer::BakedSunDirectionStatus::Searching;
+        let angle = |value: f32| if detecting { "Detecting".to_owned() } else { format!("{value:.1}°") };
+        // One padlock for all four; any reset among them goes back to the map's.
+        let shared = |rows: &mut Rows, index: u8, value: f32| {
+            rows.display_last(&angle(value));
+            rows.lock_last(act(|app, value| if let Value::Bool(locked) = value {
+                    if locked { app.lock_sun_to_map(); } else { app.unlock_sun_position(); }
+                }),
+                !position_open);
+            rows.lock_span_last(index, 4);
+            rows.modified_last(time_open || position_open);
+        };
         rows.slider(act(|app, value| if let Value::Number(n) = value {
                 app.environment_selected = u::ENV_ROW_SUN_YAW;
                 app.set_sun_yaw(n);
+                app.enable_sky_relighting();
             }),
             "Sun yaw / azimuth", "Sun compass direction. q3map sun azimuth: 0° east, 90° north.",
-            "", v.sun_yaw, 0.0, 360.0, 0.1);
-        rows.set_default(Some(Value::Number(map_yaw)));
-        rows.display_last(&format!("{:.1}°", v.sun_yaw));
+            "", yaw, 0.0, 360.0, 0.1);
+        shared(rows, 0, yaw);
         rows.slider(act(|app, value| if let Value::Number(n) = value {
                 app.environment_selected = u::ENV_ROW_SUN_PITCH;
                 app.set_sun_pitch(n);
+                app.enable_sky_relighting();
             }),
             "Sun pitch / elevation", "Sun height, -90° to +90°. Negative values are below the horizon.",
-            "", v.sun_pitch, -90.0, 90.0, 0.1);
-        rows.set_default(Some(Value::Number(map_pitch)));
-        rows.display_last(&format!("{:.1}°", v.sun_pitch));
-        if !moon {
-            return;
-        }
-        let s = &v.blue_water_environment;
-        let auto = self.automatic_moon();
-        let (elevation, azimuth) = if s.moon_custom { (s.moon_elevation, s.moon_azimuth) } else { auto };
-        rows.slider(act(|app, value| if let Value::Number(n) = value { set_moon_axis(app, Some(n), None) }),
-            "Moon elevation", "Moon height above the horizon. Follows the sun angle and phase until moved; reset to follow them again.",
-            "", elevation, -90.0, 90.0, 0.1);
-        rows.display_last(&format!("{elevation:.1}°"));
-        rows.reset_by(&format!("{:.1}°", auto.0), act(reset_moon_position));
+            "", pitch, -90.0, 90.0, 0.1);
+        shared(rows, 1, pitch);
         rows.slider(act(|app, value| if let Value::Number(n) = value { set_moon_axis(app, None, Some(n)) }),
-            "Moon azimuth", "Moon compass direction. Follows the sun angle and phase until moved; reset to follow them again.",
+            "Moon yaw / azimuth", "Moon compass direction. Locked, it follows the sun and moon phase.",
             "", azimuth, 0.0, 360.0, 0.1);
-        rows.display_last(&format!("{azimuth:.1}°"));
-        rows.reset_by(&format!("{:.1}°", auto.1), act(reset_moon_position));
+        shared(rows, 2, azimuth);
+        rows.slider(act(|app, value| if let Value::Number(n) = value { set_moon_axis(app, Some(n), None) }),
+            "Moon pitch / elevation", "Moon height above the horizon. Locked, it follows the sun and moon phase.",
+            "", elevation, -90.0, 90.0, 0.1);
+        shared(rows, 3, elevation);
     }
 
     fn sun_rows(&self, rows: &mut Rows, d: &VideoSettings, sizes: bool) {
@@ -315,7 +309,7 @@ impl App {
                 app.set_sun_light_scale(n);
                 app.enable_sky_relighting();
             }),
-            "Intensity", "Scales the relit direct sunlight. The sun's own intensity still follows the source above; 0 turns sunlight off, 1 leaves it unscaled.",
+            "Intensity", "Scales the relit direct sunlight. The sun's own intensity still follows the map or time of day; 0 turns sunlight off, 1 leaves it unscaled.",
             "r_sunLighting", v.sun_lighting, 0.0, 4.0, 0.01);
         rows.set_default(Some(Value::Number(d.sun_lighting)));
         rows.display_last(&format!("{:.2}×", v.sun_lighting));
@@ -331,12 +325,10 @@ impl App {
         };
         rows.color(act(|app, value| if let Value::Color(color) = value {
                 app.environment_selected = u::ENV_ROW_SUN_COLOR;
-                // A custom color leaves Authored for Fully custom.
-                if app.video.relight_time_source() == 0 { app.set_relighting_time_source(3); }
                 app.set_sun_color(color);
                 app.enable_sky_relighting();
             }),
-            "Sun color", "Sun chromaticity, normalized like q3map_sun. Follows the source above until edited; reset to follow it again.",
+            "Sun color", "Sun chromaticity, normalized like q3map_sun. Follows the map or time of day until edited; reset to follow it again.",
             "", shown, &[]);
         if v.relight_sun_color_mode == 0 && v.sky_backend != 0 {
             rows.append_help("Automatic: world lighting follows the sky's own solar hue; this color tints the visible sun.");

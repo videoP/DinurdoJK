@@ -571,10 +571,12 @@ impl Renderer {
 
     /// Shared ambient target for Baked and Live relighting.
     /// Cached composition separately credits ambient retained in the authored lightmap.
+    /// The map's own ambient fades with the hour and the weather; a manual one is kept as set.
     pub(in crate::renderer) fn relight_ambient_target(&self) -> [f32; 3] {
         if self.relight_ambient_auto {
+            let fill = self.relight_fill();
             self.world.as_ref().map_or([0.0; 3], |world| {
-                world.source_map_lighting.ambient.map(|v| v.max(0.0))
+                std::array::from_fn(|i| world.source_map_lighting.ambient[i].max(0.0) * fill[i])
             })
         } else {
             [self.relight_ambient; 3]
@@ -585,7 +587,9 @@ impl Renderer {
     /// Manual ambient replaces it, so ambient 0 can reach black.
     pub(in crate::renderer) fn relight_minlight_target(&self) -> [f32; 3] {
         if !self.relight_ambient_auto { return [0.0; 3]; }
-        self.world.as_ref().map_or([0.0; 3], |world| world.source_map_lighting.minlight.map(|v| v.max(0.0)))
+        let fill = self.relight_fill();
+        self.world.as_ref().map_or([0.0; 3], |world|
+            std::array::from_fn(|i| world.source_map_lighting.minlight[i].max(0.0) * fill[i]))
     }
 
     pub(in crate::renderer) fn update_grass_environment(&self) {
@@ -769,6 +773,9 @@ impl Renderer {
                     .is_some_and(|c| c.physical_composition_active())) << 5), u32::from(self.has_active_moving_lamp_faces()) | (u32::from(all_local_baked)<<1)
                 | (u32::from(self.world.as_ref().and_then(|w| w.baked_sun_cache.as_ref())
                     .is_some_and(|cache| cache.sky_overlay_active()))<<8)
+                // Bit 3: the map grade's slope for the fine lamp tiles is in the composed pages.
+                | (u32::from(self.world.as_ref().and_then(|w| w.baked_sun_cache.as_ref())
+                    .is_some_and(|cache| cache.graded_lamp_detail_active()))<<3)
                 // Bit 7: relit environmental stages, independent of sky-cache readiness.
                 | (u32::from(self.sun_override && matches!(self.relighting_mode, 1 | 2)) << 7)
                 // Bit 6: resident Realtime diffuse sky auxiliary pages.

@@ -116,6 +116,7 @@ pub(super) fn append_fishing_tackle_vertices(vertices:&mut Vec<DynamicModelVerte
 #[inline]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn pack_ghoul2_uniform(
+    out: &mut crate::renderer::Ghoul2GpuDrawUniform,
     skin: &crate::renderer::Ghoul2GpuSkinning,
     classic_light: Option<scene::ClassicEntityLight>,
     bone_base: u32,
@@ -124,9 +125,9 @@ pub(super) fn pack_ghoul2_uniform(
     source_material: Option<&crate::renderer::SourceMaterialParams>,
     water: Option<&crate::water_wetness::WaterProfile>,
     frame_seconds: f32,
-) -> crate::renderer::Ghoul2GpuDrawUniform {
+) {
     use crate::renderer::{ghoul2_specular_light, ghoul2_specular_viewer, source_fresnel, source_phong, Ghoul2GpuDrawUniform};
-    Ghoul2GpuDrawUniform {
+    *out = Ghoul2GpuDrawUniform {
         axis0: [skin.axis[0][0], skin.axis[0][1], skin.axis[0][2], if skin.foliage_wind { crate::foliage::model_tag(skin.origin) } else { 0.0 }],
         // w: first-person weapon, pulled in front of the world.
         axis1: [skin.axis[1][0], skin.axis[1][1], skin.axis[1][2], f32::from(u8::from(skin.view_model))],
@@ -195,14 +196,14 @@ pub(super) fn pack_ghoul2_uniform(
         water_base: water.map_or([0.0; 4], |p| [p.first_z, 0.0, 0.0, 1.0]),
         deform_ops: if skin.deform.steps.is_empty() { Default::default() }
             else { skin.deform.steps.gpu_ops_at(skin.deform.seconds.unwrap_or(frame_seconds)) },
-    }
+    };
 }
 
 #[derive(Default)]
 pub(in crate::renderer) struct BatchKeyCache {
     keys: std::collections::HashMap<(usize, u64, bool, Option<bool>), u64>,
     // Permanent material/mesh variant identities, allocated only on first use.
-    group_ids: std::collections::HashMap<(usize, u64, bool, Option<bool>), u64>,
+    group_ids: super::texture_keys::FastMap<(usize, u64, bool, Option<bool>), u64>,
 }
 
 impl BatchKeyCache {
@@ -435,7 +436,7 @@ mod tests {
     fn cached_batch_keys_match_legacy_keys_across_texture_alpha_and_glow_variants() {
         use crate::renderer::{
             DynamicModelAlphaMode, DynamicModelRenderer, DynamicWireframeClass,
-            Ghoul2GpuDrawUniform, Ghoul2PendingDraw,
+            Ghoul2PendingDraw,
         };
         let mut cache = BatchKeyCache::default();
         let mut draw = Ghoul2PendingDraw {
@@ -448,7 +449,6 @@ mod tests {
             authored_glow: false,
             source_material: false,
             texture_binding_id: 1,
-            uniform: Ghoul2GpuDrawUniform::zeroed(),
             sequence: 0,
             batch_hash: None,
             batch_group_id: None,
@@ -480,9 +480,8 @@ mod tests {
     #[test]
     fn group_ids_are_persistent_unique_across_mesh_and_material_variants() {
         use crate::renderer::{
-            DynamicModelAlphaMode, DynamicWireframeClass, Ghoul2GpuDrawUniform, Ghoul2PendingDraw,
+            DynamicModelAlphaMode, DynamicWireframeClass, Ghoul2PendingDraw,
         };
-        use bytemuck::Zeroable;
         let mut next_id = 1;
         let mut mesh_a = BatchKeyCache::default();
         let mut mesh_b = BatchKeyCache::default();
@@ -492,7 +491,7 @@ mod tests {
             texture_key: Some("skin".into()), alpha_mode: DynamicModelAlphaMode::Opaque,
             wireframe_class: DynamicWireframeClass::Player,
             authored_glow: false, source_material: false, texture_binding_id: 9,
-            uniform: Ghoul2GpuDrawUniform::zeroed(), sequence: 0,
+            sequence: 0,
             batch_hash: None, batch_group_id: None,
         };
         assert_eq!(mesh_a.resolve_group_id(&draw, 9, false, &mut next_id), (1, false));

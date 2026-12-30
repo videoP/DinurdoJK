@@ -2,7 +2,7 @@
 //! readback or synchronous terrain solve, and no shore resources on open water.
 pub mod replay;
 pub mod whitewater;
-use super::super::{upstream_coast::Source, OceanSurface};
+use super::super::{coast_bed::Source, OceanSurface};
 use super::shoreline::{BreakZone, Coast, CoastPoint, Patch, CELL, LIMIT, SIZE};
 use super::*;
 use crate::pipeline_jobs::{hash_config, PipelineJobKey, PipelineJobManager};
@@ -327,7 +327,7 @@ impl OceanGpu {
         let source = source.filter(|_| {
             controls.shore_break_on()
                 && controls.shore_strength > 0.0
-                && self.settings.blue_water_waves.height > 0.0
+                && self.settings.waves.height > 0.0
         });
         let shore = &mut r.shore;
         if !match (&shore.coast.source, source) {

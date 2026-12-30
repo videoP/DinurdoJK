@@ -139,7 +139,7 @@ uint chart_at(int2 at);
 
 float2 sample_sky_transport(float2 at);
 
-float sample_local_chart(float2 uv, int layer);
+float3 sample_local_chart(float2 uv, int layer);
 
 float4 filtered_source(float2 at);
 
@@ -149,7 +149,7 @@ float3 signal_hue(float h);
 
 float3 lightmap_signal(uint which, uint2 id, float2 at, float4 base, uint2 dims);
 
-float sample_baked_local(float2 uv, int layer);
+float3 sample_baked_local(float2 uv, int layer);
 
 float3 vanilla_sky_gain(float3 _normal, float3 toward_sun, float sky_open, float strength, bool isolate, float4 calibration);
 
@@ -389,7 +389,7 @@ let p=int2(floor(at));
 }
 
 
-float sample_local_chart(float2 uv, int layer) {
+float3 sample_local_chart(float2 uv, int layer) {
 let dims=int2(textureDimensions(baked_local_texture));
     if (any(dims!=int2(textureDimensions(charts)))) { return sample_baked_local(uv,layer); }
     let at=uv*float2(dims)-0.5;
@@ -397,18 +397,18 @@ let dims=int2(textureDimensions(baked_local_texture));
     let f=frac(at);
     let nearest=clamp(p+djk_select(int2(0),int2(1),f>=float2(0.5)),int2(0),dims-1);
     let owner=textureLoad(charts,nearest,0).r;
-    var total=0.0;
+    var total=float3(0.0);
     var weights=0.0;
     for (var y=0; y<2; y+=1) {
         for (var x=0; x<2; x+=1) {
             let tap=clamp(p+int2(x,y),int2(0),dims-1);
             if (owner!=0u && textureLoad(charts,tap,0).r!=owner) { continue; }
             let w=djk_select(1.0-f.x,f.x,x==1)*djk_select(1.0-f.y,f.y,y==1);
-            total+=max(textureLoad(baked_local_texture,tap,layer,0).r,0.0)*w;
+            total+=max(textureLoad(baked_local_texture,tap,layer,0).rgb,float3(0.0))*w;
             weights+=w;
         }
     }
-    if (weights<1e-5) { return max(textureLoad(baked_local_texture,nearest,layer,0).r,0.0); }
+    if (weights<1e-5) { return max(textureLoad(baked_local_texture,nearest,layer,0).rgb,float3(0.0)); }
     return total/weights;
 }
 
@@ -521,15 +521,15 @@ if (which==1u) { return raw_bilinear(at).rgb; }
 }
 
 
-float sample_baked_local(float2 uv, int layer) {
+float3 sample_baked_local(float2 uv, int layer) {
 let dims = int2(textureDimensions(baked_local_texture));
     let at = uv * float2(dims) - 0.5;
     let p = int2(floor(at)); let f = frac(at);
-    let a = textureLoad(baked_local_texture, clamp(p,int2(0),dims-1),layer,0).r;
-    let b = textureLoad(baked_local_texture, clamp(p+int2(1,0),int2(0),dims-1),layer,0).r;
-    let c = textureLoad(baked_local_texture, clamp(p+int2(0,1),int2(0),dims-1),layer,0).r;
-    let d = textureLoad(baked_local_texture, clamp(p+int2(1,1),int2(0),dims-1),layer,0).r;
-    return max(lerp(lerp(a,b,f.x),lerp(c,d,f.x),f.y),0.0);
+    let a = textureLoad(baked_local_texture, clamp(p,int2(0),dims-1),layer,0).rgb;
+    let b = textureLoad(baked_local_texture, clamp(p+int2(1,0),int2(0),dims-1),layer,0).rgb;
+    let c = textureLoad(baked_local_texture, clamp(p+int2(0,1),int2(0),dims-1),layer,0).rgb;
+    let d = textureLoad(baked_local_texture, clamp(p+int2(1,1),int2(0),dims-1),layer,0).rgb;
+    return max(lerp(lerp(a,b,f.x),lerp(c,d,f.x),f.y),float3(0.0));
 }
 #include "djk_shared/interface__vanilla_sky_gain_b67afca62c8f.slang"
 
@@ -565,6 +565,21 @@ float3 cached_sky_diffuse(int2 at) {
         }
     }
     return sum/max(count,1.0)*visibility*parameters.sky.x*0.5;
+}
+// Live's sky at a lamp page's UV, filtered as the surface shader samples it.
+float3 live_sky_diffuse(float2 uv) {
+    let dims=int2(textureDimensions(sky_normals));
+    let at=uv*float2(dims)-0.5;
+    let p=int2(floor(at));
+    let f=frac(at);
+    var total=float3(0.0);
+    for (var y=0; y<2; y+=1) {
+        for (var x=0; x<2; x+=1) {
+            let w=djk_select(1.0-f.x,f.x,x==1)*djk_select(1.0-f.y,f.y,y==1);
+            if (w>0.0) { total+=cached_sky_diffuse(clamp(p+int2(x,y),int2(0),dims-1))*w; }
+        }
+    }
+    return total;
 }
 float3 sky_world_gain(int2 at) {
 if (parameters.sky.y<0.5) { return float3(1.0); }
@@ -625,10 +640,27 @@ float map_grade_share(uint2 at, uint2 dims) {
     return water_grade.mode.w > 0.5 ? weather_light_page(at, dims).r : 1.0;
 }
 
+// The lamps' fine tiles hold ungraded light: how much the graded sum brightens per
+// unit of lamp light around this texel. A shadow edge crosses from less lamp light to
+// more, so this is a slope over that range, not the ratio at one point.
+float lamp_grade_slope(float3 total, float3 lamp, float share) {
+    let reach=max(0.25*lamp,float3(0.02));
+    let low=max(total-reach,float3(0.0));
+    let high=total+reach;
+    let shown=map_graded_daylight(high,share,sky_atlas_sampler)-map_graded_daylight(low,share,sky_atlas_sampler);
+    return clamp(baked_luminance(shown)/baked_luminance(high-low),0.0,8.0);
+}
+
 [shader("compute")]
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
-let dims=textureDimensions(corrected);if (any(id.xy>=dims)) {return;}
+// Live with a lamp page denser than its sky receivers runs once per page:
+    // -2 writes the sky (sun_aux), -3 the lamps. -1 writes both at one size.
+    let sky_stage=parameters.authored_ambient.w < -1.5 && parameters.authored_ambient.w > -2.5;
+    let lamp_stage=parameters.authored_ambient.w < -2.5;
+    var dims=textureDimensions(corrected);
+    if (sky_stage) { dims=textureDimensions(sun_aux); }
+    if (any(id.xy>=dims)) {return;}
     lighting_settings.baked_sun_direction_strength=float4(0.0,1.0,0.0,parameters.radiance_strength.w);
     lighting_settings.baked_sun_radiance=float4(parameters.radiance_strength.rgb,1.0);
     lighting_settings.baked_sun_debug_mode=uint4(0u);
@@ -638,7 +670,11 @@ let dims=textureDimensions(corrected);if (any(id.xy>=dims)) {return;}
     let at=(float2(id.xy)+0.5)*float2(textureDimensions(source))/float2(dims)-0.5;
     let base=filtered_source(at);
     if (parameters.authored_ambient.w < -0.5 && parameters.smoothing.y == 0.0) {
-        var diffuse=cached_sky_diffuse(int2(id.xy));
+        let lamp_uv=(float2(id.xy)+0.5)/float2(dims);
+        // Ungraded lamps do not depend on the sky.
+        var diffuse=float3(0.0);
+        if (!lamp_stage) { diffuse=cached_sky_diffuse(int2(id.xy)); }
+        else if (water_grade.mode.x>0.5) { diffuse=live_sky_diffuse(lamp_uv); }
         if (weather_light_active(parameters.weather_light)) { diffuse=weather_light_baked(parameters.weather_light,diffuse,weather_light_page(id.xy,dims).r,float3(0.0)); }
         // The map grade: the live shader adds the graded ambient, this page and the lamps, so each
         // holds what it adds to the graded sum. It reads this page only with sky light on; without,
@@ -655,14 +691,17 @@ let dims=textureDimensions(corrected);if (any(id.xy>=dims)) {return;}
             if (parameters.sky.x>0.0) { shown+=diffuse; }
         }
         let packed=diffuse/(float3(1.0)+diffuse);
-        textureStore(sun_aux,int2(id.xy),float4(0.5,packed));
-        // Live reads this page for the traced map lamps only.
+        if (!lamp_stage) { textureStore(sun_aux,int2(id.xy),float4(0.5,packed)); }
+        if (sky_stage) { return; }
+        // Live reads this page for the traced map lamps only. Alpha: their fine tiles' grade.
         var lamps=base;
         if (parameters.curve.z>0.0) {
-            lamps=float4(0.0);
-            let lamp_uv=(float2(id.xy)+0.5)/float2(dims);
+            lamps=float4(0.0,0.0,0.0,1.0);
             for (var i=0u;i<uint(parameters.curve.z);i+=1u) { lamps+=float4(local_colors[i].rgb*sample_local_chart(lamp_uv,int(i)),0.0); }
-            if (graded) { lamps=float4(max(map_graded_daylight(shade+lamps.rgb,share,sky_atlas_sampler)-shown,float3(0.0)),0.0); }
+            if (graded) {
+                let total=shade+lamps.rgb;
+                lamps=float4(max(map_graded_daylight(total,share,sky_atlas_sampler)-shown,float3(0.0)),lamp_grade_slope(total,lamps.rgb,share));
+            }
         }
         textureStore(corrected,int2(id.xy),lamps);
         return;
@@ -722,8 +761,14 @@ let dims=textureDimensions(corrected);if (any(id.xy>=dims)) {return;}
     result=float4(result.rgb+relit_sun,result.a);
     if (keep_local) { result = float4(result.rgb + local, result.a); }
     if (cached) { result=float4(max(result.rgb,parameters.authored_minlight.rgb),result.a); }
-    if (water_grade.mode.x>0.5) { result=float4(map_graded_daylight(result.rgb,map_grade_share(id.xy,dims),sky_atlas_sampler),result.a); }
-    if (parameters.sky.z>0.5 || parameters.sky.x>0.0) {
+    let graded_baked=cached && water_grade.mode.x>0.5;
+    var lamp_slope=1.0;
+    if (water_grade.mode.x>0.5) {
+        let share=map_grade_share(id.xy,dims);
+        if (graded_baked && parameters.curve.z>0.0) { lamp_slope=lamp_grade_slope(result.rgb,local,share); }
+        result=float4(map_graded_daylight(result.rgb,share,sky_atlas_sampler),result.a);
+    }
+    if (parameters.sky.z>0.5 || parameters.sky.x>0.0 || graded_baked) {
         
         
         var shadowed=0.0;
@@ -737,7 +782,9 @@ let dims=textureDimensions(corrected);if (any(id.xy>=dims)) {return;}
         
         
         
-        let packed_gain=gain/(float3(1.0)+gain);
+        var packed_gain=gain/(float3(1.0)+gain);
+        // Baked relighting has no overlay gain: alpha is the fine lamp tiles' grade.
+        if (cached) { packed_gain.z=lamp_slope/(1.0+lamp_slope); }
         textureStore(sun_aux,int2(id.xy),float4(clamp(shadowed*0.25,0.0,1.0),packed_gain));
     }
     textureStore(corrected,int2(id.xy),result);

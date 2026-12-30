@@ -14,11 +14,11 @@ use std::time::Instant;
 
 /// The resident bind-pose buffers of a Ghoul2 surface, uploaded on first use.
 pub(super) fn ghoul2_mesh<'a>(
-    meshes: &'a mut crate::renderer::HashMap<Arc<str>, Ghoul2GpuMesh>,
+    meshes: &'a mut super::slots::SlotMap<Ghoul2GpuMesh>,
     device: &wgpu::Device,
     skin: &crate::renderer::Ghoul2GpuSkinning,
-) -> &'a mut Ghoul2GpuMesh {
-    meshes.entry(Arc::clone(&skin.mesh_key)).or_insert_with(|| {
+) -> (super::slots::SlotKey, &'a mut Ghoul2GpuMesh) {
+    let key = meshes.find_mesh(&skin.mesh_key).unwrap_or_else(|| {
         let mesh_key = &skin.mesh_key;
         let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some(&format!("JKA Ghoul2 bind-pose vertices {mesh_key}")),
@@ -30,15 +30,17 @@ pub(super) fn ghoul2_mesh<'a>(
             contents: bytemuck::cast_slice(skin.indices.as_slice()),
             usage: wgpu::BufferUsages::INDEX,
         });
-        Ghoul2GpuMesh {
+        meshes.insert(Arc::clone(mesh_key.name()), Ghoul2GpuMesh {
             bind_radius: skin.vertices.iter().map(|v| Vec3::from_array(v.position).length()).fold(0.0, f32::max),
             vertex_buffer,
             index_buffer,
             index_count: u32::try_from(skin.indices.len()).unwrap_or(u32::MAX),
             batch_keys: Default::default(),
             last_used: 0,
-        }
-    })
+        })
+    });
+    let mesh = meshes.get_mut(&key).expect("mesh was just found or added");
+    (key, mesh)
 }
 
 impl DynamicModelRenderer {
@@ -60,7 +62,7 @@ impl DynamicModelRenderer {
     pub(in crate::renderer) fn prepare_fx_surface(
         &mut self,
         surface: &DynamicModelSurface,
-        texture_key: &Option<Arc<str>>,
+        texture_key: &Option<super::slots::SlotKey>,
         vertices: &mut Vec<crate::renderer::DynamicModelVertex>,
         indices: &mut Vec<u32>,
         fx_sprite_instances: &mut Vec<crate::renderer::FxGpuSpriteInstance>,
@@ -359,11 +361,12 @@ impl DynamicModelRenderer {
         self.perf_prepare = PreparePerf::default();
         self.ghoul2_prepare_serial = self.ghoul2_prepare_serial.wrapping_add(1);
         if self.ghoul2_prepare_serial % 120 == 0 {
+            self.texture_keys.prune();
             let now = self.ghoul2_prepare_serial;
-            self.ghoul2_meshes.retain(|key, mesh| {
-                !key.contains(super::types::DYNAMIC_CUT_MESH_MARKER)
-                    || now.saturating_sub(mesh.last_used) < super::types::DYNAMIC_CUT_MESH_IDLE_PREPARES
-            });
+            self.ghoul2_meshes.retain(|key, mesh| !super::types::transient_mesh_expired(key, mesh.last_used, now));
+            if let Some(rt) = self.rt_skinning.as_mut() {
+                rt.meshes.retain(|key, mesh| !super::types::transient_mesh_expired(key, mesh.last_used, now));
+            }
         }
         if ray_traced_shadows {
             // RT preparation uses different buffers and may repack the scratch
@@ -398,7 +401,7 @@ impl DynamicModelRenderer {
         self.skin_draws.clear();
         self.skin_instance_entities.clear();
         if let Some(gore) = self.skin_gore_gpu.as_mut() { gore.begin_frame(); }
-        self.frame_texture_keys.clear();
+        if self.rebuild_texture_keys { self.texture_keys.clear(); }
         self.ghoul2_input_instances = 0;
         self.ghoul2_encoded_draws = 0;
         // Resident props own the front of both shared streams; everything below is packed after them.
@@ -482,6 +485,7 @@ impl DynamicModelRenderer {
         let mut skin_pending = std::mem::take(&mut self.scratch_skin_pending);
         skin_pending.clear();
         skin_pending.reserve(surfaces.len());
+        let mut skin_uniforms = std::mem::take(&mut self.scratch_skin_uniforms);
         let mut light_memo = EntityLightMemo::new(self.entity_weather_light.clone(), self.entity_map_grade);
         let mut gore_probe_memo: Option<([u32; 3], Option<&wgpu::TextureView>)> = None;
         let mut cpu_jobs = std::mem::take(&mut self.scratch_cpu_pack_jobs);
@@ -531,7 +535,7 @@ impl DynamicModelRenderer {
                 .ghoul2_gpu
                 .as_ref()
                 .and_then(|skin| skin.source_material.as_ref());
-            let texture_key = self.ensure_texture(
+            let (texture_key, texture_binding_id) = self.ensure_texture_binding(
                 brightness,
                 device,
                 queue,
@@ -542,7 +546,7 @@ impl DynamicModelRenderer {
                     source_material.and_then(|material| material.normal_map.as_ref())
                 },
                 source_material.and_then(|material| material.pbr.as_ref()).and_then(|pbr| pbr.rmo_map.as_ref()),
-            );
+            ).unzip();
             if self.prepare_fx_surface(surface, &texture_key, &mut vertices, &mut indices,
                 &mut fx_sprite_instances) {
                 continue;
@@ -610,8 +614,7 @@ impl DynamicModelRenderer {
                 if skin.vertices.is_empty() || skin.indices.is_empty() || skin.bones.is_empty() {
                     continue;
                 }
-                let mesh_key = Arc::clone(&skin.mesh_key);
-                let mesh = ghoul2_mesh(&mut self.ghoul2_meshes, device, skin);
+                let (mesh_key, mesh) = ghoul2_mesh(&mut self.ghoul2_meshes, device, skin);
                 mesh.last_used = self.ghoul2_prepare_serial;
 
                 let pose_key = Arc::as_ptr(&skin.bones) as usize;
@@ -624,16 +627,20 @@ impl DynamicModelRenderer {
                         base
                     }
                 };
-                let uniform = super::prepare::pack_ghoul2_uniform(
-                    skin, classic_light, bone_base, 0, gore_has_probe, source_material,
+                let sequence = skin_pending.len();
+                if sequence == skin_uniforms.len() { skin_uniforms.push(bytemuck::Zeroable::zeroed()); }
+                super::prepare::pack_ghoul2_uniform(
+                    &mut skin_uniforms[sequence], skin, classic_light, bone_base, 0, gore_has_probe, source_material,
                     self.entity_water.get(&surface.entity_num), self.deform_seconds,
                 );
                 let texture_binding_id = if self.ghoul2_batch_draws == Ghoul2BatchMode::Off {
                     0
-                } else {
+                } else if self.rebuild_texture_keys {
                     texture_key.as_ref()
-                        .and_then(|key| self.textures.get(key))
+                        .and_then(|key| self.textures.get_by_name(key))
                         .map_or(0, |texture| texture.binding_id)
+                } else {
+                    texture_binding_id.unwrap_or(0)
                 };
                 let mut pending = Ghoul2PendingDraw {
                     skin_gore: skin.skin_gore.as_ref().map(|g| Arc::clone(&g.key)),
@@ -645,8 +652,7 @@ impl DynamicModelRenderer {
                     authored_glow: surface.authored_glow,
                     source_material: source_material.is_some(),
                     texture_binding_id,
-                    uniform,
-                    sequence: u32::try_from(skin_pending.len()).unwrap_or(u32::MAX),
+                    sequence: sequence as u32,
                     batch_hash: None,
                     batch_group_id: None,
                 };
@@ -869,14 +875,14 @@ impl DynamicModelRenderer {
                 let first_instance = u32::try_from(gpu_draw_data.len()).unwrap_or(u32::MAX);
                 for index in pending_index..group_end {
                     let item = &skin_pending[ordered_index(index)];
-                    gpu_draw_data.push(item.uniform);
+                    gpu_draw_data.push(skin_uniforms[item.sequence as usize]);
                     self.skin_instance_entities.push(item.entity_num);
                 }
                 self.skin_draws.push(Ghoul2PreparedDraw {
                     skin_gore: pending.skin_gore.as_ref().map(Arc::clone),
                     entity_num: pending.entity_num, portal_only: pending.portal_only,
-                    mesh_key: Arc::clone(&pending.mesh_key),
-                    texture_key: pending.texture_key.as_ref().map(Arc::clone),
+                    mesh_key: pending.mesh_key.clone(),
+                    texture_key: pending.texture_key.clone(),
                     alpha_mode: pending.alpha_mode,
                     wireframe_class: pending.wireframe_class,
                     authored_glow: pending.authored_glow,
@@ -888,13 +894,13 @@ impl DynamicModelRenderer {
                 for index in pending_index..group_end {
                     let item = &skin_pending[ordered_index(index)];
                     let first_instance = u32::try_from(gpu_draw_data.len()).unwrap_or(u32::MAX);
-                    gpu_draw_data.push(item.uniform);
+                    gpu_draw_data.push(skin_uniforms[item.sequence as usize]);
                     self.skin_instance_entities.push(item.entity_num);
                     self.skin_draws.push(Ghoul2PreparedDraw {
                         skin_gore: item.skin_gore.as_ref().map(Arc::clone),
                         entity_num: item.entity_num, portal_only: item.portal_only,
-                        mesh_key: Arc::clone(&item.mesh_key),
-                        texture_key: item.texture_key.as_ref().map(Arc::clone),
+                        mesh_key: item.mesh_key.clone(),
+                        texture_key: item.texture_key.clone(),
                         alpha_mode: item.alpha_mode,
                         wireframe_class: item.wireframe_class,
                         authored_glow: item.authored_glow,
@@ -1001,6 +1007,7 @@ impl DynamicModelRenderer {
         self.scratch_draw_data = gpu_draw_data;
         self.scratch_bone_offsets = bone_offsets;
         self.scratch_skin_pending = skin_pending;
+        self.scratch_skin_uniforms = skin_uniforms;
         if let Some(started) = upload_started { self.perf_prepare.upload_ms = started.elapsed().as_secs_f64() * 1000.0; }
     }
 

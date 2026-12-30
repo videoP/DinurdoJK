@@ -691,6 +691,8 @@ pub enum RenderCommand {
     ProbeSharedPresent,
     /// Search original BSP shadow gradients for an absent/stale baked sun.
     FindBakedSunDirection,
+    /// The same search, reporting the direction without selecting it.
+    DetectSunDirection,
     /// Reuse the authored sun or the most recent detected direction for removal.
     SelectBakedSunDirection { detected: bool },
     SetInputLateLatch(bool),
@@ -736,8 +738,8 @@ pub enum RenderCommand {
     SetCoastalDebugMesh(Option<jka_assets::bsp::DebugVolumeMesh>),
     /// `r_riverPromotionDebug`: water bodies, sources and drains of river promotion.
     SetRiverDebugMesh(Option<jka_assets::bsp::DebugVolumeMesh>),
-    /// The map's BSP bed for Blue Water shores, Ninja Coast and Tidewater.
-    SetShoreSource(Option<Arc<crate::ocean::upstream_coast::Source>>),
+    /// The map's BSP bed for the Ninja Coast and Tidewater.
+    SetShoreSource(Option<Arc<crate::ocean::coast_bed::Source>>),
     /// Builds the water pools of the resident world, which was uploaded without them, in the background.
     /// Answered with `UserEvent::OceanPrepared`.
     PrepareOcean(Arc<PreparedMap>),
@@ -803,11 +805,9 @@ pub enum RenderCommand {
     /// Phase-1 render-only clipmap continuation at qualifying BSP sky walls.
     SetOceanSkyExtend(u8),
     SetOceanSettings(crate::ocean::OceanSettings),
-    /// The map ocean's physics waves (jaPRO `BG_SailingSea`) that replace the
-    /// Blue Water FFT's two long tiles; None restores Blue Water's own.
+    /// The map ocean's physics waves (jaPRO `BG_SailingSea`) drawn by
+    /// Tidewater; None restores its own sea.
     SetSailingSea(Option<std::sync::Arc<jka_movement::SailingSea>>),
-    /// Blue Water ship wake input (hulls, strikes, demo ships); ignored unless `r_oceanWake` is on.
-    OceanWake(crate::ocean::WakeCommand),
     /// Developer river patch: source spec plus lazy map collision inputs.
     RiverMaterial(crate::river_authoring::Id, crate::river_settings::Settings),
     RiverSource(crate::river_authoring::Id, crate::river_authoring::LiveControls),
@@ -827,6 +827,7 @@ pub enum RenderCommand {
     SetFoliageWind(bool),
     SetLavaPromotion(bool),
     SetPom(bool),
+    SetMergeTest(bool),
     /// Live Tesseract hmmdistance / hmmfadedistance for baked HMM relief.
     SetHmmFade { distance: f32, fade: f32 },
     SetGpuTimings(bool),
@@ -914,8 +915,6 @@ pub enum RenderCommand {
     CopyFrameToClipboard {
         metadata: crate::screenshot::ScreenshotMetadata,
     },
-    /// Write the Hybrid wave-classification log and a settings summary to `path`.
-    HybridWaveDump { path: PathBuf },
     /// One-shot scene-only readback, before egui/HUD layers.
     CaptureFrontendScene { path: PathBuf, neutral_gamma: bool, token: FrontendSceneToken },
     CaptureVideoFrame { frame_index: u64, depth: bool, alpha: bool },
@@ -1148,7 +1147,11 @@ pub(in crate::renderer) struct FrameInfo {
     pub(in crate::renderer) perf_encode_post_ui_ms: f64,
     pub(in crate::renderer) perf_encoder_finish_ms: f64,
     pub(in crate::renderer) perf_encoder_split_active: bool,
+    /// r_frameAB bits in effect this frame.
+    pub(in crate::renderer) perf_frame_ab: u8,
     pub(in crate::renderer) perf_encoder_prefix_finish_ms: f64,
+    pub(in crate::renderer) perf_encoder_scene_split_active: bool,
+    pub(in crate::renderer) perf_encoder_scene_finish_ms: f64,
     pub(in crate::renderer) perf_encoder_tail_finish_ms: f64,
     pub(in crate::renderer) perf_encoder_dispatch_ms: f64,
     pub(in crate::renderer) perf_encoder_join_wait_ms: f64,

@@ -169,30 +169,6 @@ fn local_game_loads_eal_before_live_toggles_and_sound_restart() {
 }
 
 #[test]
-fn hybrid_breaker_applies_live_and_round_trips_without_changing_sea_state() {
-    use winit::platform::windows::EventLoopBuilderExtWindows;
-    let event_loop = winit::event_loop::EventLoop::<crate::runtime::UserEvent>::with_user_event()
-        .with_any_thread(true).build().unwrap();
-    let fixture = Fixture::new();
-    let path = fixture.0.join("DinurdoJK.cfg");
-    fs::write(&path, "").unwrap();
-    let mut app = App::new(fixture.0.clone(), None, crate::scene::MapSource::Bsp("mp/ffa3".into()),
-        false, event_loop.create_proxy()).unwrap();
-    let waves = app.video.ocean_settings.blue_water_waves;
-    assert_eq!(app.video.ocean_settings.hybrid_breaker, 0);
-    assert_eq!(crate::app::cvar_registry().find("r_hybridBreaker").unwrap().entry.latch,
-        crate::console::LatchScope::None);
-    for mode in [3, 2, 1, 0] {
-        app.set_console_cvar("r_hybridBreaker", &mode.to_string()).unwrap();
-        assert_eq!(app.video.ocean_settings.hybrid_breaker, mode);
-        assert_eq!(app.video.ocean_settings.blue_water_waves, waves);
-        app.flush_config();
-        assert_eq!(crate::config::load_video_settings(&path).ocean_settings.hybrid_breaker, mode);
-    }
-    assert!(app.set_console_cvar("r_hybridBreaker", "4").is_err());
-}
-
-#[test]
 fn inline_transform_modes_apply_live_and_round_trip() {
     use crate::ui::InlineTransformMode;
     use winit::platform::windows::EventLoopBuilderExtWindows;
@@ -227,30 +203,6 @@ fn inline_transform_modes_apply_live_and_round_trip() {
 }
 
 #[test]
-fn upstream_coast_is_saved_separately() {
-    use winit::platform::windows::EventLoopBuilderExtWindows;
-    let event_loop=winit::event_loop::EventLoop::<crate::runtime::UserEvent>::with_user_event()
-        .with_any_thread(true).build().unwrap();
-    let fixture=Fixture::new();let path=fixture.0.join("DinurdoJK.cfg");fs::write(&path,"").unwrap();
-    let mut app=App::new(fixture.0.clone(),None,crate::scene::MapSource::Bsp("mp/ffa3".into()),false,event_loop.create_proxy()).unwrap();
-    app.set_console_cvar("r_oceanType","3").unwrap();
-    let waves=app.video.ocean_settings.blue_water_waves;
-    app.set_console_cvar("r_blueWaterCoast","1").unwrap();
-    assert!(!app.video.ocean_settings.blue_water_coast_shelter);
-    app.set_console_cvar("r_blueWaterCoastShelter","1").unwrap();
-    app.set_console_cvar("r_blueWaterCoastShelter","0").unwrap();
-    assert!(app.video.ocean_settings.blue_water_coast);
-    app.flush_config();
-    assert!(crate::config::load_video_settings(&path).ocean_settings.blue_water_coast);
-    assert!(!crate::config::load_video_settings(&path).ocean_settings.blue_water_coast_shelter);
-    app.set_console_cvar("r_blueWaterCoast","0").unwrap();
-    assert_eq!(app.video.ocean_settings.blue_water_waves,waves);
-    assert_eq!(app.video.ocean_settings.backend,2);
-    app.flush_config();
-    assert!(!crate::config::load_video_settings(&path).ocean_settings.blue_water_coast);
-}
-
-#[test]
 fn lake_promotion_switches_live_and_round_trips_without_overwriting_ocean() {
     use winit::platform::windows::EventLoopBuilderExtWindows;
     let event_loop=winit::event_loop::EventLoop::<crate::runtime::UserEvent>::with_user_event()
@@ -260,9 +212,13 @@ fn lake_promotion_switches_live_and_round_trips_without_overwriting_ocean() {
     fs::write(&path, "").unwrap();
     let mut app=App::new(fixture.0.clone(),None,crate::scene::MapSource::Bsp("mp/ffa3".into()),
         false,event_loop.create_proxy()).unwrap();
-    app.set_console_cvar("r_oceanType","2").unwrap();
-    assert_eq!(app.ocean_type(), 3);
-    assert_eq!(app.video.ocean_settings.backend, 2);
+    if jka_ninja::INCLUDED {
+        app.set_console_cvar("r_oceanType","2").unwrap();
+        assert_eq!(app.ocean_type(), 3);
+        assert_eq!(app.video.ocean_settings.backend, 2);
+    } else {
+        assert!(app.set_console_cvar("r_oceanType","3").is_err());
+    }
     let ocean=app.video.ocean_settings;
     app.set_console_cvar("r_oceanType","4").unwrap();
     app.set_console_cvar("r_waterReflectionStrength","0.35").unwrap();
@@ -280,19 +236,15 @@ fn lake_promotion_switches_live_and_round_trips_without_overwriting_ocean() {
     assert_eq!(app.video.reflection_quality,crate::ui::ReflectionQuality::Off);
     assert!(app.video.ocean);
     assert_eq!(app.video.ocean_settings.backend,3);
-    let resolved=app.video.ocean_settings.resolved_for_gpu();
-    assert!(!resolved.blue_water_adapter && !resolved.interaction);
-    assert_eq!(resolved.blue_water_caustics_mode,2);
     app.flush_config();
     let saved=crate::config::load_video_settings(&path);
     assert!(saved.ocean);
     assert_eq!(saved.ocean_settings.backend,3);
     assert_eq!(saved.ocean_settings.lake,app.video.ocean_settings.lake);
     assert_eq!(saved.ocean_settings.underwater_effects,crate::ocean::water_medium::VANILLA);
-    app.set_console_cvar("r_oceanType","3").unwrap();
-    assert_eq!(app.video.ocean_settings.blue_water_waves,ocean.blue_water_waves);
+    app.set_console_cvar("r_oceanType","5").unwrap();
+    assert_eq!(app.video.ocean_settings.waves,ocean.waves);
     assert_eq!(app.video.ocean_settings.hybrid_transparency,ocean.hybrid_transparency);
-    assert_eq!(app.video.ocean_settings.hybrid_underwater_mode,ocean.hybrid_underwater_mode);
     app.set_console_cvar("r_oceanType","0").unwrap();
     assert!(!app.video.ocean);
 }

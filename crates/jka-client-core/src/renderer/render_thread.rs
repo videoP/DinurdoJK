@@ -333,7 +333,6 @@ fn prepare_frame_snapshot(renderer: &mut Renderer, snapshot: &RenderSnapshot) {
     renderer.vanilla_water_tint_time_ms = snapshot.vanilla_water_tint_time_ms;
     renderer.river_wake_debug_subject = snapshot.river_wake_debug_subject;
     renderer.studio_lens = snapshot.studio_lens;
-    renderer.ocean_interaction.set_sources(&snapshot.ocean_actors);
     renderer.vanilla_wake_mode = snapshot.vanilla_wake_mode;
     renderer.vanilla_wake_contacts = Arc::clone(&snapshot.vanilla_wake_contacts);
     renderer.river_actors = Arc::clone(&snapshot.ocean_actors);
@@ -495,6 +494,7 @@ fn menu_trace_command_name(command: &RenderCommand) -> &'static str {
         RenderCommand::StartShitterSweep { .. } => "StartShitterSweep",
         RenderCommand::ProbeSharedPresent => "ProbeSharedPresent",
         RenderCommand::FindBakedSunDirection => "FindBakedSunDirection",
+        RenderCommand::DetectSunDirection => "DetectSunDirection",
         RenderCommand::SelectBakedSunDirection { .. } => "SelectBakedSunDirection",
         RenderCommand::SetInputLateLatch(..) => "SetInputLateLatch",
         RenderCommand::SetMsaa(..) => "SetMsaa",
@@ -558,7 +558,6 @@ fn menu_trace_command_name(command: &RenderCommand) -> &'static str {
         RenderCommand::RiverMaterial(..) => "RiverMaterial",
         RenderCommand::RiverSource(..) => "RiverSource",
         RenderCommand::RiverRemove(..) => "RiverRemove",
-        RenderCommand::OceanWake(..) => "OceanWake",
         RenderCommand::SetAuthoredOceans(..) => "SetAuthoredOceans",
         RenderCommand::SetOceanVortices(..) => "SetOceanVortices",
         RenderCommand::SetOceanTime(..) => "SetOceanTime",
@@ -605,13 +604,13 @@ fn menu_trace_command_name(command: &RenderCommand) -> &'static str {
         RenderCommand::SetFoliageWind(..) => "SetFoliageWind",
         RenderCommand::SetLavaPromotion(..) => "SetLavaPromotion",
         RenderCommand::SetPom(..) => "SetPom",
+        RenderCommand::SetMergeTest(..) => "SetMergeTest",
         RenderCommand::SetHmmFade { .. } => "SetHmmFade",
         RenderCommand::SetPlanarReflectionDebug(..) => "SetPlanarReflectionDebug",
         RenderCommand::SetPuddleDebug(..) => "SetPuddleDebug",
         RenderCommand::SetPuddleSkyBlend { .. } => "SetPuddleSkyBlend",
         RenderCommand::DumpMaterials { .. } => "DumpMaterials",
         RenderCommand::InspectSurface { .. } => "InspectSurface",
-        RenderCommand::HybridWaveDump { .. } => "HybridWaveDump",
         RenderCommand::ClearSurfaceInspection => "ClearSurfaceInspection",
         RenderCommand::AddSurfaceDeformation(..) => "AddSurfaceDeformation",
         RenderCommand::Screenshot { .. } => "Screenshot",
@@ -1285,6 +1284,7 @@ pub(in crate::renderer) fn apply_scene_settings(renderer: &mut Renderer, video: 
     renderer.foliage_wind_enabled = video.foliage_wind;
     renderer.set_lava_promotion(video.lava_promotion);
     renderer.set_pom_enabled(video.pom);
+    renderer.merge_test = video.merge_test;
     renderer.set_material_map_debug(video.material_map_debug);
     renderer.hmm_fade = [video.hmm_distance, video.hmm_fade_distance];
     renderer.set_planar_reflection_debug(video.planar_reflection_debug);
@@ -1440,7 +1440,6 @@ pub(in crate::renderer) fn render_thread_main(
     let mut vram_monitor = super::diagnostics::vram::VramMonitor::default();
     let mut last_r_speeds = Instant::now();
     let mut last_fx_diag_gpu = Instant::now();
-    let mut last_ocean_mesh_diag = Instant::now();
     let mut last_measured_input_sequence = 0_u64;
     let mut input_latency_samples = 0_u64;
     let mut input_latch_samples = 0_u64;
@@ -2023,6 +2022,7 @@ pub(in crate::renderer) fn render_thread_main(
                         }
                     }
                     Ok(RenderCommand::FindBakedSunDirection) => renderer.find_baked_sun_direction(),
+                    Ok(RenderCommand::DetectSunDirection) => renderer.detect_sun_direction(),
                     Ok(RenderCommand::SelectBakedSunDirection { detected }) => renderer.select_baked_sun_direction(detected),
                     Ok(RenderCommand::ProbeSharedPresent) => {
                         // On-demand read-only native query. No swapchain recreation,
@@ -2266,11 +2266,6 @@ pub(in crate::renderer) fn render_thread_main(
                     Ok(RenderCommand::SetSailingSea(sea)) => {
                         renderer.set_sailing_sea(sea)
                     }
-                    Ok(RenderCommand::OceanWake(command)) => {
-                        if let Some(ocean) = &mut renderer.ocean {
-                            ocean.blue_wake_command(command);
-                        }
-                    }
                     Ok(RenderCommand::RiverMaterial(id,settings)) => {
                         fluid_jobs.material(id, settings);
                         if let Some(river)=renderer.live_rivers.iter().find(|r|r.id==id) {river.set_settings(&renderer.queue,settings);}
@@ -2398,10 +2393,10 @@ pub(in crate::renderer) fn render_thread_main(
                         }
                     }
                     Ok(RenderCommand::SetIgpuAbMode(mode)) => {
-                        // Render-thread command ordering latches all five A/B
+                        // Render-thread command ordering latches all four A/B
                         // experiments together for subsequent frames.
-                        renderer.igpu_ab_mode = mode & 31;
-                        renderer.dynamic_model_renderer.igpu_ab_mode = mode & 31;
+                        renderer.igpu_ab_mode = mode & 15;
+                        renderer.dynamic_model_renderer.igpu_ab_mode = mode & 15;
                     }
                     Ok(RenderCommand::SetModelRenderBundles(enabled)) => {
                         renderer.dynamic_model_renderer.set_model_render_bundles(enabled);
@@ -2507,6 +2502,9 @@ pub(in crate::renderer) fn render_thread_main(
                     Ok(RenderCommand::SetPom(enabled)) => {
                         renderer.set_pom_enabled(enabled);
                     }
+                    Ok(RenderCommand::SetMergeTest(enabled)) => {
+                        renderer.merge_test = enabled;
+                    }
                     Ok(RenderCommand::SetHmmFade { distance, fade }) => {
                         renderer.hmm_fade = [distance, fade];
                     }
@@ -2539,9 +2537,6 @@ pub(in crate::renderer) fn render_thread_main(
                             entity_hint,
                         );
                         let _ = proxy.send_event(UserEvent::SurfaceInspected(info));
-                    }
-                    Ok(RenderCommand::HybridWaveDump { path }) => {
-                        renderer.write_hybrid_wave_dump(&path);
                     }
                     Ok(RenderCommand::ClearSurfaceInspection) => {
                         renderer.inspector_vertex_range = None;
@@ -2841,14 +2836,10 @@ pub(in crate::renderer) fn render_thread_main(
                     }
                     Ok(RenderCommand::PreloadCombatMedia { textures, screen, icons, cancel, reply }) => {
                         if cancel.load(std::sync::atomic::Ordering::Relaxed) { break; }
-                        // frame_texture_keys is pointer-keyed scratch; clear it
-                        // before and after a non-frame batch.
-                        renderer.dynamic_model_renderer.frame_texture_keys.clear();
                         for texture in &textures {
                             renderer.dynamic_model_renderer.ensure_texture(&mut renderer.baked_brightness,
                                 &renderer.device, &renderer.queue, Some(texture), None, None);
                         }
-                        renderer.dynamic_model_renderer.frame_texture_keys.clear();
                         for texture in &screen { renderer.ensure_screen_fx_texture(texture); }
                         let result = if icons { renderer.load_ui_icons(true) } else { Ok(true) };
                         let _ = reply.send(result);
@@ -3436,42 +3427,6 @@ pub(in crate::renderer) fn render_thread_main(
                 {
                     print_r_speeds(&renderer, &frame_camera, &snapshot, &info);
                     last_r_speeds = Instant::now();
-                }
-                if renderer.ocean_settings.adaptive_mesh_debug
-                    && last_ocean_mesh_diag.elapsed() >= Duration::from_secs(1)
-                {
-                    last_ocean_mesh_diag = Instant::now();
-                    let stats = &info.ocean;
-                    let baseline = stats.adaptive_mesh_baseline_triangles;
-                    let selected = stats.adaptive_mesh_selected_triangles;
-                    let removed = baseline as i64 - selected as i64;
-                    let percentage = if baseline != 0 {
-                        removed as f64 * 100.0 / baseline as f64
-                    } else { 0.0 };
-                    let details = renderer.ocean.as_ref().map_or_else(
-                        || "no OceanGpu resources".to_owned(),
-                        |gpu| gpu.original_adaptive_mesh_steps(),
-                    );
-                    let reason = if !renderer.ocean_enabled { "ocean disabled" }
-                        else if !renderer.ocean_settings.surface_pixels { "ocean pixel rendering disabled" }
-                        else if stats.original_surfaces == 0 { "no native surface draw in this frame (PVS / Hybrid fallback / sky)" }
-                        else if stats.adaptive_mesh_uncounted_slots != 0 { "baseline pending" }
-                        else if baseline == 0 { "no visible native indices in admitted pools" }
-                        else if baseline == selected { "NO REDUCTION (identical selected index count)" }
-                        else if selected > baseline { "MESH INCREASED (more triangles than reference)" }
-                        else { "native indexed mesh reduction confirmed" };
-                    println!("[OCEAN ADAPTIVE DEBUG] A/B={} backend={} native_draws={} measured_pools={} pending={} full={} submitted={} saved={:+} ({:+.2}%) waves[height={:.3}m wavelength={:.1}m chop={:.2} wind={:.2}m/s blend={:.2}] screenLOD={:.1} localTol={:.2} status={} {}",
-                        renderer.ocean_settings.adaptive_mesh, renderer.ocean_settings.backend,
-                        stats.original_surfaces, stats.adaptive_mesh_counted_slots, stats.adaptive_mesh_uncounted_slots,
-                        baseline, selected, removed, percentage,
-                        renderer.ocean_settings.blue_water_waves.height,
-                        renderer.ocean_settings.blue_water_waves.wavelength,
-                        renderer.ocean_settings.blue_water_waves.choppiness,
-                        renderer.ocean_settings.blue_water_waves.wind_speed,
-                        renderer.ocean_settings.hybrid_fft_blend,
-                        renderer.ocean_settings.screen_lod_pixels,
-                        renderer.ocean_settings.adaptive_mesh_tolerance,
-                        reason, details);
                 }
                 if perf_capture.as_mut().is_some_and(|capture| capture.record(&info, &mut renderer, &frame_camera, &snapshot.client_perf, loop_sections)) {
                     if let Some(completed) = perf_capture.take() {
@@ -4368,7 +4323,7 @@ pub(in crate::renderer) fn render_thread_main(
             }
             if ocean.promoted_surfaces > 0 || renderer.ocean_enabled {
                 println!(
-                    "[JKA OCEAN PERF] gates[cvar={} resources={} variant={} active={}] topology_cpu[last/avg/max]={:.4}/{:.4}/{:.4}ms samples={} avg/min/max_ms sim={} coastal={} surface={} optics={} prepare={} frame={} surfaces[promoted={}] clipmaps[visible={} drawn={} analytic={} duplicate={} reject_area={} reject_frustum={}] samples_passed={} primed={} triangles={} optics[active={} submerged={} pixels={} viewport={} rect={}x{}+{}+{} unbounded={} sim_hidden={}] settings[updates={:.1} ab[optics_cull={} optics_scissor={} sim_when_hidden={}]]",
+                    "[JKA OCEAN PERF] gates[cvar={} resources={} variant={} active={}] topology_cpu[last/avg/max]={:.4}/{:.4}/{:.4}ms samples={} avg/min/max_ms sim={} coastal={} surface={} optics={} prepare={} frame={} surfaces[promoted={}] clipmaps[visible={} drawn={} duplicate={} reject_area={} reject_frustum={}] samples_passed={} primed={} triangles={} optics[active={} submerged={}] sim_hidden={} sim_when_hidden={}",
                     u8::from(renderer.ocean_enabled),
                     u8::from(ocean_resources),
                     u8::from(ocean_variant),
@@ -4386,7 +4341,6 @@ pub(in crate::renderer) fn render_thread_main(
                     ocean.promoted_surfaces,
                     ocean.clipmap_batches,
                     ocean.clipmaps_drawn,
-                    ocean.analytic_draws,
                     ocean.rejected_duplicate,
                     ocean.rejected_area,
                     ocean.rejected_frustum,
@@ -4395,17 +4349,7 @@ pub(in crate::renderer) fn render_thread_main(
                     ocean.triangles,
                     u8::from(ocean.optics_active),
                     u8::from(ocean.submerged),
-                    ocean.optics_pixels,
-                    u64::from(renderer.config.width) * u64::from(renderer.config.height),
-                    ocean.optics_rect[2],
-                    ocean.optics_rect[3],
-                    ocean.optics_rect[0],
-                    ocean.optics_rect[1],
-                    u8::from(ocean.optics_unbounded),
                     u8::from(ocean.sim_hidden),
-                    renderer.ocean_settings.updates_per_second,
-                    u8::from(renderer.ocean_settings.optics.cull),
-                    u8::from(renderer.ocean_settings.optics.scissor),
                     u8::from(renderer.ocean_settings.simulate_when_hidden),
                 );
             }

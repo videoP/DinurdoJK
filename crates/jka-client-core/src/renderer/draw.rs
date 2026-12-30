@@ -84,6 +84,42 @@ pub struct ModelDeform {
     pub seconds: Option<f32>,
 }
 
+/// The name of a resident mesh, e.g. `models/players/kyle/model.glm#lod0#surface3`,
+/// with a number given to it once, where the mesh is made. Draws clone the key, so the
+/// renderer finds the mesh by number. Equal names are the same mesh, whatever the number.
+#[derive(Clone, Debug)]
+pub struct MeshKey {
+    number: u64,
+    name: Arc<str>,
+}
+
+impl MeshKey {
+    pub fn new(name: impl Into<Arc<str>>) -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        Self { number: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed), name: name.into() }
+    }
+    pub fn number(&self) -> u64 { self.number }
+    pub fn name(&self) -> &Arc<str> { &self.name }
+}
+
+impl std::ops::Deref for MeshKey {
+    type Target = str;
+    fn deref(&self) -> &str { &self.name }
+}
+impl AsRef<str> for MeshKey {
+    fn as_ref(&self) -> &str { &self.name }
+}
+impl std::fmt::Display for MeshKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(&self.name) }
+}
+impl PartialEq for MeshKey {
+    fn eq(&self, other: &Self) -> bool { self.number == other.number || self.name == other.name }
+}
+impl Eq for MeshKey {}
+impl std::hash::Hash for MeshKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) { self.name.hash(state); }
+}
+
 #[derive(Clone, Debug)]
 pub struct Ghoul2GpuSkinning {
     pub capsule_proxy: Option<Arc<CapsuleProxySource>>,
@@ -95,8 +131,8 @@ pub struct Ghoul2GpuSkinning {
     pub foliage_wind: bool,
     /// First-person weapon: drawn in front of the world, like `depth_hack` of a CPU model.
     pub view_model: bool,
-    /// Stable geometry cache key, e.g. `models/players/kyle/model.glm#lod0#surface3`.
-    pub mesh_key: Arc<str>,
+    /// Stable geometry cache key.
+    pub mesh_key: MeshKey,
     pub vertices: Arc<Vec<Ghoul2GpuVertex>>,
     pub indices: Arc<Vec<u32>>,
     /// Shared across all surfaces belonging to one evaluated pose.

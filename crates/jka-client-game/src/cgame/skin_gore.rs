@@ -9,6 +9,7 @@
 use std::{collections::HashMap, sync::Arc};
 
 use super::player_gore::{skin_vertex, GpuSnap};
+use crate::renderer::MeshKey;
 
 pub const RESOLUTION: usize = 64; // SkinGoreRenderer.goreMapResolution
 const PIXELS: usize = RESOLUTION * RESOLUTION;
@@ -29,7 +30,7 @@ impl DamageMap {
 /// only when the revision changes, avoiding an ever-growing texture cache.
 #[derive(Default)]
 pub struct SkinGoreMaps {
-    masks: HashMap<(u16, Arc<str>), DamageMap>,
+    masks: HashMap<(u16, MeshKey), DamageMap>,
 }
 impl SkinGoreMaps {
     pub fn clear(&mut self) { self.masks.clear(); }
@@ -39,14 +40,14 @@ impl SkinGoreMaps {
     pub fn body_queue_copy(&mut self, source: u16, corpse: u16) {
         let copied: Vec<_> = self.masks.iter()
             .filter(|((entity, _), _)| *entity == source)
-            .map(|((_, surface), mask)| ((corpse, Arc::clone(surface)), mask.clone()))
+            .map(|((_, surface), mask)| ((corpse, surface.clone()), mask.clone()))
             .collect();
         self.clear_entity(corpse);
         self.masks.extend(copied);
         self.clear_entity(source);
     }
-    pub fn get(&self, entity: u16, mesh_key: &str) -> Option<&DamageMap> {
-        self.masks.get(&(entity, Arc::from(mesh_key)))
+    pub fn get(&self, entity: u16, mesh_key: &MeshKey) -> Option<&DamageMap> {
+        self.masks.get(&(entity, mesh_key.clone()))
     }
     pub fn retain_entity_surfaces(&mut self, entity: u16, snaps: &[GpuSnap]) {
         // Model/skin changes must not retain marks on unrelated surfaces.
@@ -65,7 +66,7 @@ impl SkinGoreMaps {
             let dilated = dilate(&baker);
             // At most one mask per surface per entity. Dynamic joins/restarts
             // discard their maps in the presenter, not on an arbitrary timer.
-            let map = self.masks.entry((entity, Arc::clone(&snap.mesh_key))).or_insert_with(DamageMap::clear);
+            let map = self.masks.entry((entity, snap.mesh_key.clone())).or_insert_with(DamageMap::clear);
             let pixels = Arc::make_mut(&mut map.pixels);
             for (old, add) in pixels.chunks_exact_mut(4).zip(dilated.iter()) {
                 let a = f32::from(add[3]) / 255.0;
@@ -149,12 +150,12 @@ mod tests {
     }
     #[test] fn blank_map_and_entity_reset() {
         let mut maps = SkinGoreMaps::default();
-        maps.masks.insert((3, Arc::from("x")), DamageMap::clear());
-        maps.masks.insert((4, Arc::from("y")), DamageMap::clear());
+        maps.masks.insert((3, MeshKey::new("x")), DamageMap::clear());
+        maps.masks.insert((4, MeshKey::new("y")), DamageMap::clear());
         maps.clear_entity(3);
-        assert!(maps.get(3,"x").is_none());
-        assert!(maps.get(4,"y").is_some());
-        assert_eq!(maps.get(4,"y").unwrap().pixels.len(), RESOLUTION*RESOLUTION*4);
+        assert!(maps.get(3,&MeshKey::new("x")).is_none());
+        assert!(maps.get(4,&MeshKey::new("y")).is_some());
+        assert_eq!(maps.get(4,&MeshKey::new("y")).unwrap().pixels.len(), RESOLUTION*RESOLUTION*4);
     }
 }
 

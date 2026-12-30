@@ -4,7 +4,13 @@
 //! perform side-effect-free semantic preparation; all presenter/audio/FX state
 //! mutation is applied later on the CGame thread in `receive_sequence` order.
 
-use std::{sync::OnceLock, time::Instant};
+use std::{
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        OnceLock,
+    },
+    time::Instant,
+};
 
 use jka_assets::siege::SiegeClassVisual;
 use rayon::prelude::*;
@@ -51,6 +57,19 @@ pub struct PreparedEventBatch {
 pub struct SoundDecodeBatch {
     pub results: Vec<SoundDecodeResult>,
     pub stats: EventWorkerStats,
+}
+
+/// cg_eventWorkerMin: smallest event batch that goes to the pool. Waking the pool
+/// costs 50-200 us and one event about 5 us, so ordinary batches stay on the caller.
+pub const DEFAULT_PARALLEL_MIN: usize = 32;
+static PARALLEL_MIN: AtomicUsize = AtomicUsize::new(DEFAULT_PARALLEL_MIN);
+
+pub fn parallel_min() -> usize {
+    PARALLEL_MIN.load(Ordering::Relaxed)
+}
+
+pub fn set_parallel_min(events: usize) {
+    PARALLEL_MIN.store(events.max(2), Ordering::Relaxed);
 }
 
 static EVENT_WORKER_POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
@@ -198,9 +217,8 @@ pub fn decode_sound_batch(
 /// the identical semantic preparation on the CGame thread, making this a clean
 /// A/B test of execution location rather than two behavior implementations.
 ///
-/// Single-event batches stay on the caller even when enabled. Real JKA traffic
-/// is often one event at a time; paying a parallel dispatch barrier for a lone
-/// cheap event would only manufacture overhead for the benchmark.
+/// Batches below `parallel_min` stay on the caller even when enabled: the
+/// parallel dispatch barrier costs more than preparing a few cheap events.
 pub fn prepare_batch(
     events: Vec<PresentationEvent>,
     game: &ClientGameState,
@@ -214,7 +232,7 @@ pub fn prepare_batch(
     let pool = workers_enabled
         .then(worker_pool)
         .flatten()
-        .filter(|_| events.len() > 1);
+        .filter(|_| events.len() >= parallel_min());
 
     let (events, parallel, pool_threads) = if let Some(pool) = pool {
         // Vec's indexed parallel iterator preserves input ordering on collect,
@@ -298,6 +316,7 @@ mod tests {
 
     #[test]
     fn worker_batch_preserves_receive_queue_order() {
+        set_parallel_min(2);
         let game = ClientGameState::new();
         let definitions = FxEventAssets {
             sabers: &SaberDefinitions::default(),

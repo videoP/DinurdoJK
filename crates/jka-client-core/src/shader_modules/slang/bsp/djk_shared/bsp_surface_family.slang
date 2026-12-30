@@ -493,6 +493,12 @@ float4 shade_surface(VertexOut vertex) {
             }
         }
     }
+    // Weather light on a separate $lightmap stage; the implicit path takes it below.
+    // Without a weather-lit lightmap copy (live world shadows) only this dims it.
+    if (explicit_lightmap_stage && input.lightmap_uv.x >= 0.0 && classic_flags == 0u && !vertex_weather_light
+        && surface_weather_light_active() && !surface_weather_light_in_lightmap(input)) {
+        source_sample = float4(surface_weather_light(input, vertex.world_normal, source_sample.rgb), source_sample.a);
+    }
     float4 base = (float4)0;
     if ((encoded_modulation_stage() && !(relight_vertex_lit && relighting_on))) {
         base = legacy_encoded_modulate(source_sample, stage_color);
@@ -689,7 +695,8 @@ float4 shade_surface(VertexOut vertex) {
             }
             var shaded = ninja_snow_ground_light(input, vertex.world_normal, snow, snow_lit, snow_light, weather);
             if (snow_before_lightmap) {
-                shaded /= max(lerp(lightmap_color, float3(1.0), snow.cover), float3(1e-3));
+                // The $lightmap stage that follows takes the weather light too.
+                shaded /= max(lerp(snow_light, float3(1.0), snow.cover), float3(1e-3));
             }
             base = float4(lerp(base.rgb, shaded, djk_select(1.0, snow.cover, baked_pbr)), base.a);
         }

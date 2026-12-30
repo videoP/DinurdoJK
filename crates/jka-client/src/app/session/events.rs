@@ -763,7 +763,11 @@ impl GameSession {
             let sound_dispatch = if self.suppress_audio {
                 None
             } else {
-                match (self.sound_presenter.as_mut(), sound) {
+                if crate::audio::latency::enabled() {
+                    let own = self.client_game.presentation_client_num() == Some(i32::from(event.entity_num));
+                    crate::audio::latency::begin_event(&event.event, own, event.server_time);
+                }
+                let dispatched = match (self.sound_presenter.as_mut(), sound) {
                     (Some(presenter), Some(sound)) => presenter.dispatch_prepared(
                         &event,
                         &self.client_game,
@@ -772,7 +776,9 @@ impl GameSession {
                         sound,
                     ),
                     _ => None,
-                }
+                };
+                crate::audio::latency::end_event();
+                dispatched
             };
             self.client_perf.audio_ms += sound_dispatch_started.elapsed().as_secs_f64() * 1000.0;
             sound_dispatch

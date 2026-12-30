@@ -9,6 +9,7 @@
 [[vk::binding(4,1)]] StructuredBuffer<BreakHistory> previous;
 [[vk::binding(5,1)]] RWStructuredBuffer<BreakHistory> history;
 [[vk::binding(6,1)]] RWStructuredBuffer<BreakSlice> slices;
+#include "djk_shared/tw_sailing_sea.slang"
 
 // Ripples in the 32 cm landing depth do not sustain a plunging lip.
 static const float MIN_BREAK_HEIGHT=.02;
@@ -16,9 +17,9 @@ float breakWeight(float H) { return smoothstep(MIN_BREAK_HEIGHT,.12,H); }
 
 // Suppress capillaries, which otherwise trigger a succession of tiny false crests.
 float swell(float2 p) {
-    return waves.SampleLevel(smpLinearRepeat,float3(p/ocean.sizes[0].x,0),0).y
-         + waves.SampleLevel(smpLinearRepeat,float3(p/ocean.sizes[1].x,1),1.5).y
-         + waves.SampleLevel(smpLinearRepeat,float3(p/ocean.sizes[2].x,2),3.5).y;
+    return oceanDisplacementAt(waves,p,0,0).y
+         + oceanDisplacementAt(waves,p,1,1.5).y
+         + oceanDisplacementAt(waves,p,2,3.5).y;
 }
 // Match impacts along the connected contour, including when an adjacent
 // probe has already moved the front into its second history slot. Work in

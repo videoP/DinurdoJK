@@ -914,6 +914,7 @@ impl App {
             triangles: 0,
             map_distance_cull: crate::camera::DEFAULT_DISTANCE_CULL,
             map_authored_sun: None,
+            map_sun_detection_sent: false,
             map_authored_sky_light: None,
             sun_custom_initialized,
             latest_request_id: 0,

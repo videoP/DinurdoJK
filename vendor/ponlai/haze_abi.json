@@ -1878,9 +1878,23 @@
         "default": [
           14400
         ]
+      },
+      {
+        "name": "engineFogSun",
+        "source": "engine.fogSun",
+        "offset": 672,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "scalar": "f32",
+        "default": [
+          1,
+          1,
+          1
+        ]
       }
     ],
-    "uniform_size": 672,
+    "uniform_size": 688,
     "bindings": [
       {
         "group": 0,
@@ -2080,9 +2094,13 @@
           {
             "name": "nodeUniform53",
             "type": "u32"
+          },
+          {
+            "name": "engineFogSun",
+            "type": "vec3<f32>"
           }
         ],
-        "size": 672
+        "size": 688
       },
       {
         "group": 0,
@@ -2829,9 +2847,23 @@
         "default": [
           14400
         ]
+      },
+      {
+        "name": "engineFogSun",
+        "source": "engine.fogSun",
+        "offset": 672,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "scalar": "f32",
+        "default": [
+          1,
+          1,
+          1
+        ]
       }
     ],
-    "uniform_size": 672,
+    "uniform_size": 688,
     "bindings": [
       {
         "group": 0,
@@ -3031,9 +3063,13 @@
           {
             "name": "nodeUniform53",
             "type": "u32"
+          },
+          {
+            "name": "engineFogSun",
+            "type": "vec3<f32>"
           }
         ],
-        "size": 672
+        "size": 688
       },
       {
         "group": 0,

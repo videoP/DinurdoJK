@@ -14,7 +14,7 @@ impl Identity{
 pub(super) fn seal(r:&mut Request,sun:&FrozenSun)->Result<(),String>{
     // Saved captures always have the full settled view (Generation::new refuses others); motion
     // captures may settle for less, which is part of their identity.
-    let mut h=Identity(Sha256::new());h.bytes(b"Ponlai cached native radiance v6: stationary sky and premultiplied cloud layers; approved solar fixes and optional low-sun radiance balance");h.bytes(include_bytes!("capture_revision.txt"));
+    let mut h=Identity(Sha256::new());h.bytes(b"Ponlai cached native radiance v17: one sun and exposure curve by the sun's height, moon and stars at their own level");h.bytes(include_bytes!("capture_revision.txt"));
     // Existing key fields are redundant in the on-disk header but included in
     // this digest as well. Never include the previous digest (idempotence).
     if !(1..=4096).contains(&r.key.size)||r.view_size.contains(&0)||!(1..=8).contains(&r.haze_subsamples)||!r.view.pre_exposure.is_finite()||r.view.pre_exposure<=0.||f64::from(f32::from_bits(r.key.pre_exposure_bits))!=r.view.pre_exposure{return Err("invalid frozen Ponlai request dimensions/exposure".into());}
@@ -22,7 +22,7 @@ pub(super) fn seal(r:&mut Request,sun:&FrozenSun)->Result<(),String>{
     h.u32(1); // Shader route (Slang); kept so existing disk cache keys stay valid.
     let m=r.medium;for v in [m.rayleigh_scale,m.mie_scale,m.aerosol,m.ozone_scale].into_iter().chain(m.ozone).chain(m.ground_albedo){h.f32(v)?;}
     let v=r.state.view;for x in v.sun.into_iter().chain(v.moon).chain(v.sun_illuminance).chain(v.moon_illuminance).chain([v.radius_km,v.fog_reach_km,v.rayleigh_forward,v.polarisation,v.mie_g,v.shadow_depth,v.shadow_softness_degrees,v.moon_rayleigh,v.moon_mie]){h.f32(x)?;}
-    if let Some(engine)=r.look.engine {h.u32(1);h.values(&engine.sun)?;h.values(&engine.sun_color)?;h.f64(engine.sun_intensity)?;h.f64(engine.moon_intensity)?;h.f64(engine.night_sky)?;h.f64(engine.sun_size)?;h.f64(engine.moon_size)?;h.u32(u32::from(engine.sun_experiments));} else {h.u32(0);}
+    if let Some(engine)=r.look.engine {h.u32(1);h.values(&engine.sun)?;h.values(&engine.sun_color)?;h.f64(engine.sun_intensity)?;h.f64(engine.moon_intensity)?;h.f64(engine.night_sky)?;h.f64(engine.sun_size)?;h.f64(engine.moon_size)?;} else {h.u32(0);}
     h.fields(r.state.identity_fields())?;h.fields(r.haze.identity_fields())?;
     for medium in [r.view.haze,r.haze.cloud_medium]{h.values(&medium.layer)?;h.values(&medium.ground)?;h.f64(medium.sigma)?;}
     for flash in r.view.flashes{h.values(&flash.source)?;h.values(&flash.color)?;}h.f64(r.view.flash_on)?;h.f64(r.view.pre_exposure)?;h.f64(r.band_push)?;

@@ -157,7 +157,7 @@ pub struct OceanField(std::convert::Infallible);
 impl OceanField {
     pub fn new(_device: &wgpu::Device, _desc: &crate::OceanDesc, _images: [&wgpu::TextureView; 4]) -> Result<Self, String> { Err(NOT_INCLUDED.into()) }
     pub fn capture_resolution(&self) -> [u32; 2] { match self.0 {} }
-    pub fn wants_step(&self, _delta: f64, _crest: bool) -> Result<bool, String> { match self.0 {} }
+    pub fn wants_step(&self, _delta: f64) -> Result<bool, String> { match self.0 {} }
     pub fn encode(&mut self, _device: &wgpu::Device, _queue: &wgpu::Queue, _encoder: &mut wgpu::CommandEncoder, _frame: &crate::OceanFrame<'_>) -> Result<bool, String> { match self.0 {} }
     pub fn outputs(&self) -> crate::OceanOutputs<'_> { match self.0 {} }
 }
@@ -177,13 +177,12 @@ pub const COAST_SEA_FOOTPRINT_SLOPE: f32 = 0.040;
 pub struct CoastField(std::convert::Infallible);
 impl CoastField {
     pub fn set_landscape_normal_gain(&mut self, _gain: f32) { match self.0 {} }
-    pub fn set_host_waves(&mut self, _travel: [f32; 2], _exposure: f32, _speed: f32) { match self.0 {} }
     pub fn new(_device: &wgpu::Device, _queue: &wgpu::Queue, _desc: &crate::CoastDesc, _images: [&wgpu::TextureView; 4], _terrain: &wgpu::TextureView) -> Result<Self, String> { Err(NOT_INCLUDED.into()) }
     pub fn capture_resolution(&self) -> [u32; 2] { match self.0 {} }
     pub fn shift(&mut self, _cells: [i32; 2]) { match self.0 {} }
     pub fn solver_resolution(&self) -> [u32; 2] { match self.0 {} }
     pub fn seed_velocity_density(&mut self, _queue: &wgpu::Queue, _rgba_f16: &[u16]) -> Result<(), String> { match self.0 {} }
-    pub fn wants_step(&self, _delta: f64, _crest: bool) -> Result<bool, String> { match self.0 {} }
+    pub fn wants_step(&self, _delta: f64) -> Result<bool, String> { match self.0 {} }
     pub fn encode(&mut self, _device: &wgpu::Device, _queue: &wgpu::Queue, _encoder: &mut wgpu::CommandEncoder, _frame: &crate::CoastFrame<'_>) -> Result<bool, String> { match self.0 {} }
     pub fn outputs(&self) -> crate::CoastOutputs<'_> { match self.0 {} }
 }

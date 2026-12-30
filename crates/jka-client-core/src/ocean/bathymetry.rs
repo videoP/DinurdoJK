@@ -31,7 +31,7 @@ pub enum Status {
 /// the `r_coastalDebug` overlay and the `coastal_debug` command read them. They are
 /// baked when one of those asks; the water itself uses `upstream_shore`.
 pub struct Job {
-    pub upstream_shore: Arc<super::upstream_coast::Source>,
+    pub upstream_shore: Arc<super::coast_bed::Source>,
     pub status: Mutex<Status>,
     /// CPU selection/descriptor work on the loader; geometry and IO are excluded.
     pub selection_ms: f64,
@@ -120,7 +120,7 @@ fn bsp_triangles(footprint: &super::WaterFootprint) -> Vec<bathymetry::Footprint
 /// Stock maps have no ocean slots or coast job. Keep their exact BSP outlines
 /// separately so enabling fish live never promotes a surface or starts the ocean.
 pub struct StockFishWater {
-    pub source: Arc<super::upstream_coast::Source>,
+    pub source: Arc<super::coast_bed::Source>,
     pub surfaces: Vec<super::OceanSurface>,
 }
 
@@ -146,7 +146,7 @@ pub fn stock_fish_water(
     }
     if surfaces.is_empty() { return None; }
     Some(Arc::new(StockFishWater {
-        source: super::upstream_coast::Source::new(Arc::clone(bsp), outlines, None),
+        source: super::coast_bed::Source::new(Arc::clone(bsp), outlines, None),
         surfaces,
     }))
 }
@@ -256,7 +256,7 @@ pub fn start(
         key[1]
     ));
     let job = Arc::new(Job {
-        upstream_shore: super::upstream_coast::Source::new(Arc::clone(&bsp),debug_footprints.clone(),Some(directory.clone())),
+        upstream_shore: super::coast_bed::Source::new(Arc::clone(&bsp),debug_footprints.clone(),Some(directory.clone())),
         status: Mutex::new(Status::Pending),
         selection_ms: selection_started.elapsed().as_secs_f64() * 1000.0,
         footprints: debug_footprints,

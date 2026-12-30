@@ -206,8 +206,6 @@ impl Renderer {
         self.collision_world_job = None;
         self.dynamic_model_renderer.lightning_gpu = None;
         self.dynamic_model_renderer.lightning_gpu_attempted = false;
-        self.ocean_interaction.clear(&self.queue);
-        let blue_water = self.start_blue_water_for(&map);
         // A new world must not inherit transient RE_AddLightToScene submissions
         // from the previous map. The next CGame snapshot will repopulate them.
         self.transient_lights.clear();
@@ -471,7 +469,7 @@ impl Renderer {
         // Whether this map has a sun decides if the sun shadow maps run.
         self.sync_cached_sun_preview_shadows();
         self.marine_fish.reseed();
-        self.ensure_ocean(blue_water);
+        self.ensure_ocean();
         // Start the promoted water's pipelines now, so the map does not open on its authored water.
         self.request_ocean_pipelines();
         self.install_promoted_rivers(&river_plans, river_mode);

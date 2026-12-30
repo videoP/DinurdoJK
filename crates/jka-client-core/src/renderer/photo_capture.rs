@@ -40,7 +40,7 @@ struct CaptureSceneState {
     ocean_settings: crate::ocean::OceanSettings,
     ocean_enabled: bool,
     ocean_sky_mode: u8,
-    upstream_shore_source: Option<Arc<crate::ocean::upstream_coast::Source>>,
+    upstream_shore_source: Option<Arc<crate::ocean::coast_bed::Source>>,
     authored_oceans: Vec<crate::ocean::authoring::AuthoredOcean>,
     sailing_sea: Option<Arc<jka_movement::SailingSea>>,
     ocean_time: Option<f32>,
@@ -563,7 +563,6 @@ fn capture(source: &mut Renderer, request: &mut PhotoCaptureRequest, plan: Optio
     source.river_ninja_entities = snap.ninja_entities.clone();
     source.dynamic_model_renderer.entity_water = Arc::clone(&snap.player_water);
     source.dynamic_model_renderer.static_prop_frame = snap.static_props.clone();
-    source.ocean_interaction.set_sources(&snap.ocean_actors);
     if let Some(ocean) = source.ocean.as_mut() { ocean.set_lake_actors(&snap.ocean_actors); }
     let models = snap.dynamic_models.iter().filter(|model| {
         if (options.panorama || options.hide_weapon) && (model.vertices.first().is_some_and(|v| v.depth_hack > 0.0)

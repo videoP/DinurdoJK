@@ -58,8 +58,8 @@ const STUDIO_HIGH: &[(&str, &str)] = &[
     ("r_lodScale", "100"),
     ("r_lodCurveError", "2500"),
     ("r_shadowMapSize", "2048"),
-    ("r_characterShadowMapSize", "512"),
-    ("r_characterShadowBlurQuality", "2"),
+    ("r_playerShadowMapSize", "512"),
+    ("r_playerShadowBlurQuality", "2"),
     ("r_reflectionQuality", "high"),
 ];
 

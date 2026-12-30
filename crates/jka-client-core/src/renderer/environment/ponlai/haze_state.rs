@@ -31,10 +31,20 @@ fn key_along(t:&Value,rows_name:&str,e:f64)->HazeKey{
 }
 /// `day_fog` / `sea_fog` are the original look switches, off by default.
 /// `fog_weather` is the parked fog weather's interpolated share, not the fog density.
+/// The engine's haze: upstream's noon air at every hour, under the weather's own amount, colour and height. Sunlight
+/// reaches it reddened by the air (`sunRayleigh`) and keeps that colour when scattered (`desaturate`); upstream's
+/// noon greys it, which at a low sun lays a blue band on the horizon.
+pub fn engine_key_at(e:f64,shares:[f64;4],wind:f64,rain:f64,day_fog:f64,sea_fog:f64,fog_weather:f64,tune:&super::tune::Tune)->Result<HazeKey,String>{
+ let row=super::day_curve::REFERENCE_ELEVATION;
+ key_from(e,|t,name|{let mut k=key_along(t,name,row);k.set("sunRayleigh",1.);k.set("desaturate",0.);k},false,shares,wind,rain,day_fog,sea_fog,fog_weather,tune)
+}
 pub fn key_at(e:f64,rising:bool,shares:[f64;4],wind:f64,rain:f64,day_fog:f64,sea_fog:f64,fog_weather:f64,tune:&super::tune::Tune)->Result<HazeKey,String>{
+ key_from(e,|t,name|key_along(t,name,e),rising,shares,wind,rain,day_fog,sea_fog,fog_weather,tune)
+}
+fn key_from(e:f64,along:impl Fn(&Value,&'static str)->HazeKey,rising:bool,shares:[f64;4],wind:f64,rain:f64,day_fog:f64,sea_fog:f64,fog_weather:f64,tune:&super::tune::Tune)->Result<HazeKey,String>{
  if !e.is_finite()||!wind.is_finite()||wind<0.||shares.iter().chain([rain,day_fog,sea_fog,fog_weather].iter()).any(|v|!v.is_finite()||!(0. ..=1.).contains(v))||(shares.iter().sum::<f64>()-1.).abs()>1e-8{return Err("invalid Ponlai haze key inputs".into());}
- let t=table();let cloud=weather::clouded_share(shares);let mut o=key_along(t,if rising{"rising"}else{"setting"},e);
- if !rising&&cloud>0.{let c=key_along(t,"settingClouded",e);for k in FIELDS.into_iter().chain(SHAPE).chain(FOG){o.set(k,mix(o.get(k),c.get(k),cloud));}}
+ let t=table();let cloud=weather::clouded_share(shares);let mut o=along(t,if rising{"rising"}else{"setting"});
+ if !rising&&cloud>0.{let c=along(t,"settingClouded");for k in FIELDS.into_iter().chain(SHAPE).chain(FOG){o.set(k,mix(o.get(k),c.get(k),cloud));}}
  if day_fog<1.{for k in FOG{o.set(k,mix(o.get(k),n(&t["noFog"][k]),1.-day_fog));}}
  let weighted=|name:&str|->f64{(0..4).map(|i|shares[i]*n(&t[name][i])).sum()};let scale=|name:&str|->f64{(0..4).map(|i|shares[i]*tune.sky_scale(i,name).unwrap_or_else(||n(&t["skyScale"][i][name]))).sum()};
  let haze:f64=(0..4).map(|i|shares[i]*tune.haze[i]/n(&t["presetHaze"][i])).sum();let inv_top:f64=(0..4).filter(|&i|t["decked"][i].as_bool()==Some(true)).map(|i|shares[i]/n(&t["cloudBase"][i])).sum();

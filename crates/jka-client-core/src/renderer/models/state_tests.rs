@@ -1,7 +1,7 @@
 use super::*;
 use crate::renderer::{
     block_on, uniform_entry, upload_texture, DynamicWireframeClass, FxGpuSpriteInstance,
-    FxGpuSprites, Ghoul2GpuBone, Ghoul2GpuDrawUniform, TextureData,
+    FxGpuSprites, Ghoul2GpuBone, TextureData,
 };
 
 #[test]
@@ -120,20 +120,18 @@ fn fx_survives_raster_rt_and_back_preparation() {
 #[test]
 fn ghoul2_adaptive_batching_detects_real_savings_without_sampling() {
     use crate::renderer::{DynamicModelAlphaMode as Alpha, Ghoul2PendingDraw};
-    use bytemuck::Zeroable;
 
     fn surface(entity: u16, mesh: &str, alpha: Alpha) -> Ghoul2PendingDraw {
         Ghoul2PendingDraw {
             skin_gore: None,
             entity_num: entity, portal_only: false,
-            mesh_key: Arc::from(mesh),
-            texture_key: Some(Arc::from("common_skin")),
+            mesh_key: mesh.into(),
+            texture_key: Some("common_skin".into()),
             alpha_mode: alpha,
             wireframe_class: DynamicWireframeClass::Player,
             authored_glow: false,
             source_material: false,
             texture_binding_id: 1,
-            uniform: Ghoul2GpuDrawUniform::zeroed(),
             sequence: 0,
             batch_hash: None,
             batch_group_id: None,
@@ -186,19 +184,17 @@ fn ghoul2_adaptive_batching_detects_real_savings_without_sampling() {
 #[test]
 fn ghoul2_material_sort_keeps_instance_keys_contiguous_and_ordered() {
     use crate::renderer::{DynamicModelAlphaMode as Alpha, Ghoul2PendingDraw};
-    use bytemuck::Zeroable;
     let make = |seq: u32, mesh: &str, texture_id: u64, source: bool, alpha: Alpha| {
         Ghoul2PendingDraw {
             skin_gore: None,
             entity_num: seq as u16, portal_only: false,
-            mesh_key: Arc::from(mesh),
-            texture_key: Some(Arc::from(format!("skin{texture_id}"))),
+            mesh_key: mesh.into(),
+            texture_key: Some(format!("skin{texture_id}").into()),
             alpha_mode: alpha,
             wireframe_class: DynamicWireframeClass::Player,
             authored_glow: false,
             source_material: source,
             texture_binding_id: texture_id,
-            uniform: Ghoul2GpuDrawUniform::zeroed(),
             sequence: seq,
             batch_hash: None,
             batch_group_id: None,
@@ -226,7 +222,7 @@ fn ghoul2_material_sort_keeps_instance_keys_contiguous_and_ordered() {
     assert!(draws[4..6].iter().all(|d| d.source_material && d.texture_binding_id == 5));
     // The two copies of mesh1 must stay adjacent (one instanced draw).
     let non_source_mesh1: Vec<usize> = draws.iter().enumerate()
-        .filter(|(_, d)| !d.source_material && d.mesh_key.as_ref() == "mesh1" && d.texture_binding_id == 5)
+        .filter(|(_, d)| !d.source_material && &*d.mesh_key == "mesh1" && d.texture_binding_id == 5)
         .map(|(i, _)| i).collect();
     assert_eq!(non_source_mesh1.len(), 2);
     assert_eq!(non_source_mesh1[0] + 1, non_source_mesh1[1]);
@@ -244,23 +240,21 @@ fn ghoul2_material_sort_keeps_instance_keys_contiguous_and_ordered() {
 #[test]
 fn cached_ghoul2_grouping_updates_every_frame_without_full_surface_sort() {
     use crate::renderer::{DynamicModelAlphaMode as Alpha, Ghoul2BatchMode, Ghoul2PendingDraw};
-    use bytemuck::Zeroable;
     let make = |entity: u16, id: Option<u64>, alpha: Alpha, texture: u64| Ghoul2PendingDraw {
         skin_gore: None,
         entity_num: entity, portal_only: false,
-        mesh_key: Arc::from(format!("mesh{}", id.unwrap_or(0))),
-        texture_key: Some(Arc::from(format!("texture{texture}"))),
+        mesh_key: format!("mesh{}", id.unwrap_or(0)).into(),
+        texture_key: Some(format!("texture{texture}").into()),
         alpha_mode: alpha,
         wireframe_class: DynamicWireframeClass::Player,
         authored_glow: false,
         source_material: false,
         texture_binding_id: texture,
-        uniform: Ghoul2GpuDrawUniform::zeroed(),
         sequence: entity as u32,
         batch_hash: None,
         batch_group_id: id,
     };
-    let mut lookup = HashMap::new();
+    let mut lookup = Default::default();
     let mut groups = Vec::new();
     let mut sort = Vec::new();
     let mut order = Vec::new();
@@ -273,7 +267,7 @@ fn cached_ghoul2_grouping_updates_every_frame_without_full_surface_sort() {
         make(6, Some(41), Alpha::Opaque, 3),
     ];
     let batch = |draws: &[Ghoul2PendingDraw], excluded: Option<u16>,
-        lookup: &mut HashMap<(u64, u32), usize>,
+        lookup: &mut crate::renderer::models::texture_keys::FastMap<(u64, u32), usize>,
         groups: &mut Vec<crate::renderer::models::prepare::Ghoul2FrameGroup>,
         sort: &mut Vec<usize>, order: &mut Vec<usize>| {
         DynamicModelRenderer::prepare_cached_ghoul2_order(
@@ -310,17 +304,16 @@ fn cached_ghoul2_grouping_updates_every_frame_without_full_surface_sort() {
 #[test]
 fn cached_ghoul2_grouping_honors_wireframe_class_and_alpha() {
     use crate::renderer::{DynamicModelAlphaMode as Alpha, Ghoul2BatchMode, Ghoul2PendingDraw};
-    use bytemuck::Zeroable;
     let make = |num: u16, alpha, wireframe_class, group| Ghoul2PendingDraw {
         skin_gore: None,
-        entity_num: num, portal_only: false, mesh_key: Arc::from("model#surface1"),
-        texture_key: Some(Arc::from("common_skin")),
+        entity_num: num, portal_only: false, mesh_key: "model#surface1".into(),
+        texture_key: Some("common_skin".into()),
         alpha_mode: alpha, wireframe_class, authored_glow: false,
         source_material: false, texture_binding_id: 1,
-        uniform: Ghoul2GpuDrawUniform::zeroed(), sequence: num as u32,
+        sequence: num as u32,
         batch_hash: None, batch_group_id: group,
     };
-    let mut lookup = HashMap::new();
+    let mut lookup = Default::default();
     let mut groups = Vec::new();
     let mut sort = Vec::new();
     let mut order = Vec::new();
@@ -378,7 +371,7 @@ fn rt_surface_ranges_keep_raster_and_caster_visibility_independent() {
 
     surface.raster_visible = true;
     surface.alpha_mode = DynamicModelAlphaMode::Blend;
-    record_rt_surface_ranges(&mut draws, &mut casters, &surface, Some(Arc::from("skin")), 29, 32, 3, 6);
+    record_rt_surface_ranges(&mut draws, &mut casters, &surface, Some("skin".into()), 29, 32, 3, 6);
     assert_eq!(casters.len(), 1, "blended surface must not cast");
     assert_eq!(draws.len(), 1);
     assert_eq!((draws[0].base_vertex, draws[0].first_index, draws[0].index_count), (29, 32, 6));

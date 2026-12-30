@@ -21,7 +21,7 @@ const REFLECTIONS: [ReflectionQuality; 6] = [
     ReflectionQuality::Medium, ReflectionQuality::High, ReflectionQuality::Ultra,
 ];
 const REFLECTION_LABELS: [&str; 6] = ["Off", "Legacy", "Low", "Medium", "High", "Ultra"];
-const SPLASH: [&str; 6] = ["Off", "A: Entry droplets", "B: Wake spray", "A + B", "Entry jets", "All FX"];
+
 const NINJA_CVARS: &[&str] = &[
     "r_ninjaFireReactions", "r_ninjaFirePromote", "r_ninjaSmokePromote", "r_ninjaFireFlicker", "r_ninjaFireAirflow",
     "r_ninjaFireCollision", "r_ninjaFireEmbers", "r_ninjaFireHeatHaze",
@@ -180,7 +180,7 @@ impl App {
         let ocean = &v.ocean_settings;
         rows.section("Water wake");
         rows.cvar_choice("Water wake",
-            "Player wakes on every water type. Off disables all player wakes, including the Fluid Ninja river and ocean wake. Legacy uses the animated JKA wake on unpromoted water and the shared Fluid Ninja wake on lakes, Tidewater, Ninja rivers and Ninja ocean. Enhanced applies lake ripple normals to vanilla water instead of the wake shader and enables promoted-water deformation (Godot, Hybrid and lakes). Enhanced also enables full-resolution lava and slime wakes. Ship wakes and ambient wave foam are unchanged.",
+            "Player wakes on every water type. Off disables all player wakes, including the Fluid Ninja river and ocean wake. Legacy uses the animated JKA wake on unpromoted water and the shared Fluid Ninja wake on lakes, Tidewater, Ninja rivers and Ninja ocean. Enhanced applies lake ripple normals to vanilla water instead of the wake shader and enables promoted-water deformation (lakes). Enhanced also enables full-resolution lava and slime wakes. Ambient wave foam is unchanged.",
             "cg_waterwake", &[("0", "Off"), ("1", "Legacy"), ("2", "Enhanced")], &v.water_wake.to_string());
         if v.water_wake == 0 {
             return;
@@ -203,7 +203,7 @@ impl App {
                 app.commit_ocean_settings();
             }),
             "Player water deformation",
-            "Players push the water surface. Global displacement for Godot, Hybrid and supported lake surfaces. Requires Enhanced wake.",
+            "Players push the water surface. Lake surfaces. Requires Enhanced wake.",
             "", ocean.interaction);
         if ocean.interaction {
             rows.slider(act(|app, value| if let Value::Number(n) = value {
@@ -214,13 +214,6 @@ impl App {
                 "How far players push the water. Applies to all water renderers.",
                 "", ocean.interaction_strength, 0.0, 20.0, 0.1);
         }
-        rows.dropdown(act(|app, value| if let Value::Index(k) = value {
-                app.video.ocean_settings.interaction_splash_mode = k.min(SPLASH.len() - 1) as _;
-                app.commit_ocean_settings();
-            }),
-            "Interaction FX A/B",
-            "Entry droplets versus wake spray. Count and size follow speed and deformation strength; Entry jets and All FX add upward jets.",
-            "", &SPLASH, (ocean.interaction_splash_mode as usize).min(SPLASH.len() - 1));
     }
 
     fn gore_rows(&self, rows: &mut Rows, d: &u::VideoSettings) {

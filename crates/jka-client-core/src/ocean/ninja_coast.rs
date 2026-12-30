@@ -1,27 +1,18 @@
 //! Optional Fluid Ninja Coast render/simulation adapter (Water_Dense_Sea /
 //! NinjaLive_Water_100m). The private provider owns the solver, the Landscape
 //! DI capture and the Coast material; this module owns the world-anchored
-//! patch, the BSP bed raster upload, FFT crest injection and render scheduling.
+//! patch, the BSP bed raster upload and render scheduling.
 //! Same pool/fallback contract as `ninja_ocean::Renderer`.
 use std::sync::Arc;
 use jka_ninja::{CoastDesc, CoastField, CoastFrame, WAKE_MAX_TRACKS as MAX_TRACKS};
 use jka_river::river_ninja::{ActorHistory, ActorSample, checked_scope, timeline_epoch, water_points};
-use blue_water_gpu::{original_surface::OriginalSurfacePipeline, shader_composer};
-use super::ninja_ocean::{Assets, b, buf, draw_pipeline, s, sampler, storage, t, texture, uniform};
-use super::upstream_coast::{CoastPatch, Source};
+use blue_water_gpu::{ninja_surface::SurfaceLayouts, shader_composer};
+use super::ninja_ocean::{Assets, b, buf, capture_pipeline, draw_pipeline, s, sampler, storage, t, texture, uniform};
+use super::coast_bed::{CoastPatch, Source};
 use super::{OCEAN_MAX_SURFACES, OCEAN_UNITS_PER_METER};
 
-/// Reference actor ExtentsXYZ 100 x 100 m.
-/// r_ninjaCoastFollowSwell: share of the wave drive a lee shore (facing away from the swell) loses.
-const SWELL_EXPOSURE: f32 = 0.75;
-/// Eye distance (m) to the nearest window water past which no Coast pixel has sim share (host
-/// eye fade 45 m, `ninja_share`), with 10 m for surface displacement, swash and the wet-sand
-/// margin beyond the run-up cells: the wet-map receiver is invisible past it.
-const SIM_SHARE_HIDDEN_DISTANCE_M: f32 = 55.0;
-/// Host wake foam (wake_foam.rs): stamp radius per wet joint (cm) and the
-/// contact band slack around the plane for wave height (JKA units).
-const FOAM_STAMP_RADIUS_CM: f32 = 30.0;
-const FOAM_WAVE_SLACK: f32 = 12.0;
+/// Eye height (m) past which no Coast pixel has sim share (`NINJA_COAST_EYE_FADE_M`, 45 m).
+const SIM_SHARE_HIDDEN_HEIGHT_M: f32 = 45.0;
 /// Eye distance (m) to the nearest window water past which every whitewater sprite is fully
 /// faded (85 m far fade + 10 m for spray above and beside the water cells).
 const WHITEWATER_HIDDEN_DISTANCE_M: f32 = 95.0;
@@ -29,41 +20,25 @@ const WHITEWATER_HIDDEN_DISTANCE_M: f32 = 95.0;
 /// run-up (`NINJA_COAST_RUNUP_CM`, 150 cm).
 const WATER_RUNUP_UNITS: f32 = 150.0 / CM_PER_UNIT;
 
-/// Some window pixel can carry sim share: the window holds bed inside the shader's shore band
-/// (`ninja_shore_weight` is 0 past it and on unknown bed). Always with shore depth 0.
-fn sim_shaded(shore_depth_m: f32, blend: f32, highest_bed: f32) -> bool {
-    shore_depth_m <= 0.0 || highest_bed >= -shore_depth_m * blend * OCEAN_UNITS_PER_METER
-}
-
-/// Highest known bed of a window patch (JKA units above the clamp), -inf when none is known.
-/// `r_ninjaCoastSimQuality` -> (solver cells, RT_VelocityDensity export size; 0 = solver size).
-/// 3: reference solver and full-size export (the original port); 2: reference solver and the
-/// UE water actor's 512² export; 1 and 0: half and quarter solver resolution.
-fn sim_resolution(reference: u32, quality: u8) -> (u32, u32) {
-    let cells = (reference >> (2 - quality.min(2))).max(256);
-    (cells, if quality >= 3 { 0 } else { 512 })
-}
-
-fn highest_bed(patch: &CoastPatch) -> f32 {
-    patch.heights.iter().copied().filter(|h| h.is_finite()).fold(f32::NEG_INFINITY, f32::max)
+/// (solver cells, RT_VelocityDensity export size). Ninja: the reference solver with the UE
+/// water actor's 512² export. Ninja Optimized: a coarser solver over the same window.
+fn sim_resolution(reference: u32, optimized: bool) -> (u32, u32) {
+    (if optimized { (reference / OPTIMIZED_SOLVER_DIVISOR).max(256) } else { reference }, 512)
 }
 
 /// Window cells the Coast surface may cover: unknown bed (open sea) or bed at most the run-up.
 fn water_mask(patch: &CoastPatch) -> Vec<bool> {
     patch.heights.iter().map(|h| !h.is_finite() || *h <= WATER_RUNUP_UNITS).collect()
 }
+/// Reference actor ExtentsXYZ 100 x 100 m.
 pub(super) const EXTENT_M: f32 = 100.0;
+/// Ninja Optimized's solver cells per axis = the reference's / this.
+const OPTIMIZED_SOLVER_DIVISOR: u32 = 2;
 const CM_PER_UNIT: f32 = 100.0 / OCEAN_UNITS_PER_METER;
 /// The window follows the clipmap centre once it is this many capture cells
 /// (~1 m) away; smaller moves keep the bed upload off most frames.
 const FOLLOW_CELLS: i32 = 5;
-/// r_hybridMaterial 4 = mode 5 with the Blue Water FFT layered under the Coast
-/// surface (displacement, slope normal, eye/contact heights). The FFT's
-/// breaking-crest foam is not injected into the Coast simulation, so the sim
-/// is identical to mode 5 (UE's Coast has no FFT). Set true to restore the
-/// earlier crest-to-sim feed (MeshField source) for A/B.
-const FFT_FEEDS_SIM: bool = false;
-const CLAMP_TO_ACTOR_CM: f32 =jka_ninja::COAST_CLAMP_CM - jka_ninja::COAST_SIM_Z_CM;
+const CLAMP_TO_ACTOR_CM: f32 = jka_ninja::COAST_CLAMP_CM - jka_ninja::COAST_SIM_Z_CM;
 /// The reference NinjaLive actor is attached to ThirdPersonCharacter's
 /// CollisionCylinder at RelativeLocation.z -47 with ForceSimInitialVerticalPos
 /// false, so its flat output mesh rides at the pawn's capsule centre - 47 cm.
@@ -91,8 +66,7 @@ struct Slot {
     /// Flat output mesh Z (UE cm), from the eye passed to the last `prepare`.
     mesh_z_cm: f32,
     terrain: wgpu::Texture, terrain_material: wgpu::Texture, terrain_material_view: wgpu::TextureView,
-    params: wgpu::Buffer, capture_params: wgpu::Buffer, eye_params: wgpu::Buffer, probe_params: wgpu::Buffer,
-    probe_camera: wgpu::Buffer, probe_eye: wgpu::Buffer, crest: wgpu::Texture, crest_view: wgpu::TextureView,
+    params: wgpu::Buffer, capture_params: wgpu::Buffer, eye_params: wgpu::Buffer,
     points: wgpu::Buffer, flags: wgpu::Buffer,
     capture_group: Option<([wgpu::TextureView; 3], wgpu::BindGroup)>,
     draw_group: Option<([wgpu::TextureView; 4], wgpu::BindGroup)>,
@@ -103,14 +77,10 @@ struct Slot {
     /// Cells the Coast surface can cover (bed unknown = open sea, or at most the swash
     /// run-up above the clamp), row j = JKA +Y: the nearest-water distance gates.
     water: Vec<bool>,
-    /// Highest captured bed in the window (JKA units above the clamp; -inf when none is known).
-    highest_bed: f32,
     /// The bed is the all-unknown placeholder (open sea at the clamp, the
     /// capture's unknown-column rule) until the worker's tiles arrive, so the
     /// Coast surface draws from the first frame instead of authored water.
     provisional: bool,
-    /// Host wake-foam layer over this window (wake_foam.rs, approximation).
-    foam: super::wake_foam::WakeFoam,
 }
 
 /// IEEE binary16 bits, round to nearest (no `half` dependency in this crate).
@@ -338,26 +308,17 @@ impl Slot {
         if let Some(seed) = seed_velocity_density(field.solver_resolution()) {
             field.seed_velocity_density(queue, &seed)?;
         }
-        let [width, height] = field.capture_resolution();
-        if [width, height] != [n, n] { return Err("Ninja coast: bed raster does not match the capture grid".into()); }
+        if field.capture_resolution() != [n, n] { return Err("Ninja coast: bed raster does not match the capture grid".into()); }
         let mem = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         let val = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let crest = device.create_texture(&wgpu::TextureDescriptor { label: Some("Ninja coast pre-limit crest density"),
-            size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1,
-            dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::Rgba16Float,
-            usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC, view_formats: &[] });
-        let crest_view = crest.create_view(&Default::default());
         let u = wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST;
         let out = Self { origin, cell, size: n, plane, center: Self::center_of(origin, cell, n), field, vd,
             mesh_z_cm: jka_ninja::COAST_SIM_Z_CM, terrain, terrain_material, terrain_material_view,
-            params: buf(device, "Ninja coast draw params", 128, u), capture_params: buf(device, "Ninja coast capture params", 80, u),
-            eye_params: buf(device, "Ninja coast eye params", 80, u), probe_params: buf(device, "Ninja coast probe params", 80, u),
-            probe_camera: buf(device, "Ninja coast probe camera", 144, u),
-            probe_eye: buf(device, "Ninja coast probe eye cache", 16, wgpu::BufferUsages::STORAGE), crest, crest_view,
+            params: buf(device, "Ninja coast draw params", 48, u), capture_params: buf(device, "Ninja coast capture params", 64, u),
+            eye_params: buf(device, "Ninja coast eye params", 64, u),
             points: buf(device, "Ninja coast contact points", (MAX_TRACKS * 16) as u64, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST),
             flags: buf(device, "Ninja coast contact flags", (MAX_TRACKS * 4) as u64, wgpu::BufferUsages::STORAGE),
-            capture_group: None, draw_group: None, whitewater: None, wave_gain, water: water_mask(patch), highest_bed: highest_bed(patch), provisional: false,
-            foam: super::wake_foam::WakeFoam::new(device, super::wake_foam::WakeFoamPipeline::new(device)) };
+            capture_group: None, draw_group: None, whitewater: None, wave_gain, water: water_mask(patch), provisional: false };
         let checked = checked_scope(val); let m = checked_scope(mem); checked?; m?;
         Ok(out)
     }
@@ -370,7 +331,6 @@ impl Slot {
     fn follow(&mut self, queue: &wgpu::Queue, patch: &CoastPatch, origin: [i32; 2]) {
         self.wave_gain = write_bed(queue, &self.terrain, &self.terrain_material, patch, self.size, self.cell);
         self.water = water_mask(patch);
-        self.highest_bed = highest_bed(patch);
         self.field.shift([origin[0] - self.origin[0], origin[1] - self.origin[1]]);
         self.origin = origin;
         self.center = Self::center_of(origin, self.cell, self.size);
@@ -391,9 +351,9 @@ impl Slot {
         let height = eye[1];
         (horizontal * horizontal + height * height).sqrt()
     }
-    fn capture_uniform(&self, eye: [f32; 3], time: f32, fft: bool, count: usize, spacing: f32, swell: [f32; 2], shore: [f32; 4]) -> [[f32; 4]; 5] {
+    fn capture_uniform(&self, eye: [f32; 3], time: f32, count: usize) -> [[f32; 4]; 4] {
         [[self.center[0], self.center[1], EXTENT_M, self.plane / OCEAN_UNITS_PER_METER], [eye[0], eye[1], eye[2], time],
-            [if fft { 1.0 } else { 0.0 }, count as f32, spacing, swell[0]], [jka_ninja::COAST_CLAMP_CM, jka_ninja::COAST_SIM_Z_CM, self.mesh_z_cm, swell[1]], shore]
+            [count as f32, 0.0, 0.0, 0.0], [jka_ninja::COAST_CLAMP_CM, jka_ninja::COAST_SIM_Z_CM, self.mesh_z_cm, 0.0]]
     }
 }
 
@@ -415,127 +375,36 @@ fn wet_pipeline(device: &wgpu::Device, layout: &wgpu::PipelineLayout, shader: &w
         multisample: wgpu::MultisampleState { count: samples, ..Default::default() }, multiview_mask: None, cache: None })
 }
 
-/// r_ninjaCoastDeepWater split: `deep_fragment` (opaque, drawn first) or the Coast `fragment`
-/// alpha-blended over it across the shore band. Otherwise `draw_pipeline`'s state.
-pub(super) fn split_pipeline(device: &wgpu::Device, layout: &wgpu::PipelineLayout, shader: &wgpu::ShaderModule,
-    format: wgpu::TextureFormat, samples: u32, deep: bool) -> wgpu::RenderPipeline {
-    let blend = (!deep).then_some(wgpu::BlendState::ALPHA_BLENDING);
-    let fragment = if deep { "deep_fragment" } else { "fragment" };
-    let label = if deep { "Ninja coast deep water" } else { "Ninja coast shore band" };
-    coast_surface_pipeline(device, layout, shader, format, samples, fragment, label, blend)
-}
-
-pub(super) fn coast_surface_pipeline(device: &wgpu::Device, layout: &wgpu::PipelineLayout, shader: &wgpu::ShaderModule,
-    format: wgpu::TextureFormat, samples: u32, fragment: &str, label: &str, blend: Option<wgpu::BlendState>) -> wgpu::RenderPipeline {
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some(label), layout: Some(layout),
-        vertex: wgpu::VertexState { module: shader, entry_point: Some("vertex"), compilation_options: Default::default(),
-            buffers: &[Some(blue_water_gpu::geometry::OceanVertex::LAYOUT)] },
-        fragment: Some(wgpu::FragmentState { module: shader, entry_point: Some(fragment),
-            compilation_options: Default::default(),
-            targets: &[Some(wgpu::ColorTargetState { format, blend, write_mask: wgpu::ColorWrites::ALL })] }),
-        primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, front_face: wgpu::FrontFace::Ccw,
-            cull_mode: None, ..Default::default() },
-        depth_stencil: Some(wgpu::DepthStencilState { format: wgpu::TextureFormat::Depth32Float, depth_write_enabled: Some(true),
-            depth_compare: Some(wgpu::CompareFunction::GreaterEqual), stencil: Default::default(), bias: Default::default() }),
-        multisample: wgpu::MultisampleState { count: samples, ..Default::default() }, multiview_mask: None, cache: None })
-}
-
-pub(super) fn late_fft_pipeline(device: &wgpu::Device, groups: &[wgpu::BindGroupLayout; 5],
-    (format, samples, steps, ssr): (wgpu::TextureFormat, u32, u32, bool)) -> Result<wgpu::RenderPipeline, String> {
-    let material = jka_ninja::coast_material_wgsl().ok_or("Fluid Ninja private provider not included")?;
-    let module = shader_composer::ninja_coast_late_fft_module(&material, jka_water::river::slw::SHADER, steps, ssr)?;
-    let memory = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-    let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
-    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some("Coast late FFT layout"), bind_group_layouts: &groups.each_ref().map(Some), immediate_size: 0,
-    });
-    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("Coast late FFT"), source: wgpu::ShaderSource::Naga(std::borrow::Cow::Owned(module)),
-    });
-    let pipeline = split_pipeline(device, &layout, &shader, format, samples, false);
-    let valid = checked_scope(validation);
-    let enough_memory = checked_scope(memory);
-    valid?;
-    enough_memory?;
-    Ok(pipeline)
-}
-
-/// Separate offshore-only shader; the existing shore pipeline and its vertex ABI are unchanged.
-pub(super) fn optimized_fft_pipeline(device: &wgpu::Device, groups: &[wgpu::BindGroupLayout; 5],
-    (format, samples, steps, ssr): (wgpu::TextureFormat, u32, u32, bool)) -> Result<wgpu::RenderPipeline, String> {
-    let material = jka_ninja::coast_material_wgsl().ok_or("Fluid Ninja private provider not included")?;
-    let module = shader_composer::ninja_coast_optimized_module(&material, jka_water::river::slw::SHADER, steps, ssr)?;
-    let memory = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-    let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
-    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some("Ninja optimized offshore layout"), bind_group_layouts: &groups.each_ref().map(Some), immediate_size: 0,
-    });
-    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("Ninja optimized offshore FFT"), source: wgpu::ShaderSource::Naga(std::borrow::Cow::Owned(module)),
-    });
-    let pipeline = split_pipeline(device, &layout, &shader, format, samples, true);
-    let valid = checked_scope(validation);
-    let enough_memory = checked_scope(memory);
-    valid?;
-    enough_memory?;
-    Ok(pipeline)
-}
-
 pub(super) struct Renderer {
     pub pipeline: wgpu::RenderPipeline,
-    /// r_ninjaCoastDeepWater: the deep-water pass (`deep_fragment`), drawn before `pipeline`,
-    /// which then blends only the shore band over it.
-    pub deep: Option<wgpu::RenderPipeline>,
-    pub wave_clipmap: Option<Result<super::ninja_coast_wave_clipmap::Pipeline, String>>,
-    pub adaptive: Option<Result<super::ninja_coast_adaptive::Pipeline, String>>,
-    pub late_fft: Option<Result<wgpu::RenderPipeline, String>>,
-    pub optimized_fft: Option<Result<wgpu::RenderPipeline, String>>,
-    optimized: [f32; 2],
     /// Landscape wet-map receiver (`ninja_wet_fragment`): out = add + dst * mul.
     pub wet: wgpu::RenderPipeline,
     pub wire: Option<wgpu::RenderPipeline>,
     shader: wgpu::ShaderModule, pipeline_layout: wgpu::PipelineLayout,
     pub(super) draw_layout: wgpu::BindGroupLayout,
     capture_layout: wgpu::BindGroupLayout,
-    crest_pipeline: wgpu::ComputePipeline, contacts_pipeline: wgpu::ComputePipeline, empty: wgpu::BindGroup,
-    height_layout: wgpu::BindGroupLayout, eye_layout: wgpu::BindGroupLayout, probe_layout: wgpu::BindGroupLayout,
-    boundary_layout: wgpu::BindGroupLayout, eye_pipeline: wgpu::ComputePipeline,
-    probe_eye_pipeline: wgpu::ComputePipeline, probe_pipeline: wgpu::ComputePipeline,
+    contacts_pipeline: wgpu::ComputePipeline,
+    height_layout: wgpu::BindGroupLayout, eye_layout: wgpu::BindGroupLayout, eye_pipeline: wgpu::ComputePipeline,
     clamp: wgpu::Sampler, repeat: wgpu::Sampler, gf: wgpu::TextureView, zero: wgpu::TextureView,
-    assets: Option<Assets>, source: Option<Arc<Source>>, debug: u8, swell: [f32; 2], look: [f32; 4], lod: [[f32; 4]; 2], detail: [f32; 4], options: f32,
+    assets: Option<Assets>, source: Option<Arc<Source>>, debug: u8,
+    /// `r_ninjaOceanOptimized`: a coarser solver (`sim_resolution`); same material and waves.
+    optimized: bool,
     /// 3D eye distance (native m) to each pool's nearest window water, from the last prepare.
     water_distance: [f32; OCEAN_MAX_SURFACES],
-    /// `r_ninjaCoastSimDistance` (m, 0 = always simulate).
-    sim_distance: f32,
-    /// `r_ninjaCoastFarMeshLevels`: clipmap levels dropped while the sim is hidden.
-    far_mesh_levels: u8,
-    /// `r_ninjaCoastShoreDepth` (m, 0 = everywhere): sim detail and whitewater only over shallower bed.
-    shore_depth: f32,
-    /// `r_ninjaCoastOpenFoam`: Coast foam strength on the FFT crests over open sea (0 off).
-    open_foam: f32,
-    /// `r_ninjaCoastFollowSwell`: [on, wave-drive speed scale, wave-drive height scale].
-    follow: [f32; 3],
+    /// The eye is low enough for each pool's sim to show, from the last prepare.
+    sim_shown: [bool; OCEAN_MAX_SURFACES],
     dump: super::ninja_coast_dump::Dumper,
     slots: [Option<Slot>; OCEAN_MAX_SURFACES], failed: [bool; OCEAN_MAX_SURFACES],
     unavailable: bool, history: ActorHistory, epoch: u64, last_time: Option<f32>, delta: f64,
-    fft: bool, format: wgpu::TextureFormat, samples: u32,
+    format: wgpu::TextureFormat, samples: u32,
     whitewater: Option<super::ninja_coast_whitewater::Shared>,
-    /// r_ninjaCoastWhitewater spawn-rate scale.
-    whitewater_scale: f32,
-    /// r_ninjaCoastWhitewaterOpacity sprite alpha scale.
-    whitewater_opacity: f32,
-    /// r_ninjaCoastWaveGain: multiplier on the auto wave-drive gain.
-    wave_gain_scale: f32,
-    /// r_ninjaCoastSimQuality (see `sim_resolution`).
-    sim_quality: u8,
 }
 
 impl Renderer {
-    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, waves: &wgpu::BindGroupLayout, base: &OriginalSurfacePipeline,
-        format: wgpu::TextureFormat, samples: u32, steps: u32, ssr: bool, fft: bool, open_sea: bool) -> Result<Self, String> {
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, base: &SurfaceLayouts,
+        format: wgpu::TextureFormat, samples: u32, steps: u32, ssr: bool) -> Result<Self, String> {
         let material = jka_ninja::coast_material_wgsl().ok_or("Fluid Ninja private provider not included")?;
-        let module = shader_composer::ninja_coast_module(&material, jka_water::river::slw::SHADER, steps, ssr, open_sea)?;
+        let module = shader_composer::ninja_coast_module(&material, jka_water::river::slw::SHADER, steps, ssr)?;
         let capture_module = shader_composer::ninja_coast_capture_module(&material)?;
         let memory = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
@@ -544,58 +413,29 @@ impl Renderer {
         let draw_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("Ninja coast material inputs"),
             entries: &[uniform(0, both), texture(1, both), texture(2, both), texture(3, both), texture(4, both), texture(5, both),
                 texture(6, both), texture(7, both), texture(8, both), sampler(9, both), sampler(10, both), texture(11, both), texture(12, both),
-                texture(13, both),
-                // Host wake foam (wake_foam.rs).
-                texture(15, both)] });
+                texture(13, both)] });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("Ninja coast surface layout"),
-            bind_group_layouts: &[Some(&base.camera_layout), Some(&base.surface_layout), Some(waves), Some(&base.environment_layout), Some(&draw_layout)],
+            bind_group_layouts: &[Some(&base.camera), Some(&base.surface), Some(&base.environment), Some(&draw_layout)],
             immediate_size: 0 });
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("Ninja coast surface"),
             source: wgpu::ShaderSource::Naga(std::borrow::Cow::Owned(module)) });
-        let (pipeline, deep) = if open_sea {
-            (split_pipeline(device, &pipeline_layout, &shader, format, samples, false),
-                Some(split_pipeline(device, &pipeline_layout, &shader, format, samples, true)))
-        } else { (draw_pipeline(device, &pipeline_layout, &shader, format, samples, false), None) };
+        let pipeline = draw_pipeline(device, &pipeline_layout, &shader, format, samples, false);
         let wet = wet_pipeline(device, &pipeline_layout, &shader, format, samples);
         let heights = [texture(4, compute), texture(5, compute), texture(6, compute), texture(7, compute), texture(8, compute),
             texture(9, compute), sampler(10, compute), sampler(11, compute)];
-        let mut capture_entries = vec![uniform(0, compute), wgpu::BindGroupLayoutEntry { binding: 1, visibility: compute,
-            ty: wgpu::BindingType::StorageTexture { access: wgpu::StorageTextureAccess::WriteOnly,
-                format: wgpu::TextureFormat::Rgba16Float, view_dimension: wgpu::TextureViewDimension::D2 }, count: None },
-            storage(2, true), storage(3, false)];
+        let mut capture_entries = vec![uniform(0, compute), storage(2, true), storage(3, false)];
         capture_entries.extend_from_slice(&heights);
-        let capture_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("Ninja coast crest/contact capture"),
+        let capture_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("Ninja coast contact capture"),
             entries: &capture_entries });
-        let empty_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("Ninja coast empty group"), entries: &[] });
-        let empty = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("Ninja coast empty group"), layout: &empty_layout, entries: &[] });
-        let capture_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("Ninja coast capture"),
-            bind_group_layouts: &[Some(&capture_layout), Some(&empty_layout), Some(waves)], immediate_size: 0 });
         let capture_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("Ninja coast capture"),
             source: wgpu::ShaderSource::Naga(std::borrow::Cow::Owned(capture_module)) });
-        let make = |entry| device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some(entry), layout: Some(&capture_pl),
-            module: &capture_shader, entry_point: Some(entry), compilation_options: Default::default(), cache: None });
-        let crest_pipeline = make("crest");
-        let contacts_pipeline = make("contacts");
         let mut height_entries = vec![uniform(0, compute)];
         height_entries.extend_from_slice(&heights);
         let height_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("Ninja coast height inputs"),
             entries: &height_entries });
         let eye_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("Ninja coast eye output"), entries: &[storage(0, false)] });
-        let boundary_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("Ninja coast probe boundary"), entries: &[uniform(16, compute)] });
-        let probe_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("Ninja coast probe output"),
-            entries: &[uniform(1, compute), wgpu::BindGroupLayoutEntry { binding: 2, visibility: compute,
-                ty: wgpu::BindingType::StorageTexture { access: wgpu::StorageTextureAccess::WriteOnly,
-                    format: wgpu::TextureFormat::Rgba16Float, view_dimension: wgpu::TextureViewDimension::D2 }, count: None },
-                storage(3, false)] });
-        let height_pipeline = |entry, middle: &wgpu::BindGroupLayout, output: &wgpu::BindGroupLayout| {
-            let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some(entry),
-                bind_group_layouts: &[Some(&height_layout), Some(middle), Some(waves), Some(output)], immediate_size: 0 });
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some(entry), layout: Some(&layout),
-                module: &capture_shader, entry_point: Some(entry), compilation_options: Default::default(), cache: None })
-        };
-        let eye_pipeline = height_pipeline("eye_height", &empty_layout, &eye_layout);
-        let probe_eye_pipeline = height_pipeline("underwater_eye_height", &boundary_layout, &probe_layout);
-        let probe_pipeline = height_pipeline("underwater_probe", &boundary_layout, &probe_layout);
+        let contacts_pipeline = capture_pipeline(device, &capture_shader, "contacts", &[&capture_layout]);
+        let eye_pipeline = capture_pipeline(device, &capture_shader, "eye_height", &[&height_layout, &eye_layout]);
         let clamp = device.create_sampler(&wgpu::SamplerDescriptor { label: Some("Ninja coast clamp"), mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear, mipmap_filter: wgpu::MipmapFilterMode::Linear, ..Default::default() });
         let repeat = device.create_sampler(&wgpu::SamplerDescriptor { label: Some("Ninja coast wrap"), address_mode_u: wgpu::AddressMode::Repeat,
@@ -607,46 +447,24 @@ impl Renderer {
             dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::Rgba16Float,
             usage: wgpu::TextureUsages::TEXTURE_BINDING, view_formats: &[] }).create_view(&Default::default());
         let v = checked_scope(validation); let m = checked_scope(memory); v?; m?;
-        let whitewater = match super::ninja_coast_whitewater::Shared::new(device, queue, base, waves, &shader, format, samples) {
+        let whitewater = match super::ninja_coast_whitewater::Shared::new(device, queue, base, &shader, format, samples) {
             Ok(w) => w,
             Err(e) => { eprintln!("[OCEAN NINJA] Coast whitewater unavailable: {e}"); None }
         };
-        Ok(Self { pipeline, deep, wave_clipmap: None, adaptive: None, late_fft: None, optimized_fft: None, optimized: [7.0, 1.0], wet, wire: None, shader, pipeline_layout, draw_layout, capture_layout, crest_pipeline, contacts_pipeline,
-            empty, height_layout, eye_layout, probe_layout, boundary_layout, eye_pipeline, probe_eye_pipeline, probe_pipeline,
-            clamp, repeat, gf, zero, assets: None, source: None, debug: 0, swell: [1.0, 0.0], look: [1.0, 1.0, 1.0, 1.0], lod: [[0.0; 4]; 2], detail: [1.5, 1.0, 0.0, 0.0], options: 0.0,
-            water_distance: [0.0; OCEAN_MAX_SURFACES], sim_distance: 0.0, far_mesh_levels: 0, shore_depth: 0.0, open_foam: 0.0, follow: [0.0, 1.0, 1.0], dump: Default::default(), slots: std::array::from_fn(|_| None),
+        Ok(Self { pipeline, wet, wire: None, shader, pipeline_layout, draw_layout, capture_layout, contacts_pipeline,
+            height_layout, eye_layout, eye_pipeline,
+            clamp, repeat, gf, zero, assets: None, source: None, debug: 0, optimized: false,
+            water_distance: [0.0; OCEAN_MAX_SURFACES], sim_shown: [true; OCEAN_MAX_SURFACES], dump: Default::default(), slots: std::array::from_fn(|_| None),
             failed: [false; OCEAN_MAX_SURFACES], unavailable: false, history: ActorHistory::default(), epoch: timeline_epoch(),
-            last_time: None, delta: 0.0, fft, format, samples, whitewater, whitewater_scale: 0.3, whitewater_opacity: 0.2, wave_gain_scale: 1.0,
-            sim_quality: 3 })
+            last_time: None, delta: 0.0, format, samples, whitewater })
     }
 
     /// The map's BSP bed source. A new map drops fields built from the old one.
     /// `dump`: `r_ninjaCoastDump`; a change to a nonzero value reads the targets back once.
-    /// `swell_deg`: `r_blueWaterDirection` (travel, degrees from +X toward render +Z); the Coast
-    /// passive tile pattern and its pan are rotated to travel with it.
-    /// `tint`/`transparency`: Hybrid water color (relative to its default) and transparency for
-    /// the Coast water body (scattering tint, extinction divisor).
-    pub fn set_terrain_source(&mut self, source: Option<&Arc<Source>>, debug: u8, dump: u32, swell_deg: f32,
-        tint: [f32; 3], transparency: f32, coast: [f32; 12], lod: [[f32; 4]; 2], detail: [f32; 4], optimized: [f32; 2]) {
+    /// `optimized`: Ninja Optimized; a change rebuilds each pool's field (the sim restarts).
+    pub fn set_terrain_source(&mut self, source: Option<&Arc<Source>>, debug: u8, dump: u32, optimized: bool) {
         self.debug = debug;
-        self.lod = lod;
-        self.detail = detail;
         self.optimized = optimized;
-        self.whitewater_scale = coast[0];
-        self.whitewater_opacity = coast[1];
-        self.wave_gain_scale = coast[2];
-        self.options = coast[3];
-        self.sim_distance = if coast[4].is_finite() { coast[4].max(0.0) } else { 0.0 };
-        self.far_mesh_levels = if coast[5].is_finite() { coast[5].clamp(0.0, 3.0) as u8 } else { 0 };
-        self.shore_depth = if coast[6].is_finite() { coast[6].max(0.0) } else { 0.0 };
-        self.open_foam = if coast[7].is_finite() { coast[7].clamp(0.0, 10.0) } else { 0.0 };
-        self.follow = [coast[8], if coast[9].is_finite() { coast[9] } else { 1.0 }, if coast[10].is_finite() { coast[10].max(0.0) } else { 1.0 }];
-        // A change rebuilds each pool's field on its next prepare (the sim restarts).
-        self.sim_quality = if coast[11].is_finite() { coast[11].clamp(0.0, 3.0) as u8 } else { 3 };
-        let ok = |v: f32, lo: f32, hi: f32, d: f32| if v.is_finite() { v.clamp(lo, hi) } else { d };
-        self.look = [ok(tint[0], 0.0, 8.0, 1.0), ok(tint[1], 0.0, 8.0, 1.0), ok(tint[2], 0.0, 8.0, 1.0), ok(transparency, 0.1, 10.0, 1.0)];
-        let a = if swell_deg.is_finite() { swell_deg.to_radians() } else { 0.0 };
-        self.swell = [a.cos(), a.sin()];
         self.dump.set_token(dump);
         if self.source.as_ref().map(Arc::as_ptr) != source.map(Arc::as_ptr) {
             self.source = source.cloned();
@@ -690,48 +508,26 @@ impl Renderer {
     }
 
     pub fn encode_eye(&self, device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, index: usize,
-        waves: &wgpu::BindGroup, eye: [f32; 3], time: f32, spacing: f32, result: &wgpu::Buffer, params_override:Option<&wgpu::Buffer>) -> bool {
+        eye: [f32; 3], time: f32, result: &wgpu::Buffer, params_override:Option<&wgpu::Buffer>) -> bool {
         if self.epoch != timeline_epoch() { return false; }
         let Some(slot) = self.slots[index].as_ref() else { return false };
         let params=params_override.unwrap_or(&slot.eye_params);
         let Some(group) = self.height_group(device, slot, params) else { return false };
         queue.write_buffer(params, 0, bytemuck::cast_slice(&slot.capture_uniform(
-            [eye[0], eye[1] - slot.plane / OCEAN_UNITS_PER_METER, eye[2]], time, self.fft, 0, spacing, self.swell, [0.0; 4])));
+            [eye[0], eye[1] - slot.plane / OCEAN_UNITS_PER_METER, eye[2]], time, 0)));
         let output = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("Ninja coast eye result"), layout: &self.eye_layout, entries: &[b(0, result)] });
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("Ninja coast combined eye height"), timestamp_writes: None });
-        pass.set_pipeline(&self.eye_pipeline); pass.set_bind_group(0, &group, &[]); pass.set_bind_group(1, &self.empty, &[]);
-        pass.set_bind_group(2, waves, &[]); pass.set_bind_group(3, &output, &[]); pass.dispatch_workgroups(1, 1, 1);
+        pass.set_pipeline(&self.eye_pipeline); pass.set_bind_group(0, &group, &[]);
+        pass.set_bind_group(1, &output, &[]); pass.dispatch_workgroups(1, 1, 1);
         true
     }
 
-    pub fn encode_probe(&self, device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, index: usize,
-        waves: &wgpu::BindGroup, camera: &blue_water_gpu::original_surface::SurfaceCamera, spacing: f32, near: bool,
-        boundary: &wgpu::Buffer, target: &wgpu::TextureView) {
-        let Some(slot) = self.slots[index].as_ref() else { return };
-        let Some(group) = self.height_group(device, slot, &slot.probe_params) else { return };
-        let p = camera.position_time;
-        queue.write_buffer(&slot.probe_params, 0, bytemuck::cast_slice(&slot.capture_uniform([p[0], p[1], p[2]], p[3], self.fft, 0, spacing, self.swell, [0.0; 4])));
-        let mut params = [[0.0f32; 4]; 9];
-        params[..4].copy_from_slice(&camera.inverse_projection);
-        params[4..8].copy_from_slice(&camera.inverse_view);
-        params[8] = [p[0], p[1], p[2], if near { camera.near } else { 0.0 }];
-        queue.write_buffer(&slot.probe_camera, 0, bytemuck::cast_slice(&params));
-        let bounds = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("Ninja coast water column"), layout: &self.boundary_layout, entries: &[b(16, boundary)] });
-        let output = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("Ninja coast underwater probe"), layout: &self.probe_layout,
-            entries: &[b(1, &slot.probe_camera), t(2, target), b(3, &slot.probe_eye)] });
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("Ninja coast combined waterline"), timestamp_writes: None });
-        pass.set_bind_group(0, &group, &[]); pass.set_bind_group(1, &bounds, &[]); pass.set_bind_group(2, waves, &[]); pass.set_bind_group(3, &output, &[]);
-        if near { pass.set_pipeline(&self.probe_eye_pipeline); pass.dispatch_workgroups(1, 1, 1); }
-        pass.set_pipeline(&self.probe_pipeline); pass.dispatch_workgroups(16, 9, 1);
-    }
-
-    /// Whitewater sprite draw for pool `index`: pipeline, group 4, indirect arguments (offset
-    /// `ninja_coast_whitewater::DRAW_ARGS`). Groups 0-3 are the Coast surface's.
+    /// Whitewater sprite draw for pool `index`: pipeline, group 3, indirect arguments (offset
+    /// `ninja_coast_whitewater::DRAW_ARGS`). Groups 0-2 are the Coast surface's.
     /// None while the eye is too far from the window's water for any sprite to show
     /// (`ninja_ww_shade`'s far fade reaches 0 at 85 m).
     pub fn whitewater(&self, index: usize) -> Option<(&wgpu::RenderPipeline, &wgpu::BindGroup, &wgpu::Buffer)> {
         if self.water_distance[index] > WHITEWATER_HIDDEN_DISTANCE_M { return None; }
-        if !self.slots[index].as_ref().is_some_and(|slot| self.window_has_shore(slot)) { return None; }
         let shared = self.whitewater.as_ref()?;
         let particles = self.slots[index].as_ref()?.whitewater.as_ref()?;
         Some((&shared.pipeline, particles.draw_group()?, &particles.args))
@@ -741,29 +537,12 @@ impl Renderer {
         self.slots[index].as_ref()?.draw_group.as_ref().map(|(_, g)| g)
     }
 
-    /// r_ninjaCoastShoreDepth: the window holds bed shallower than the shore depth (always with 0).
-    fn window_has_shore(&self, slot: &Slot) -> bool {
-        self.shore_depth <= 0.0 || slot.highest_bed >= -self.shore_depth * OCEAN_UNITS_PER_METER
-    }
+    /// The wet-map receiver can touch a pixel: it discards where the host sim share is 0.
+    pub fn wet_visible(&self, index: usize) -> bool { self.sim_displaces(index) }
 
-    /// The wet-map receiver can touch a pixel: it discards where the host sim
-    /// share is 0, which is everywhere once all window water is past the share's eye fade.
-    pub fn wet_visible(&self, index: usize) -> bool {
-        self.water_distance[index] <= SIM_SHARE_HIDDEN_DISTANCE_M
-            && self.slots[index].as_ref().is_some_and(|slot| sim_shaded(self.shore_depth, self.detail[0], slot.highest_bed))
-    }
-
-    /// Clipmap levels to drop for pool `index` (`r_ninjaCoastFarMeshLevels`): the 128-segment
-    /// Coast mesh resolves the sim's swash near the eye; once the sim shades no water the
-    /// finest rings only carry FFT geometry, which the coarser levels also draw.
-    pub fn far_mesh_levels(&self, index: usize) -> u8 {
-        if self.sim_displaces(index) { 0 } else { self.far_mesh_levels }
-    }
-
-    /// The sim's WPO can move pool `index`'s vertices: some of its water lies
-    /// within the share's eye fade. Past it the surface carries only the FFT.
+    /// The sim's WPO can move pool `index`'s vertices. Past its reach the pool is flat.
     pub fn sim_displaces(&self, index: usize) -> bool {
-        self.water_distance[index] <= SIM_SHARE_HIDDEN_DISTANCE_M
+        self.sim_shown[index] && self.water_distance[index].is_finite()
     }
 
     pub fn eye_source(&self, index: usize) -> Option<&wgpu::Buffer> {
@@ -774,21 +553,21 @@ impl Renderer {
     }
 
     pub fn prepare(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, index: usize,
-        waves: &wgpu::BindGroup, centre: [f32; 2], plane: f32, eye: [f32; 3], time: f32, spacing: f32, mask: &super::OceanMasks) {
+        centre: [f32; 2], plane: f32, eye: [f32; 3], time: f32, mask: &super::OceanMasks) {
         if self.unavailable || self.failed[index] { return; }
-        if let Err(e) = self.prepare_inner(device, queue, encoder, index, waves, centre, plane, eye, time, spacing, mask) {
+        if let Err(e) = self.prepare_inner(device, queue, encoder, index, centre, plane, eye, time, mask) {
             eprintln!("[OCEAN NINJA] Coast pool {index} unavailable: {e}; switch material to retry");
             self.slots[index] = None; self.failed[index] = true;
         }
     }
 
     fn prepare_inner(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, index: usize,
-        waves: &wgpu::BindGroup, centre: [f32; 2], plane: f32, eye: [f32; 3], time: f32, spacing: f32, mask: &super::OceanMasks) -> Result<(), String> {
+        centre: [f32; 2], plane: f32, eye: [f32; 3], time: f32, mask: &super::OceanMasks) -> Result<(), String> {
         let (Some(a), Some(source)) = (self.assets.as_ref(), self.source.as_ref()) else { return Ok(()) };
         // Sim attached to the camera (reference: "SIM ATTACHED TO PAWN, MOVING
         // RANGE: INFINITE"): a world-cell-aligned window that follows the
         // clipmap centre by whole capture cells, keeping its history.
-        let (resolution, vd) = sim_resolution(a.authority.resolution, self.sim_quality);
+        let (resolution, vd) = sim_resolution(a.authority.resolution, self.optimized);
         let n = resolution / 4;
         let cell = EXTENT_M * OCEAN_UNITS_PER_METER / n as f32;
         let jka = [centre[0] * OCEAN_UNITS_PER_METER, -centre[1] * OCEAN_UNITS_PER_METER];
@@ -812,7 +591,7 @@ impl Renderer {
             Some(d) if d[0].abs().max(d[1].abs()) < n as i32 / 2 => {
                 // Shift only on a frame that ticks, so bed and offset stay paired.
                 let slot = self.slots[index].as_mut().expect("coast slot");
-                if slot.field.wants_step(self.delta, FFT_FEEDS_SIM && self.fft)? {
+                if slot.field.wants_step(self.delta)? {
                     match source.ninja_bed_window(index, plane, cell, n as usize, desired) {
                         Some(patch) => { slot.follow(queue, &patch, desired); slot.provisional = false; }
                         None if slot.provisional => slot.follow(queue, &placeholder(), desired),
@@ -838,34 +617,12 @@ impl Renderer {
         let slot = self.slots[index].as_mut().expect("initialized coast slot");
         slot.mesh_z_cm = mesh_z_cm(eye[1]);
         self.water_distance[index] = slot.nearest_water_m(eye);
-        // r_ninjaCoastSimDistance: hold the solver and whitewater while all window water is that
-        // far from the eye (the drawn sim share is already 0 past 45 m; only its window WPO freezes).
-        // Offshore wake foam now consumes the same solver even when no shore
-        // material is visible. Keep ticking within the existing eye-fade margin
-        // while actor wakes are enabled, including after the actor leaves the
-        // water so its trail can advect/decay. Do not enable shore whitewater.
-        let actor_wakes = jka_river::river_ninja::wake_enabled();
-        let offshore_wake = actor_wakes && ((self.options as u32) & 4) != 0
-            && self.water_distance[index] <= SIM_SHARE_HIDDEN_DISTANCE_M;
-        let paused = slot.draw_group.is_some()
-            && ((!offshore_wake && !sim_shaded(self.shore_depth, self.detail[0], slot.highest_bed))
-                || (self.sim_distance > 0.0 && self.water_distance[index] > self.sim_distance));
+        self.sim_shown[index] = eye[1].abs() <= SIM_SHARE_HIDDEN_HEIGHT_M;
         let domain = [slot.center[0], slot.center[1], EXTENT_M, plane / OCEAN_UNITS_PER_METER];
-        // r_ninjaCoastFollowSwell: the wave drive takes the Blue Water swell's direction
-        // (shore exposure), wavelength (speed) and height (strength).
-        let follow = self.follow[0] > 0.5;
-        let height_scale = if follow { self.follow[2] } else { 1.0 };
-        slot.field.set_landscape_normal_gain(slot.wave_gain * self.wave_gain_scale * height_scale);
-        slot.field.set_host_waves([self.swell[0], -self.swell[1]], if follow { SWELL_EXPOSURE } else { 0.0 },
-            if follow { self.follow[1] } else { 1.0 });
-        let config = [if self.fft { 1.0 } else { 0.0 }, jka_ninja::COAST_CLAMP_CM, jka_ninja::COAST_SIM_Z_CM, f32::from(self.debug)];
-        // Bit 8: actor wakes enabled. With cg_waterwake 0 the material uses
-        // shore-only foam (swash); it must not read a paused offshore trail.
-        let options = (self.options as u32) | if actor_wakes { 8 } else { 0 };
-        let mesh = [slot.mesh_z_cm, self.swell[0], self.swell[1], options as f32];
-        queue.write_buffer(&slot.params, 0, bytemuck::cast_slice(&[domain, config, mesh, self.look, self.lod[0], self.lod[1],
-            [self.shore_depth * 100.0, self.open_foam, self.optimized[0], self.optimized[1]], self.detail]));
-        let due = !paused && slot.field.wants_step(self.delta, FFT_FEEDS_SIM && self.fft)?;
+        slot.field.set_landscape_normal_gain(slot.wave_gain);
+        let config = [0.0, jka_ninja::COAST_CLAMP_CM, jka_ninja::COAST_SIM_Z_CM, f32::from(self.debug)];
+        queue.write_buffer(&slot.params, 0, bytemuck::cast_slice(&[domain, config, [slot.mesh_z_cm, 0.0, 0.0, 0.0]]));
+        let due = slot.field.wants_step(self.delta)?;
         let mut tracks = Vec::new();
         let mut points = Vec::new();
         if due {
@@ -895,69 +652,26 @@ impl Renderer {
                 o.painter.unwrap_or(&self.zero).clone()];
             if slot.capture_group.as_ref().is_none_or(|(v, _)| *v != inputs) {
                 let g = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("Ninja coast capture inputs"), layout: &self.capture_layout,
-                    entries: &[b(0, &slot.capture_params), t(1, &slot.crest_view), b(2, &slot.points), b(3, &slot.flags),
+                    entries: &[b(0, &slot.capture_params), b(2, &slot.points), b(3, &slot.flags),
                         t(4, &inputs[0]), t(5, &inputs[1]), t(6, &inputs[2]), t(7, &slot.terrain_material_view), t(8, &a.material[2]),
                         t(9, &a.material[3]), s(10, &self.clamp), s(11, &self.repeat)] });
                 slot.capture_group = Some((inputs, g));
             }
-            queue.write_buffer(&slot.capture_params, 0, bytemuck::cast_slice(&slot.capture_uniform(eye, time, self.fft, tracks.len(), spacing.max(0.01), self.swell,
-                [self.shore_depth * 100.0, self.detail[0], if (options & 1) == 0 { 1.0 } else { 0.0 }, 0.0])));
+            queue.write_buffer(&slot.capture_params, 0, bytemuck::cast_slice(&slot.capture_uniform(eye, time, tracks.len())));
             if !points.is_empty() { queue.write_buffer(&slot.points, 0, bytemuck::cast_slice(&points)); }
-            let feed = FFT_FEEDS_SIM && self.fft;
-            if feed || !points.is_empty() {
+            if !points.is_empty() {
                 let group = &slot.capture_group.as_ref().expect("capture group").1;
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("Ninja coast FFT crest + actor contact"), timestamp_writes: None });
-                if feed {
-                    pass.set_pipeline(&self.crest_pipeline); pass.set_bind_group(0, group, &[]); pass.set_bind_group(1, &self.empty, &[]);
-                    pass.set_bind_group(2, waves, &[]);
-                    let [w, h] = slot.field.capture_resolution();
-                    pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
-                }
-                if !points.is_empty() {
-                    pass.set_pipeline(&self.contacts_pipeline); pass.set_bind_group(0, group, &[]); pass.set_bind_group(1, &self.empty, &[]);
-                    pass.set_bind_group(2, waves, &[]); pass.dispatch_workgroups((points.len() as u32).div_ceil(64), 1, 1);
-                }
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("Ninja coast actor contact"), timestamp_writes: None });
+                pass.set_pipeline(&self.contacts_pipeline); pass.set_bind_group(0, group, &[]);
+                pass.dispatch_workgroups((points.len() as u32).div_ceil(64), 1, 1);
             }
         }
-        if !paused {
-            slot.field.encode(device, queue, encoder, &CoastFrame { game_delta: self.delta, tracks: &tracks,
-                // The Coast window follows the player: wakes are relative to its motion (UE pawn-attached sim).
-                frame_velocity_cm_s: jka_river::river_ninja::wake_owner_velocity_cm_s(self.history.tracks()),
-                contacts: Some(&slot.flags), crest_source: (FFT_FEEDS_SIM && self.fft).then_some(&slot.crest) })?;
-        }
-        // Host wake foam (wake_foam.rs, approximation): wet joint points of moving
-        // actors stamp it every frame; it drifts with this window's sim and fades.
-        // Wet = contact band within FOAM_WAVE_SLACK of the plane (waves move the surface).
-        let mut stamps = Vec::new();
-        if actor_wakes {
-            let mut wake = Vec::new();
-            for tr in self.history.tracks() {
-                let rate = super::wake_foam::stamp_rate(super::wake_foam::track_speed_cm_s(tr));
-                let p = tr.current.origin_map;
-                if rate <= 0.0 || !mask.contains(index, [p[0], -p[1]]) { continue; }
-                wake.clear();
-                water_points(tr, &mut wake);
-                for w in &wake {
-                    if w.mins_map[2] > plane + FOAM_WAVE_SLACK || w.maxs_map[2] < plane - FOAM_WAVE_SLACK { continue; }
-                    if stamps.len() >= super::wake_foam::MAX_STAMPS { break; }
-                    let q = w.position_map;
-                    stamps.push(super::wake_foam::Stamp { centre_cm: [q[0] * CM_PER_UNIT, q[1] * CM_PER_UNIT],
-                        radius_cm: super::wake_foam::stamp_radius_cm(tr, FOAM_STAMP_RADIUS_CM), rate });
-                }
-            }
-        }
-        {
-            let centre_cm = [slot.center[0] * 100.0, -slot.center[1] * 100.0];
-            let vd = slot.field.outputs().velocity_density.cloned();
-            slot.foam.update(device, queue, encoder, centre_cm, EXTENT_M * 100.0, self.delta as f32,
-                vd.as_ref().map(|v| (v, centre_cm, EXTENT_M * 100.0)), &stamps);
-        }
+        slot.field.encode(device, queue, encoder, &CoastFrame { game_delta: self.delta, tracks: &tracks,
+            // The Coast window follows the player: wakes are relative to its motion (UE pawn-attached sim).
+            frame_velocity_cm_s: jka_river::river_ninja::wake_owner_velocity_cm_s(self.history.tracks()),
+            contacts: Some(&slot.flags) })?;
         let mut whitewater_failed = false;
-        let shore = self.shore_depth <= 0.0 || slot.highest_bed >= -self.shore_depth * OCEAN_UNITS_PER_METER;
-        // A pool that has never emitted whitewater needs no particle state
-        // at zero spawn rate. Existing particles still age when it is turned off.
-        let simulate_whitewater = !paused && shore && (self.whitewater_scale > 0.0 || slot.whitewater.is_some());
-        if let (true, Some(shared), Some(vd), Some(pd), Some(painter)) = (simulate_whitewater, self.whitewater.as_ref(), slot.field.outputs().velocity_density,
+        if let (Some(shared), Some(vd), Some(pd), Some(painter)) = (self.whitewater.as_ref(), slot.field.outputs().velocity_density,
             slot.field.outputs().pressure_divergence, slot.field.outputs().painter) {
             if slot.whitewater.is_none() {
                 match super::ninja_coast_whitewater::Particles::new(device, shared, jka_ninja::COAST_CLAMP_CM, queue) {
@@ -971,8 +685,8 @@ impl Renderer {
                 let trace = [slot.center[0] * 100.0, -slot.center[1] * 100.0, jka_ninja::COAST_SIM_Z_CM];
                 particles.encode(device, queue, encoder, shared, &self.clamp, &super::ninja_coast_whitewater::Tick {
                     delta: self.delta as f32, time, trace, trace_size_m: EXTENT_M,
-                    owner: [trace[0], trace[1], slot.mesh_z_cm], clamp_cm: jka_ninja::COAST_CLAMP_CM, debug: f32::from(self.debug), spawn_scale: self.whitewater_scale, opacity: self.whitewater_opacity,
-                    inputs: [vd, pd, painter, &slot.terrain_material_view], shore_cm: self.shore_depth * 100.0 });
+                    owner: [trace[0], trace[1], slot.mesh_z_cm], clamp_cm: jka_ninja::COAST_CLAMP_CM, debug: f32::from(self.debug),
+                    inputs: [vd, pd, painter, &slot.terrain_material_view] });
             }
         }
         if whitewater_failed { self.whitewater = None; }
@@ -983,7 +697,7 @@ impl Renderer {
                 ("BedMaterial", Some(&slot.terrain_material_view))].into_iter().filter_map(|(n, v)| Some((n, v?))).collect();
             let meta = serde_json::json!({ "pool": index, "plane_jka": plane, "origin_cells": slot.origin, "cell_jka": slot.cell,
                 "capture_cells": slot.size, "centre_native_m": slot.center, "extent_m": EXTENT_M, "time": time, "delta": self.delta,
-                "fft": self.fft, "eye_native_m": eye, "mesh_z_cm": slot.mesh_z_cm, "layout": "RGBA f32 LE, row-major, row = field V = JKA +Y" });
+                "eye_native_m": eye, "mesh_z_cm": slot.mesh_z_cm, "layout": "RGBA f32 LE, row-major, row = field V = JKA +Y" });
             self.dump.encode(device, encoder, &views, meta);
         }
         let inputs = [o.velocity_density.unwrap_or(&self.zero).clone(), o.pressure_divergence.unwrap_or(&self.zero).clone(),
@@ -992,8 +706,7 @@ impl Renderer {
             let g = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("Ninja coast surface graph inputs"), layout: &self.draw_layout,
                 entries: &[b(0, &slot.params), t(1, &inputs[0]), t(2, &inputs[1]), t(3, &inputs[2]), t(4, &slot.terrain_material_view),
                     t(5, &a.material[0]), t(6, &a.material[1]), t(7, &a.material[2]), t(8, &a.material[3]),
-                    s(9, &self.clamp), s(10, &self.repeat), t(11, &self.gf), t(12, &inputs[3]), t(13, &a.simulation[1]),
-                    t(15, slot.foam.view())] });
+                    s(9, &self.clamp), s(10, &self.repeat), t(11, &self.gf), t(12, &inputs[3]), t(13, &a.simulation[1])] });
             slot.draw_group = Some((inputs, g));
         }
         Ok(())

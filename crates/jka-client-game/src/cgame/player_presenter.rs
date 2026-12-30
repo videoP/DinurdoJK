@@ -482,7 +482,7 @@ pub struct PlayerPresenter {
     /// Densified cloth topology per authored GLM surface, keyed by the
     /// surface's base mesh key (model path, LOD, surface, sidedness, shape).
     /// `None` records a surface that is already fine enough.
-    cloth_remeshes: HashMap<Arc<str>, Option<Arc<cloth::ClothRemesh>>>,
+    cloth_remeshes: HashMap<crate::renderer::MeshKey, Option<Arc<cloth::ClothRemesh>>>,
     /// r_clothSolver 1: static garments for the renderer's GPU cloth, keyed
     /// by model/LOD/surface set and built once off the render thread.
     cloth_gpu_garments: HashMap<Arc<str>, cloth::ClothGpuGarmentSlot>,

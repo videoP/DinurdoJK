@@ -194,7 +194,7 @@ impl BloodClip {
         }]);
         let meshes = clip.frames[..=clip.last_visible_frame].iter().enumerate()
             .map(|(frame, source)| Arc::new(BakedFxMesh {
-                mesh_key: Arc::from(format!("blood-spurt:{:016x}:{frame}", clip.content_hash)),
+                mesh_key: crate::renderer::MeshKey::new(format!("blood-spurt:{:016x}:{frame}", clip.content_hash)),
                 vertices: Arc::new(source.vertices.iter().map(|&(p, n)| Ghoul2GpuVertex {
                     position: (p - source.anchor).to_array(), normal: n.to_array(), uv: [0.0; 2],
                     bone_indices: [0; 4], weights: [1.0, 0.0, 0.0, 0.0], weight_count: 1,

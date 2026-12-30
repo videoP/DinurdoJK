@@ -48,7 +48,7 @@ impl crate::renderer::Renderer {
         if !self.prepare_ponlai_bsp_shadow()?{return Ok(false);}
         let transform=super::ponlai::bsp_shadow::engine_metres(ground_reference)?;
         input.eye=transform.transform_point3(engine_eye);
-        let request=input.assemble(weather,key_lift)?;
+        let request=input.assemble(weather)?;
         let (direction,_meter_height)=request.state.lifted_key(key_lift)?;
         let key=glam::Vec3::from_array(direction.map(|v|v as f32)).normalize();
         let light=target_metres+key*light_distance_metres;
@@ -91,13 +91,13 @@ impl crate::renderer::Renderer {
 /// capture; walking never requests new captures. Keep the last complete cube
 /// while the native frozen renderer generates the replacement.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct SelectionKey { hour: u32, moon: u32, clouds: bool, stops: i32,
+struct SelectionKey { hour: u32, moon: u32, clouds: bool,
     /// Weather preset, engine wind (speed, direction bits), cover override, fog switches,
     /// MOON elevation/turn (centidegrees), full face size.
     weather: u8, wind: [u32;2], cover: u32, density: u32, cirrus: u32, fog: u8, moon_at: [i32;2], size: u32,
     /// Upstream debug tunables (clouds, decked-sky haze).
     tune: u64,
-    sun: [u32;3], sun_color: [u32;3], sun_intensity: u32, moon_intensity: u32, night_sky: u32, sun_size: u32, moon_size: u32, sun_experiments: u8,
+    sun: [u32;3], sun_color: [u32;3], sun_intensity: u32, moon_intensity: u32, night_sky: u32, sun_size: u32, moon_size: u32,
     /// r_ponlaiExposure (stops).
     exposure: u32 }
 #[derive(Default)]
@@ -105,19 +105,15 @@ pub(in crate::renderer) struct Selection {
     observed: Option<(SelectionKey, std::time::Instant)>,
     submitted: Option<SelectionKey>,
     anchor: Option<glam::Vec3>,
-    /// The last EV read back from a displayed cube's meter (PreExposure.ts: P follows the
-    /// last reading; a scene cut, here a new map, resets it to the fresh load's).
-    last_ev: Option<f64>,
     /// This frame's key (the live sky's state) and the frozen capture's ground reference.
     last_key: Option<SelectionKey>,
     ground: Option<f32>,
     /// The live sky (live.rs) while the clock moves: its resources, their job, whether it is
-    /// shown, a failed preparation (not retried on this map) and its last meter reading.
+    /// shown and a failed preparation (not retried on this map).
     live: Option<super::ponlai::live::Live>,
     live_job: Option<PipelineJobKey>,
     live_active: bool,
     live_failed: bool,
-    live_meter_at: Option<std::time::Instant>,
 }
 impl Selection {
     pub(in crate::renderer) fn active(&self)->bool { self.observed.is_some() }
@@ -140,13 +136,6 @@ impl crate::renderer::Renderer {
             self.end_ponlai_live();
         }
         if self.world.is_none() || !eye.is_finite() { return; }
-        if let Some(sky)=self.ponlai_cached_sky.as_mut() {
-            if let Some((ev,stored))=sky.poll_exposure(&self.device) {
-                let want=super::ponlai::frozen_request::pre_exposure_stops(Some(ev));
-                self.ponlai_selection.last_ev=Some(ev);
-                if want!=stored && !self.ponlai_selection.live_active { eprintln!("[PONLAI] metered EV {ev:.2}: pre-exposure P {stored} -> {want}, recapturing"); }
-            }
-        }
         let env=self.blue_water_environment;
         // The Moon editor's position (Blue Water's model), as upstream MOON elevation/turn.
         let (moon_elevation,moon_azimuth)=self.blue_water_moon_angles();
@@ -156,26 +145,19 @@ impl crate::renderer::Renderer {
         let condition=crate::blue_water_environment::effective_ponlai_weather(env.ponlai_weather,!self.ponlai_clouds_enabled);
         let w=usize::from(condition);
         let key=SelectionKey {hour:self.ponlai_hour.to_bits(),moon:env.moon_phase.to_bits(),clouds:self.ponlai_clouds_enabled,
-            stops:super::ponlai::frozen_request::pre_exposure_stops(self.ponlai_selection.last_ev),
             weather:condition,wind:[wind.speed.to_bits(),wind.direction.to_bits()],cover:env.ponlai_cloud_cover[w].to_bits(),
             density:env.ponlai_tune.density[w].to_bits(),cirrus:env.ponlai_tune.cirrus[w].to_bits(),
-            fog:u8::from(env.ponlai_day_fog)|u8::from(env.ponlai_sea_fog)<<1,
+            fog:u8::from(env.ponlai_day_fog),
             moon_at:[(moon_up*100.).round() as i32,(moon_turn*100.).round() as i32],
             size:sky_face_size(self.picmip),
             tune:ponlai_tune(&env.ponlai_tune,w).digest(),
             sun:sun.direction.map(|v|(-v).to_bits()), sun_color:sun.color.map(f32::to_bits),
             sun_intensity:sun.intensity.to_bits(),moon_intensity:env.effective_moon_intensity().to_bits(),night_sky:env.night_sky.to_bits(),sun_size:env.sun_size.to_bits(),moon_size:env.moon_size.to_bits(),
-            // Bits 0/1 are the approved disc and sunlight fixes; bit 2 is the haze A/B (sky-dome
-            // shader), bit 3 the low-sun exposure hold (frozen_request.rs).
-            sun_experiments:3|((env.ponlai_sunset_haze_ab&3)<<2),
             exposure:env.ponlai_exposure.to_bits()};
         let now=std::time::Instant::now();
         self.ponlai_selection.last_key=Some(key);
         if self.ponlai_selection.observed.map(|(k,_)|k)!=Some(key) {
-            // A new P from the meter is not a settings edit: full capture, no quiet period or preview.
-            let p_only=self.ponlai_selection.observed.is_some_and(|(k,_)|SelectionKey{stops:key.stops,..k}==key);
-            let at=if p_only {now.checked_sub(QUIET).unwrap_or(now)} else {now};
-            self.ponlai_selection.observed=Some((key,at));
+            self.ponlai_selection.observed=Some((key,now));
         }
         // The wind carries the shown clouds every frame, also while a changed setting's capture is
         // pending and under the live sky, whose cloud maps follow them.
@@ -256,9 +238,9 @@ impl crate::renderer::Renderer {
         let view=((size as f32*0.6).round() as u32).max(8);
         let input=Inputs {hour:f32::from_bits(key.hour),lunar_phase:f64::from(f32::from_bits(key.moon)),scene_time:0.,
             wind_axis:[-h.cos(),-h.sin()],displacement:[0.;2],gust_time:0.,
-            eye:glam::Vec3::ZERO,medium:Medium::default(),atmosphere:View::default(),measured_ev:self.ponlai_selection.last_ev,
-            sky_fill:1.,exposure_offset:f64::from(f32::from_bits(key.exposure)),cube_size:size,cloud_view_size:[view;2],haze_subsamples:4,
-            light_taps:6,band_push:0.,day_fog:key.fog&1!=0,sea_fog:key.fog&2!=0,
+            eye:glam::Vec3::ZERO,medium:Medium::default(),atmosphere:View::default(),
+            exposure_offset:f64::from(f32::from_bits(key.exposure)),cube_size:size,cloud_view_size:[view;2],haze_subsamples:4,
+            light_taps:6,band_push:0.,day_fog:key.fog&1!=0,sea_fog:false,
             moon:[f64::from(key.moon_at[0])/100.,f64::from(key.moon_at[1])/100.],
             cloud_cover:if !key.clouds {Some(0.)} else {(cover>=0.).then_some(f64::from(cover))},
             engine:Some(super::ponlai::day_cycle::EngineLighting{
@@ -268,7 +250,6 @@ impl crate::renderer::Renderer {
                 moon_intensity:f64::from(f32::from_bits(key.moon_intensity)),
                 night_sky:f64::from(f32::from_bits(key.night_sky)),
                 sun_size:f64::from(f32::from_bits(key.sun_size)),moon_size:f64::from(f32::from_bits(key.moon_size)),
-                sun_experiments:key.sun_experiments,display_ev:None,
             }), clouds_enabled:key.clouds,
             wind_speed:Some(f64::from(wind_speed/crate::ocean::OCEAN_UNITS_PER_METER)),
             settle_cycles:super::ponlai::cloud_schedule::SETTLE_CYCLES,cached:true,
@@ -296,15 +277,15 @@ impl crate::renderer::Renderer {
     }
 
     fn end_ponlai_live(&mut self){
-        self.ponlai_selection.live_active=false;self.ponlai_selection.live_meter_at=None;
-        if let Some(sky)=self.ponlai_cached_sky.as_mut(){if let Err(e)=sky.set_live(&self.device,&self.queue,None,None,None,None,[0.;4],0){eprintln!("[PONLAI] live sky: {e}");}}
+        self.ponlai_selection.live_active=false;
+        if let Some(sky)=self.ponlai_cached_sky.as_mut(){if let Err(e)=sky.set_live(&self.device,None,None,[0.;4]){eprintln!("[PONLAI] live sky: {e}");}}
     }
     /// The live sky (live.rs) while the time of day changes (a held relight slider or
     /// r_skyTimeScale): it starts once a cube is shown, draws this frame's camera and clock, and
     /// hands back to the cube once the capture for the held clock is shown. Call before the BSP
     /// sky's camera update, with the frame's camera and render size.
     pub(in crate::renderer) fn tick_ponlai_live(&mut self,camera:&crate::renderer::Camera,width:u32,height:u32){
-        use super::ponlai::{bsp_display::LiveViews,generation,live::{Live,LiveCamera,SKY_INTERVAL},bsp_shadow};
+        use super::ponlai::{bsp_display::LiveViews,generation,live::{Live,LiveCamera},bsp_shadow};
         let shown=self.ponlai_cached_sky.as_ref().is_some_and(|d|d.cube().is_some());
         let enabled=self.sky_backend==2&&self.fast_sky==0&&!self.sky_fractal_override&&shown&&!self.ponlai_selection.live_failed;
         if !self.ponlai_selection.live_active{
@@ -334,7 +315,7 @@ impl crate::renderer::Renderer {
             let (mut input,weather,_)=self.ponlai_inputs(&key)?;
             input.eye=eye;input.cached=false;
             input.cloud_view_size=[width,height].map(|n|((f64::from(n)*0.6).round() as u32).clamp(8,4096));
-            let mut request=input.assemble(&weather,true)?;
+            let mut request=input.assemble(&weather)?;
             // The clouds go on from where the cube's have drifted to.
             if let Some(host)=self.ponlai_host.as_ref(){host.place_clouds(&mut request)?;}
             let view=camera.view_at(glam::Vec3::ZERO).inverse();
@@ -345,17 +326,14 @@ impl crate::renderer::Renderer {
         let Some(sun)=self.ponlai_host.as_ref().and_then(|h|h.sun()).cloned() else{return;};
         let tint=self.blue_water_environment.ponlai_night_grade();
         let pre=request.view.pre_exposure;
-        let stops=pre.log2().round() as i32;
         let Some(live)=self.ponlai_selection.live.as_mut() else{return;};
         let out=match live.frame(&self.device,&self.queue,&request,&live_camera,&Host::sun_maps(&sun)){Ok(o)=>o,Err(e)=>{eprintln!("[PONLAI] live frame: {e}");return;}};
-        let meter=out.baked.then(||{let now=std::time::Instant::now();let dt=self.ponlai_selection.live_meter_at.map_or(SKY_INTERVAL,|t|now.duration_since(t).as_secs_f64());self.ponlai_selection.live_meter_at=Some(now);dt});
         let views=LiveViews{sky:out.sky.clone(),cloud:out.cloud.clone(),down:out.down.clone()};
-        let irradiance=out.irradiance.clone();
         if out.baked{
             self.ponlai_relight.install_live(&self.device,&self.queue,super::ponlai_relight::Source{environment:out.environment,seen:out.seen,read:out.panorama_read as f32},&request.look);
         }
         if let Some(sky)=self.ponlai_cached_sky.as_mut(){
-            if let Err(e)=sky.set_live(&self.device,&self.queue,Some((views,(1./pre) as f32)),Some(&request.look),Some(&irradiance),meter,tint,stops){eprintln!("[PONLAI] live sky: {e}");}
+            if let Err(e)=sky.set_live(&self.device,Some((views,(1./pre) as f32)),Some(&request.look),tint){eprintln!("[PONLAI] live sky: {e}");}
         }
         // The clouds (and the sea's haze) are captured, not live: capture them again for this light.
         let sea_haze=self.ocean.is_some()&&self.ocean_settings.tidewater.ponlai_haze;
@@ -365,7 +343,7 @@ impl crate::renderer::Renderer {
         let capture=(||->Result<_,String>{
             let (mut input,weather,_)=self.ponlai_inputs(&key)?;
             input.eye=bsp_shadow::engine_metres(ground)?.transform_point3(self.ponlai_selection.anchor.unwrap_or(camera.position));
-            input.assemble(&weather,true)
+            input.assemble(&weather)
         })();
         let cycles=u32::from(self.blue_water_environment.ponlai_motion_cycles);
         let result=capture.and_then(|request|self.ponlai_host.as_mut().ok_or("missing Ponlai host")?.refresh_live(request,cycles,seconds));

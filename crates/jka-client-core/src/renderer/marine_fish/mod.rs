@@ -1,7 +1,7 @@
 //! Authored reef fish and marine wildlife, with persistent BSP water habitats.
 use glam::{Mat4, Quat, Vec3};
 use std::sync::{Arc, mpsc};
-use crate::ocean::{OCEAN_UNITS_PER_METER as U, OceanSurface, upstream_coast::{BedProgress, Source}};
+use crate::ocean::{OCEAN_UNITS_PER_METER as U, OceanSurface, coast_bed::{BedProgress, Source}};
 use super::ninja_blood::submerged_ink::InkClouds;
 use population::{DRIFT, Habitat, HabitatKey, MAX_FISH, Population};
 

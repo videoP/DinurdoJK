@@ -35,17 +35,6 @@ class SharedSources(unittest.TestCase):
             (shared/'b.slang').write_bytes(b'#include "../outside.slang"\n')
             with self.assertRaises(ValueError): expand(p)
 
-    def test_water_candidate_aliases(self):
-        # This is a source fact for the offline snapshots, not a new runtime key policy.
-        folder = ROOT / 'water/composed'
-        for kind in ('adaptive', 'fast'):
-            for ssr in (0,1):
-                a = expand(folder / f'native_{kind}_lights0_ssr{ssr}.slang')
-                b = expand(folder / f'native_{kind}_lights1_ssr{ssr}.slang')
-                self.assertEqual(a,b)
-            self.assertNotEqual(expand(folder / f'native_{kind}_lights0_ssr0.slang'),
-                                expand(folder / f'native_{kind}_lights0_ssr1.slang'))
-
     def test_migration_inventory_if_present(self):
         # Baseline is a migration artifact, not a restriction on future shader edits.
         override = os.environ.get('DJK_SLANG_MIGRATION_BASELINE')

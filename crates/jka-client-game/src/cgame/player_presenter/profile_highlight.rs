@@ -9,7 +9,7 @@ use jka_assets::body_shape::procedural::BodyArea;
 pub(super) struct ProfileHighlight {
     areas: Vec<BodyArea>,
     /// By mesh key, which names the body it was shaped for.
-    meshes: HashMap<Arc<str>, LabelledMesh>,
+    meshes: HashMap<crate::renderer::MeshKey, LabelledMesh>,
 }
 
 struct LabelledMesh {
@@ -61,7 +61,7 @@ impl PlayerPresenter {
             if meshes.len() >= MAX_MESHES {
                 meshes.clear();
             }
-            meshes.insert(Arc::clone(key), LabelledMesh { labels, indices: None });
+            meshes.insert(key.clone(), LabelledMesh { labels, indices: None });
         }
         let Some(known) = meshes.get_mut(key) else { return };
         let labels = &known.labels;

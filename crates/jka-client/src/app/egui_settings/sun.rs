@@ -27,6 +27,8 @@ impl App {
             v.fast_sky != d.fast_sky,
             v.sky_fractal_override != d.sky_fractal_override,
             v.aurora != d.aurora,
+            v.ocean_settings.sea_haze != d.ocean_settings.sea_haze,
+            v.ocean_settings.tidewater.ponlai_haze != d.ocean_settings.tidewater.ponlai_haze,
             s.moon_custom != e.moon_custom,
             differs(s.moon_phase, e.moon_phase),
             s.moon_intensity_custom != e.moon_intensity_custom,
@@ -38,7 +40,7 @@ impl App {
             differs(s.moon_size, e.moon_size),
             s.ponlai_weather != e.ponlai_weather,
             s.ponlai_day_fog != e.ponlai_day_fog,
-            s.ponlai_sea_fog != e.ponlai_sea_fog,
+            s.rolling_fog != e.rolling_fog,
         ];
         for w in crate::blue_water_environment::PONLAI_DECKED {
             flags.extend([
@@ -51,12 +53,12 @@ impl App {
                 differs(s.ponlai_tune.width_scale[w], e.ponlai_tune.width_scale[w]),
             ]);
         }
-        if v.sun_override || v.sky_sun_custom {
-            flags.extend([
-                differs(v.sun_yaw, d.sun_yaw),
-                differs(v.sun_pitch, d.sun_pitch),
-                v.sun_color != d.sun_color,
-            ]);
+        // Closed padlocks show the map's values, whatever is stored.
+        if v.sky_sun_custom {
+            flags.extend([differs(v.sun_yaw, d.sun_yaw), differs(v.sun_pitch, d.sun_pitch)]);
+        }
+        if v.relight_sun_color_mode == 2 {
+            flags.push(v.sun_color != d.sun_color);
         }
         flags.into_iter().filter(|changed| *changed).count()
     }
@@ -75,6 +77,10 @@ impl App {
         reset_sky_look(v, authored);
 
         if reset_fastsky { let _ = self.set_console_cvar("r_fastsky", "0"); }
+        self.edit_shared_ocean(|o| {
+            o.sea_haze = d.ocean_settings.sea_haze;
+            o.tidewater.ponlai_haze = d.ocean_settings.tidewater.ponlai_haze;
+        });
         self.sky_time_scale = 0.0;
         self.sky_time_play_pending = 0.0;
         self.relight_clock_effective = None;
@@ -113,7 +119,7 @@ pub(in crate::app) fn reset_sky_look(v: &mut VideoSettings, authored: Option<(f3
         s.moon_size = e.moon_size;
         s.ponlai_weather = e.ponlai_weather;
         s.ponlai_day_fog = e.ponlai_day_fog;
-        s.ponlai_sea_fog = e.ponlai_sea_fog;
+        s.rolling_fog = e.rolling_fog;
         s.ponlai_tune.haze = e.ponlai_tune.haze;
         s.ponlai_tune.sigma_red = e.ponlai_tune.sigma_red;
         s.ponlai_tune.sigma_blue = e.ponlai_tune.sigma_blue;

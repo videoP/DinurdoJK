@@ -317,8 +317,6 @@ pub enum Reset {
     Environment(usize),
     /// A client-side visual-physics field on Video -> Physics.
     Physics(u8),
-    /// A global ocean setting, indexed by `OceanField`.
-    Ocean(u8),
 }
 
 /// Read-only preview metadata for one settings row affected by a hovered

@@ -1109,6 +1109,21 @@ pub(in crate::renderer) fn material_specialization_eligible(key: &PipelineKey) -
     key.class != DrawClass::Sky && key.additive_fusion_count < 2 && *key != ocean_pipeline_key()
 }
 
+/// Identity of the program a stage draws with under the default settings
+/// (`r_fragmentShaderMode 5`, no PBR or dynamic features). Stages with different
+/// identities cannot share one draw. For the `--validate-map` audit.
+pub fn audit_world_program(batch: &DrawBatch) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let key = batch.pipeline;
+    let fragment = material_specialization_eligible(&key).then(|| {
+        MaterialFragmentKey::from_uniform(&material_uniform(batch, false))
+            .for_variant(WorldShaderVariantKey::default(), key.class != DrawClass::Opaque)
+    });
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    (key, fragment).hash(&mut hasher);
+    hasher.finish()
+}
+
 pub(in crate::renderer) fn material_specialization_jobs<'a, B: super::types::WorldStage + 'a>(
     batches: impl Iterator<Item = &'a B>,
 ) -> Vec<(PipelineKey, MaterialFragmentKey)> {

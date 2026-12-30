@@ -328,8 +328,6 @@ pub(in crate::renderer) fn pvs_footprints<'a>(
     footprints
 }
 
-type BlueWaterJob = crate::renderer::environment::water::BlueWaterJob;
-
 /// Pools for a world in play that was uploaded without them.
 pub(in crate::renderer) enum LiveOcean {
     Wanted(Arc<PreparedMap>),
@@ -337,7 +335,6 @@ pub(in crate::renderer) enum LiveOcean {
         map: Arc<PreparedMap>,
         stage: Arc<AtomicU32>,
         result: mpsc::Receiver<Result<Box<Built>, String>>,
-        blue_water: Option<BlueWaterJob>,
     },
 }
 
@@ -565,7 +562,6 @@ impl Renderer {
         match world.ocean_live.take()? {
             LiveOcean::Wanted(map) => {
                 let target = Target::new(world, self.base.clone(), self.detail_texture_game.clone());
-                let blue_water = if target.pools { self.start_blue_water_for(&map) } else { None };
                 let stage = Arc::new(AtomicU32::new(0));
                 let (tx, result) = mpsc::channel();
                 let (worker_map, worker_stage) = (Arc::clone(&map), Arc::clone(&stage));
@@ -583,24 +579,24 @@ impl Renderer {
                     let _ = tx.send(built.map(Box::new));
                 });
                 if let Err(error) = spawned { return Some((map.map_hash, Err(error.to_string()))); }
-                self.world.as_mut()?.ocean_live = Some(LiveOcean::Building { map, stage, result, blue_water });
+                self.world.as_mut()?.ocean_live = Some(LiveOcean::Building { map, stage, result });
                 None
             }
-            LiveOcean::Building { map, stage, result, blue_water } => {
+            LiveOcean::Building { map, stage, result } => {
                 let built = match result.try_recv() {
                     Err(mpsc::TryRecvError::Empty) => {
-                        world.ocean_live = Some(LiveOcean::Building { map, stage, result, blue_water });
+                        world.ocean_live = Some(LiveOcean::Building { map, stage, result });
                         return None;
                     }
                     Err(mpsc::TryRecvError::Disconnected) => Err("its worker stopped".to_owned()),
                     Ok(built) => built,
                 };
-                Some((map.map_hash, built.map(|built| self.install_live_ocean(&map, *built, blue_water))))
+                Some((map.map_hash, built.map(|built| self.install_live_ocean(&map, *built))))
             }
         }
     }
 
-    fn install_live_ocean(&mut self, map: &PreparedMap, built: Built, blue_water: Option<BlueWaterJob>) -> crate::runtime::OceanPrepared {
+    fn install_live_ocean(&mut self, map: &PreparedMap, built: Built) -> crate::runtime::OceanPrepared {
         let started = Instant::now();
         let Built { coastal, pools } = built;
         let pools_built = pools.is_some();
@@ -615,7 +611,7 @@ impl Renderer {
             self.release_ocean_claimed_rivers();
             self.ocean_visibility.primed = false;
             self.ocean_hidden_time = 0.0;
-            self.ensure_ocean(blue_water);
+            self.ensure_ocean();
             self.request_ocean_pipelines();
             self.rebuild_planar_reflection_resources();
             self.rebuild_frame_plan();

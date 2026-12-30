@@ -597,7 +597,7 @@ impl DynamicModelRenderer {
             default_rmo,
             ao_debug: None,
             fallback_bind_group,
-            textures: HashMap::new(),
+            textures: Default::default(),
             vertex_buffer,
             index_buffer,
             vertex_capacity,
@@ -620,7 +620,7 @@ impl DynamicModelRenderer {
             blob_mesh_indices: Vec::new(),
             ground_marker_mesh_vertices: Vec::new(),
             ground_marker_mesh_indices: Vec::new(),
-            ghoul2_meshes: HashMap::new(),
+            ghoul2_meshes: Default::default(),
             ghoul2_prepare_serial: 0,
             deform_seconds: 0.0,
             skin_bone_buffer,
@@ -675,17 +675,19 @@ impl DynamicModelRenderer {
             scratch_indices: Vec::new(),
             scratch_bones: Vec::new(),
             scratch_draw_data: Vec::new(),
-            scratch_bone_offsets: HashMap::new(),
+            scratch_bone_offsets: Default::default(),
             scratch_skin_pending: Vec::new(),
+            scratch_skin_uniforms: Vec::new(),
             scratch_batch_counts: HashMap::new(),
-            scratch_group_lookup: HashMap::new(),
+            scratch_group_lookup: Default::default(),
             scratch_frame_groups: Vec::new(),
             scratch_group_sort: Vec::new(),
             scratch_group_order: Vec::new(),
             rt_skinning: None,
             cloth_gpu: Default::default(),
             rt_prepared: false,
-            frame_texture_keys: HashMap::new(),
+            texture_keys: Default::default(),
+            rebuild_texture_keys: false,
             fish_picmip: 0,
             image_cache,
         }
@@ -809,7 +811,7 @@ impl DynamicModelRenderer {
         separate_wireframe_classes: bool,
         excluded_entity: Option<u16>,
         mode: Ghoul2BatchMode,
-        lookup: &mut HashMap<(u64, u32), usize>,
+        lookup: &mut super::texture_keys::FastMap<(u64, u32), usize>,
         groups: &mut Vec<super::prepare::Ghoul2FrameGroup>,
         group_sort: &mut Vec<usize>,
         order: &mut Vec<usize>,
@@ -925,7 +927,7 @@ impl DynamicModelRenderer {
                         .then_with(|| a.texture_binding_id.cmp(&b.texture_binding_id))
                         .then_with(|| a.texture_key.as_deref().cmp(&b.texture_key.as_deref()))
                         .then_with(|| a.batch_hash.cmp(&b.batch_hash))
-                        .then_with(|| a.mesh_key.as_ref().cmp(b.mesh_key.as_ref()))
+                        .then_with(|| a.mesh_key.cmp(&*b.mesh_key))
                         .then_with(|| if prepare_authored_glow {
                             a.authored_glow.cmp(&b.authored_glow)
                         } else { std::cmp::Ordering::Equal })
@@ -1093,12 +1095,24 @@ impl DynamicModelRenderer {
         texture: Option<&Arc<TextureData>>,
         normal_map: Option<&Arc<TextureData>>,
         rmo_map: Option<&Arc<TextureData>>,
-    ) -> Option<Arc<str>> {
+    ) -> Option<super::slots::SlotKey> {
+        self.ensure_texture_binding(brightness, device, queue, texture, normal_map, rmo_map).map(|(key, _)| key)
+    }
+
+    /// `ensure_texture`, with the record's `binding_id`.
+    pub(in crate::renderer) fn ensure_texture_binding(
+        &mut self,
+        brightness: &mut crate::renderer::brightness::BakedBrightness,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        texture: Option<&Arc<TextureData>>,
+        normal_map: Option<&Arc<TextureData>>,
+        rmo_map: Option<&Arc<TextureData>>,
+    ) -> Option<(super::slots::SlotKey, u64)> {
         let texture = texture?;
-        let pointer = |map: Option<&Arc<TextureData>>| map.map_or(0, |map| Arc::as_ptr(map) as usize);
-        let pointer_key = [pointer(Some(texture)), pointer(normal_map), pointer(rmo_map)];
-        if let Some(key) = self.frame_texture_keys.get(&pointer_key) {
-            return Some(Arc::clone(key));
+        let maps = [Some(texture), normal_map, rmo_map];
+        if let Some(found) = self.texture_keys.get(maps) {
+            return Some(found);
         }
 
         let mut key = Self::texture_identity(texture);
@@ -1109,66 +1123,73 @@ impl DynamicModelRenderer {
             }
         }
         let key: Arc<str> = Arc::from(key);
-        if let Entry::Vacant(entry) = self.textures.entry(Arc::clone(&key)) {
-            let binding_id = self.next_texture_binding_id;
-            self.next_texture_binding_id += 1;
-            // The fishing fish share the reef fish's `textures/` maps, so they follow `r_picmip` too.
-            let picmip = if texture.label.starts_with(FISH_TEXTURES) { self.fish_picmip } else { 0 };
-            let image = if brightness.overrides_output() { crate::renderer::textures::upload_texture_picmip(device, queue, texture, picmip) }
-                else { crate::renderer::textures::upload_cached_texture_picmip(&self.image_cache, texture, picmip) };
-            brightness.register(&image._texture);
-            // Deliberately not registered with baked brightness: a normal map is
-            // data, not colour, and `register` already skips non-sRGB textures.
-            let normal_image = normal_map.map(|normal| crate::renderer::textures::upload_cached_texture_picmip(&self.image_cache, normal, picmip));
-            let rmo_image = rmo_map.map(|rmo| crate::renderer::textures::upload_cached_texture_picmip(&self.image_cache, rmo, picmip));
-            let sampler = if texture.clamp {
-                &self.clamp_sampler
-            } else {
-                &self.repeat_sampler
-            };
-            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some(&format!("JKA dynamic model texture {}", texture.label)),
-                layout: &self.texture_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(&image.view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::Sampler(sampler),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: self.entity_lighting_buffer.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: wgpu::BindingResource::TextureView(
-                            normal_image
-                                .as_ref()
-                                .map_or(&self.flat_normal.view, |normal| &normal.view),
-                        ),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 4,
-                        resource: wgpu::BindingResource::TextureView(
-                            &rmo_image.as_ref().unwrap_or(&self.default_rmo).view,
-                        ),
-                    },
-                ],
-            });
-            entry.insert(DynamicGpuTexture {
-                binding_id,
-                _image: image,
-                _normal_image: normal_image,
-                rmo_image,
-                bind_group,
-            });
-        }
-        self.frame_texture_keys
-            .insert(pointer_key, Arc::clone(&key));
-        Some(key)
+        let resident = self.textures.find(&key).and_then(|key| {
+            let binding_id = self.textures.get(&key)?.binding_id;
+            Some((key, binding_id))
+        });
+        let (key, binding_id) = match resident {
+            Some(found) => found,
+            None => {
+                let binding_id = self.next_texture_binding_id;
+                self.next_texture_binding_id += 1;
+                // The fishing fish share the reef fish's `textures/` maps, so they follow `r_picmip` too.
+                let picmip = if texture.label.starts_with(FISH_TEXTURES) { self.fish_picmip } else { 0 };
+                let image = if brightness.overrides_output() { crate::renderer::textures::upload_texture_picmip(device, queue, texture, picmip) }
+                    else { crate::renderer::textures::upload_cached_texture_picmip(&self.image_cache, texture, picmip) };
+                brightness.register(&image._texture);
+                // Deliberately not registered with baked brightness: a normal map is
+                // data, not colour, and `register` already skips non-sRGB textures.
+                let normal_image = normal_map.map(|normal| crate::renderer::textures::upload_cached_texture_picmip(&self.image_cache, normal, picmip));
+                let rmo_image = rmo_map.map(|rmo| crate::renderer::textures::upload_cached_texture_picmip(&self.image_cache, rmo, picmip));
+                let sampler = if texture.clamp {
+                    &self.clamp_sampler
+                } else {
+                    &self.repeat_sampler
+                };
+                let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some(&format!("JKA dynamic model texture {}", texture.label)),
+                    layout: &self.texture_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::TextureView(&image.view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::Sampler(sampler),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: self.entity_lighting_buffer.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: wgpu::BindingResource::TextureView(
+                                normal_image
+                                    .as_ref()
+                                    .map_or(&self.flat_normal.view, |normal| &normal.view),
+                            ),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 4,
+                            resource: wgpu::BindingResource::TextureView(
+                                &rmo_image.as_ref().unwrap_or(&self.default_rmo).view,
+                            ),
+                        },
+                    ],
+                });
+                let key = self.textures.insert(key, DynamicGpuTexture {
+                    binding_id,
+                    _image: image,
+                    _normal_image: normal_image,
+                    rmo_image,
+                    bind_group,
+                });
+                (key, binding_id)
+            }
+        };
+        self.texture_keys.insert(maps, key.clone(), binding_id);
+        Some((key, binding_id))
     }
 
     /// At map install: drop the fish images made with another `r_picmip`.
@@ -1176,7 +1197,7 @@ impl DynamicModelRenderer {
         if self.fish_picmip == picmip { return; }
         self.fish_picmip = picmip;
         self.textures.retain(|key, _| !key.starts_with(FISH_TEXTURES));
-        self.frame_texture_keys.clear();
+        self.texture_keys.clear();
     }
 
     /// Rebind only on map installation/removal. Reuse model albedo/normal GPU
@@ -1428,7 +1449,7 @@ impl DynamicModelRenderer {
     /// True when this frame's prepared entities include any depth-writing
     /// geometry, i.e. something the Entity map shadow pass would draw.
     pub(in crate::renderer) fn shadow_skin_sphere(&self, skin:&crate::renderer::Ghoul2GpuSkinning)->Option<(Vec3,f32)> {
-        let mesh=self.ghoul2_meshes.get(&skin.mesh_key)?;
+        let mesh=self.ghoul2_meshes.get_mesh(&skin.mesh_key)?;
         // Frobenius norms bound arbitrary rotations/scales. Convex blend weights
         // cannot exceed the largest individual bone bound.
         let norm=|a:[f32;3],b:[f32;3],c:[f32;3]|(Vec3::from_array(a).length_squared()+Vec3::from_array(b).length_squared()+Vec3::from_array(c).length_squared()).sqrt();

@@ -67,6 +67,9 @@ pub(in crate::renderer) struct LightmapCache {
     adaptive_sun: Vec<std::sync::Arc<[u32]>>,
     adaptive_local: Vec<std::sync::Arc<[u32]>>,
     adaptive_local_resident: bool,
+    /// Set before `compose`: only sky inputs changed, so Live's separate lamp
+    /// pages are still current. Consumed by the next `compose`.
+    keep_lamp_pages: bool,
     adaptive_sun_resident: bool,
     adaptive_uploaded: Option<(u64,bool,bool)>,
     adaptive_images: Vec<Option<GpuImage>>,
@@ -384,7 +387,8 @@ impl LightmapCache {
             state.generation = u64::MAX;
         }
     }
-    /// Per-page static sun shadow (R) and baked sky overlay gain (G/B/A).
+    /// Per-page static sun shadow (R) and baked sky overlay gain (G/B/A). Baked relighting has no
+    /// overlay gain (it is 1); its A is the map grade's slope for the fine lamp tiles.
     pub(in crate::renderer) fn sun_aux(&self) -> &[GpuImage] {
         &self.sun_aux
     }
@@ -401,6 +405,10 @@ impl LightmapCache {
     pub(in crate::renderer) fn adaptive_local_active(&self)->bool {
         self.active && self.signal==0 && self.adaptive_local_resident
     }
+    /// The composed pages hold the map grade's slope for the fine lamp tiles.
+    pub(in crate::renderer) fn graded_lamp_detail_active(&self) -> bool {
+        self.adaptive_local_active() && self.composition.as_ref().is_some_and(|c| c.map_grade.is_some())
+    }
     pub(in crate::renderer) fn realtime_sky_diffuse_active(&self) -> bool {
         self.active && self.signal == 0 && !self.sun_aux.is_empty()
             && self.composition.as_ref().is_some_and(|c| c.authored_ambient[3] < -0.5
@@ -408,7 +416,7 @@ impl LightmapCache {
     }
     pub(in crate::renderer) fn sky_overlay_active(&self) -> bool {
         self.active && self.signal == 0 && !self.sun_aux.is_empty()
-            && self.composition.as_ref().is_some_and(|c| c.authored_ambient[3] >= 0.0
+            && self.composition.as_ref().is_some_and(|c| c.authored_ambient[3].abs() < 0.5
                 && c.sky.is_some_and(|s| s.0 > 0.0))
     }
     pub(in crate::renderer) fn static_csm_active(&self) -> bool {
@@ -671,6 +679,7 @@ impl LightmapCache {
             adaptive_sun: Vec::new(),
             adaptive_local: Vec::new(),
             adaptive_local_resident: false,
+            keep_lamp_pages: false,
             adaptive_sun_resident: false,
             adaptive_uploaded: None,
             adaptive_images: Vec::new(),
@@ -829,6 +838,11 @@ impl LightmapCache {
         colors: &[[f32; 4]],
         sky: Option<SkyInputs<'_>>,
     ) {
+        // Live's page holds only the lamps, which may be denser than its sky
+        // receivers. The sky then keeps its own page size in `sun_aux`.
+        let live_lamps = signal == 0 && !local_flux.is_empty()
+            && composition.is_some_and(|c| c.authored_ambient[3] < -0.5);
+        let keep_lamp_pages = std::mem::take(&mut self.keep_lamp_pages);
         let mut sizes: Vec<_> = if composition.is_some() {
             // The sun and sky shaders address their receiver images in output
             // pixels, so match those dimensions exactly when active. Local
@@ -838,7 +852,9 @@ impl LightmapCache {
             self.original.iter().take(self.bake_page_count).enumerate()
                 .map(|(index, original)| {
                     let authored = [original._texture.width(), original._texture.height()];
-                    if let Some(i) = flux.get(index).filter(|_| c.mode > 0.0) {
+                    if let Some(i) = local_flux.get(index).filter(|_| live_lamps) {
+                        [i._texture.width(), i._texture.height()]
+                    } else if let Some(i) = flux.get(index).filter(|_| c.mode > 0.0) {
                         [i._texture.width(), i._texture.height() / 2]
                     } else if let Some(i) = sky.as_ref().filter(|_| c.sky.is_some()).and_then(|s| s.normals.get(index)) {
                         [i._texture.width(), i._texture.height()]
@@ -856,29 +872,34 @@ impl LightmapCache {
         // BSP's sunlight removal, sky gain or tone controls to imported pages.
         sizes.extend(self.original[self.bake_page_count..].iter()
             .map(|i| [i._texture.width(), i._texture.height()]));
-        if self.corrected.len() != sizes.len() || self
+        let resized = self.corrected.len() != sizes.len() || self
             .corrected
             .iter()
             .zip(&sizes)
-            .any(|(i, s)| i._texture.width() != s[0] || i._texture.height() != s[1])
-        {
+            .any(|(i, s)| i._texture.width() != s[0] || i._texture.height() != s[1]);
+        if resized {
             self.corrected = corrected_images(device, &sizes[..self.bake_page_count]).into_iter()
                 .chain(self.original[self.bake_page_count..].iter().cloned()).collect();
         }
         let static_csm = composition.is_some_and(|c| c.static_csm);
         let sky_strength = composition.and_then(|c| c.sky).map_or(0.0, |(strength, _)| strength);
         let fine_enabled = signal==0 && composition.is_some_and(|c| c.mode==1.0);
-        let local_fine_enabled = signal==0 && composition.is_some_and(|c| c.authored_ambient[3]>0.5) && !local_flux.is_empty();
+        let local_fine_enabled = signal==0 && composition.is_some_and(|c| c.authored_ambient[3].abs()>0.5) && !local_flux.is_empty();
         let sun_detail = if fine_enabled { self.adaptive_sun.as_slice() } else { &[] };
         let local_detail = if local_fine_enabled { self.adaptive_local.as_slice() } else { &[] };
         let any_fine = sizes.iter().take(self.bake_page_count).enumerate().any(|(i,&s)|
             sun_detail.get(i).is_some_and(|p| super::lightmap_sun::adaptive_sun::valid(s,p)) ||
             local_detail.get(i).is_some_and(|p| super::lightmap_sun::adaptive_sun::valid_local(s,p)));
-        if !static_csm && sky_strength <= 0.0 {
+        let aux_sizes: Vec<[u32; 2]> = sizes[..self.bake_page_count].iter().enumerate().map(|(index, &size)| {
+            sky.as_ref().filter(|_| live_lamps).and_then(|s| s.normals.get(index))
+                .map_or(size, |i| [i._texture.width(), i._texture.height()])
+        }).collect();
+        let graded_baked = composition.is_some_and(|c| c.map_grade.is_some() && c.authored_ambient[3] > 0.5);
+        if !static_csm && sky_strength <= 0.0 && !graded_baked {
             self.sun_aux.clear();
-        } else if self.sun_aux.len() != self.bake_page_count || self.sun_aux.iter().zip(&sizes)
+        } else if self.sun_aux.len() != self.bake_page_count || self.sun_aux.iter().zip(&aux_sizes)
             .any(|(i,s)| i._texture.width()!=s[0] || i._texture.height()!=s[1]) {
-            self.sun_aux = sun_aux_images(device,&sizes[..self.bake_page_count]);
+            self.sun_aux = sun_aux_images(device,&aux_sizes);
         }
         let generation=composition.map(|c|(c.generation,fine_enabled,local_fine_enabled));
         if !any_fine {
@@ -993,6 +1014,14 @@ impl LightmapCache {
                 weather_light: composition.and_then(|c| c.weather_light).filter(|_| self.weather_light_share.get(index).is_some())
                     .map_or_else(WeatherLightInputs::default, |o| o.after_sun_removal(strength)),
             };
+            // Differently sized Live pages: the sky (-2), then the lamps (-3).
+            let split = live_lamps && sky.is_some() && aux_sizes[index] != sizes[index];
+            let stages: &[(f32, [u32; 2])] = if !split { &[(params.authored_ambient[3], sizes[index])] }
+                else if keep_lamp_pages && !resized { &[(-2.0, aux_sizes[index])] }
+                else { &[(-2.0, aux_sizes[index]), (-3.0, sizes[index])] };
+            for &(stage, extent) in stages {
+            let mut params = params;
+            params.authored_ambient[3] = stage;
             let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: None,
                 contents: bytemuck::bytes_of(&params),
@@ -1099,10 +1128,11 @@ impl LightmapCache {
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, &group, &[]);
             pass.dispatch_workgroups(
-                corrected._texture.width().div_ceil(8),
-                corrected._texture.height().div_ceil(8),
+                extent[0].div_ceil(8),
+                extent[1].div_ceil(8),
                 1,
             );
+            }
         }
         queue.submit([encoder.finish()]);
         // Globally unique even when a cache is discarded/recreated on the same map.
@@ -1355,7 +1385,7 @@ impl Renderer {
         let same_inputs = |c: &LightmapCache| {
             !desired || (c.strength == Some(strength.to_bits()) && c.signal == signal)
         };
-        // A change of only the sky light or the weather light rewrites the same composed
+        // A change of only the sky light, the weather light or the ambient rewrites the same composed
         // pages in place: no rebinding, pipeline change or TAA history reset.
         let mut sky_only = false;
         match world.baked_sun_cache.as_ref() {
@@ -1363,9 +1393,12 @@ impl Renderer {
             Some(c) if c.active && desired && same_inputs(c) => {
                 if let (Some(old), Some(new)) = (c.composition.as_ref(), composition.as_ref()) {
                     sky_only = Composition { sky: new.sky, sky_environment_key: new.sky_environment_key,
-                        weather_light: new.weather_light, map_grade: new.map_grade, ..old.clone() } == *new
+                        weather_light: new.weather_light, map_grade: new.map_grade,
+                        authored_ambient: new.authored_ambient, authored_minlight: new.authored_minlight, ..old.clone() } == *new
                         && old.sky.is_some() == new.sky.is_some() && old.weather_light.is_some() == new.weather_light.is_some()
-                        && (new.sky.is_some() || new.weather_light.is_some());
+                        && (new.sky.is_some() || new.weather_light.is_some())
+                        // Without sky light the grade decides whether `sun_aux` exists.
+                        && (new.sky.is_some() || old.map_grade.is_some() == new.map_grade.is_some());
                     let drift = sky_only && old.weather_light == new.weather_light && old.map_grade.map(|g| g.0[0]) == new.map_grade.map(|g| g.0[0]) && old.sky.map(|s| s.0) == new.sky.map(|s| s.0);
                     if drift && c.sky_composed_at.is_some_and(|t| t.elapsed().as_secs_f32() < 1.0) {
                         return;
@@ -1396,7 +1429,10 @@ impl Renderer {
             c.adaptive_sun = if sun_ready && self.sun_override && self.relighting_mode==1 {
                 world.static_sun.adaptive_sun.clone()
             } else {Vec::new()};
-            c.adaptive_local=if local_ready && cached_relight {world.static_sun.adaptive_local.clone()} else {Vec::new()};
+            c.adaptive_local=if local_ready && (cached_relight || realtime_sky) {world.static_sun.adaptive_local.clone()} else {Vec::new()};
+            // Graded lamps depend on the sky under them, so those do recompose.
+            c.keep_lamp_pages = sky_only && previous_map_grade.is_none()
+                && composition.as_ref().is_some_and(|c| c.map_grade.is_none());
             if composition.as_ref().is_some_and(|c| c.map_grade.is_some()) { c.map_grade.lut = self.ponlai_grade_lut_view.clone(); }
             c.weather_light_share = if composition.as_ref().is_some_and(|c| c.weather_light.is_some() || c.map_grade.is_some()) {
                 world.static_sun.weather_light.pages.clone()
@@ -1414,9 +1450,8 @@ impl Renderer {
                 composition.as_ref(),
                 signal,
                 &world.static_sun.flux,
-                // The full-resolution RGB lamp sum (layers R, G, B). Unit
-                // colours make the compositor's colour-weighted layer loop
-                // reproduce it exactly; per-light colours are already applied.
+                // The full-resolution RGB lamp sum, one layer: per-light
+                // colours are already applied, so its own colour is white.
                 // Reduced per-light layers remain for moving-shadow terms only.
                 if local_ready {
                     &world.static_sun.local_totals
@@ -1424,7 +1459,7 @@ impl Renderer {
                     &[]
                 },
                 if local_ready {
-                    &[[1.0, 0.0, 0.0, 1.0], [0.0, 1.0, 0.0, 1.0], [0.0, 0.0, 1.0, 1.0]][..]
+                    &[[1.0; 4]][..]
                 } else {
                     &[]
                 },

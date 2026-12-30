@@ -1,7 +1,7 @@
 //! World upload.
 use crate::material_flags::*;
 use crate::renderer::{
-    average_skybox_color, build_draw_compaction_groups, collect_planar_reflectors,
+    average_skybox_color, build_draw_compaction_groups, build_merge_test_groups, collect_planar_reflectors,
     collect_static_ao_render_facing, collect_static_ao_render_triangles, collect_static_ao_vertex_receivers, create_cull_debug_bind_group, create_fast_world_bind_group,
     build_world_animation, WorldAnimationFrame,
     create_local_shadow_resources, create_snow_shell_gpu, create_world_bind_group,
@@ -1834,6 +1834,7 @@ pub(in crate::renderer) fn build_world(
                 _authored_glow_fog_buffer: authored_glow_fog_buffer,
                 cull_index,
                 compact_group: None,
+                merge_test_group: None,
                 bounds_min,
                 bounds_max,
                 hmm_redirected: false,
@@ -2137,6 +2138,7 @@ pub(in crate::renderer) fn build_world(
     segments.lap("inline groups + models");
     let compact_groups =
         build_draw_compaction_groups(&mut cull_records, &mut coarse_batches, &mut full_batches);
+    let merge_test_groups = build_merge_test_groups(&mut coarse_batches, &mut full_batches);
     segments.lap("draw compaction groups");
     // Recipe batches are deliberately not compacted: a warm plan draws each
     // recipe as one real indexed draw. Their FULL fallback pieces keep FULL's
@@ -2270,7 +2272,12 @@ pub(in crate::renderer) fn build_world(
     });
     let compact_indirect = vec![
         DrawIndexedIndirectArgs::zeroed();
-        usize::try_from(compact_draw_capacity.max(1)).unwrap_or(1)
+        usize::try_from(
+            compact_draw_capacity
+                .max(merge_test_groups.iter().map(|group| group.max_count).sum())
+                .max(1),
+        )
+        .unwrap_or(1)
     ];
     let compact_indirect_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("JKA compacted indirect draw arguments"),
@@ -2850,6 +2857,7 @@ pub(in crate::renderer) fn build_world(
             active_cull_count: 0,
             active_selection_key: None,
             compact_groups,
+            merge_test_groups,
             light_buffer,
             _cluster_buffer: cluster_buffer,
             legacy_dlight_surface_id_buffer,

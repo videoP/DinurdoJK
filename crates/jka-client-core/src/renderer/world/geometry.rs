@@ -1,6 +1,6 @@
 //! World geometry.
 use crate::renderer::{
-    scene, DrawBatch, DrawClass, GpuCullRecord, GpuVertex, InlineModelInstance, WorldBatch,
+    audit_world_program, scene, DrawBatch, DrawClass, GpuCullRecord, GpuVertex, InlineModelInstance, WorldBatch,
     WorldBatchSet, WorldDrawGroup,
 };
 
@@ -124,6 +124,75 @@ pub(in crate::renderer) fn make_cull_record(
 
 pub(in crate::renderer) fn same_draw_state(a: &DrawBatch, b: &DrawBatch) -> bool {
     scene::draw_batches_share_state(a, b)
+}
+
+/// r_mergeTest: the groups bindless textures could merge at best. Opaque draws
+/// with one world program and fog share a group whatever their textures and
+/// material settings, and render with the representative's. The picture is
+/// wrong; the draw count is what bindless could reach. Cutouts keep the normal
+/// rule. Only the CPU compaction path reads these.
+pub(in crate::renderer) fn build_merge_test_groups(
+    coarse_batches: &mut [WorldBatch],
+    full_batches: &mut [WorldBatch],
+) -> Vec<WorldDrawGroup> {
+    let mut groups = Vec::new();
+    let mut output_base = 0_u32;
+    for (set, batches) in [
+        (WorldBatchSet::Coarse, coarse_batches),
+        (WorldBatchSet::Full, full_batches),
+    ] {
+        let mut by_key = std::collections::HashMap::<_, Vec<usize>>::new();
+        let mut candidates = Vec::<Vec<usize>>::new();
+        for batch in batches.iter_mut() {
+            batch.merge_test_group = None;
+        }
+        for (batch_index, batch) in batches.iter().enumerate() {
+            let source = &batch.source;
+            if !matches!(source.pipeline.class, DrawClass::Opaque | DrawClass::Mask)
+                || batch.lava_owned
+                || batch.slime_owned
+                || source.planar_reflection
+                || source.planar_environment_candidate
+            {
+                continue;
+            }
+            let cutout = source.pipeline.class == DrawClass::Mask;
+            let key = (
+                source.pipeline,
+                audit_world_program(source),
+                [source.force_sight_only, source.foliage_wind, source.acid_slime,
+                    source.thermal_lava, source.seabed, source.weather_ground_overlay],
+                source.fog.map(f32::to_bits),
+                [source.legacy_fog_pass, source.fog_is_global, source.blend_local_fog_in_stage,
+                    source.global_fog_post_eligible, source.legacy_additive_only],
+                cutout.then_some((source.texture, source.lightmap)),
+            );
+            let similar = by_key.entry(key).or_default();
+            if let Some(&group) = similar.iter().find(|&&group|
+                !cutout || same_draw_state(&batches[candidates[group][0]].source, source))
+            {
+                candidates[group].push(batch_index);
+            } else {
+                similar.push(candidates.len());
+                candidates.push(vec![batch_index]);
+            }
+        }
+        for members in candidates.into_iter().filter(|members| members.len() >= 2) {
+            let group_index = u32::try_from(groups.len()).unwrap_or(u32::MAX);
+            let max_count = u32::try_from(members.len()).unwrap_or(u32::MAX);
+            for &index in &members {
+                batches[index].merge_test_group = Some(group_index);
+            }
+            groups.push(WorldDrawGroup {
+                representative_set: set,
+                representative_index: members[0],
+                output_base,
+                max_count,
+            });
+            output_base = output_base.saturating_add(max_count);
+        }
+    }
+    groups
 }
 
 pub(in crate::renderer) fn build_draw_compaction_groups(

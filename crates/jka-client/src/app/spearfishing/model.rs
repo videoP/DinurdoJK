@@ -1,7 +1,7 @@
 //! The spear gun as drawn: rigid parts of one MD3, placed by the tags of an animated `_hand.md3` like a stock
 //! view weapon. `import_speargun.py` writes the files.
 use crate::{app::fishing::tackle_surface,materials::{self,TextureData},scene};
-use crate::renderer::{DynamicModelSurface,Ghoul2GpuBone,Ghoul2GpuSkinning,Ghoul2GpuVertex,ModelGeometrySource,SourceMaterialParams};
+use crate::renderer::{DynamicModelSurface,Ghoul2GpuBone,Ghoul2GpuSkinning,Ghoul2GpuVertex,MeshKey,ModelGeometrySource,SourceMaterialParams};
 use glam::{Mat3,Quat,Vec3};
 use jka_assets::{md3,pk3::AssetSearchPath};
 use std::{path::Path,sync::Arc};
@@ -31,7 +31,7 @@ impl Pose{
 }
 #[derive(Clone,Copy,PartialEq,Eq)]
 enum Part{Gun,Slide,Spear}
-struct Piece{part:Part,key:Arc<str>,vertices:Arc<Vec<Ghoul2GpuVertex>>,indices:Arc<Vec<u32>>,texture:Arc<TextureData>,material:Option<SourceMaterialParams>}
+struct Piece{part:Part,key:MeshKey,vertices:Arc<Vec<Ghoul2GpuVertex>>,indices:Arc<Vec<u32>>,texture:Arc<TextureData>,material:Option<SourceMaterialParams>}
 pub(super) struct Model{pieces:Vec<Piece>,hand:md3::Model,bones:Arc<Vec<Ghoul2GpuBone>>,
     /// Loaded with its normal, roughness and metalness maps (`r_pbr`).
     pub(super) pbr:bool}
@@ -77,7 +77,7 @@ impl Model{
                 weight_count:1,jiggle_region:u32::MAX,jiggle_weight:0.0,jiggle_slope:0}).collect();
             // MD3 winds its triangles the other way.
             let indices=s.indices.chunks_exact(3).flat_map(|t|[t[0],t[2],t[1]]).collect();
-            Ok(Piece{part,key:format!("{ROOT}speargun.md3#{}",s.name).into(),vertices:Arc::new(vertices),indices:Arc::new(indices),
+            Ok(Piece{part,key:MeshKey::new(format!("{ROOT}speargun.md3#{}",s.name)),vertices:Arc::new(vertices),indices:Arc::new(indices),
                 texture:Arc::new(texture(&mut vfs,&s.shader,true)?),material:if pbr{Some(pack_metal_rough(&mut vfs,&s.shader)?)}else{None}})
         }).collect::<Result<Vec<_>,String>>()?;
         let bones=Arc::new(vec![Ghoul2GpuBone{row0:[1.0,0.0,0.0,0.0],row1:[0.0,1.0,0.0,0.0],row2:[0.0,0.0,1.0,0.0]}]);
@@ -97,7 +97,7 @@ impl Model{
             draw.lighting_origin=Some(light.to_array());
             draw.geometry_source=ModelGeometrySource::Md3;
             draw.texture=Some(Arc::clone(&piece.texture));
-            draw.ghoul2_gpu=Some(Ghoul2GpuSkinning{capsule_proxy:None,skin_gore:None,speed_smear:None,view_model,foliage_wind:false,mesh_key:Arc::clone(&piece.key),
+            draw.ghoul2_gpu=Some(Ghoul2GpuSkinning{capsule_proxy:None,skin_gore:None,speed_smear:None,view_model,foliage_wind:false,mesh_key:piece.key.clone(),
                 vertices:Arc::clone(&piece.vertices),indices:Arc::clone(&piece.indices),bones:Arc::clone(&self.bones),heat_bone:0,
                 axis:(pose.basis*(1.0/SCALE)).to_cols_array_2d(),origin:pose.origin.to_array(),color:[1.0;4],
                 uv_xform:[1.0,1.0,0.0,0.0],uv_cross:[0.0;4],specular:None,deform:Default::default(),env_map:false,

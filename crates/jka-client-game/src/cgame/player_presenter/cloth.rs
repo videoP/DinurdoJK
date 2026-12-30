@@ -51,7 +51,7 @@ impl PlayerPresenter {
             }))
         });
         self.cloth_remeshes
-            .insert(Arc::clone(&gpu_mesh.base_key), built.clone());
+            .insert(gpu_mesh.base_key.clone(), built.clone());
         built
     }
 
@@ -406,7 +406,7 @@ impl PlayerPresenter {
                         indices: Arc::clone(
                             remesh.as_ref().map_or(&gpu_mesh.cpu_indices, |r| &r.indices),
                         ),
-                        key: Arc::clone(remesh.as_ref().map_or(&gpu_mesh.base_key, |r| &r.key)),
+                        key: Arc::clone(remesh.as_ref().map_or(gpu_mesh.base_key.name(), |r| &r.key)),
                     },
                 )
             })

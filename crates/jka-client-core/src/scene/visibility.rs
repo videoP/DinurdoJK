@@ -587,11 +587,33 @@ where
     }
 }
 
+/// Audit probe: makes a stage equal to any other that differs only in which
+/// textures and lightmap page it binds. Which slots are filled still counts.
+fn ignore_textures(batch: &mut DrawBatch) {
+    for slot in [
+        &mut batch.texture,
+        &mut batch.legacy_srgb_overlay,
+        &mut batch.normal_texture,
+        &mut batch.roughness_texture,
+        &mut batch.height_texture,
+        &mut batch.metallic_texture,
+        &mut batch.specular_texture,
+        &mut batch.emissive_texture,
+        &mut batch.lightmap,
+    ] {
+        *slot = slot.map(|_| 0);
+    }
+    for companion in &mut batch.additive_companions {
+        ignore_textures(companion);
+    }
+}
+
 /// Offline AUTO 4 audit for `--validate-map`. For every camera cluster it
 /// compares MINIMAL, FULL, the current AUTO 4 recipe and the ideal recipe
 /// (exact PVS-visible FULL pieces rebatched purely by draw-state class), and
 /// attributes every AUTO 4 draw above the ideal to the rule that caused it.
-pub fn auto4_audit_lines(map: &PreparedMap) -> Vec<String> {
+/// `world_program` is the renderer's identity for the program a stage draws with.
+pub fn auto4_audit_lines(map: &PreparedMap, world_program: impl Fn(&DrawBatch) -> u64) -> Vec<String> {
     let plan = &map.portal_draw_plan;
     let cluster_count = plan.plan_by_cluster.len();
     if cluster_count == 0 {
@@ -647,6 +669,39 @@ pub fn auto4_audit_lines(map: &PreparedMap) -> Vec<String> {
                 })
         })
         .collect::<Vec<_>>();
+    // Merge ceilings if textures came from an array. "textures only": every other
+    // material setting still has to match. "same program": settings come from a
+    // per-material table, and one draw still runs one shader program.
+    let mut reps_textures = Vec::<DrawBatch>::new();
+    let full_textures = map
+        .pvs_batches
+        .iter()
+        .map(|b| {
+            let mut probe = b.clone();
+            ignore_textures(&mut probe);
+            classify(&probe, &mut reps_textures)
+        })
+        .collect::<Vec<_>>();
+    let mut programs = Vec::new();
+    let full_program = map
+        .pvs_batches
+        .iter()
+        .map(|b| {
+            let id = (
+                world_program(b),
+                b.force_sight_only,
+                b.foliage_wind,
+                b.acid_slime,
+                b.thermal_lava,
+                b.seabed,
+                b.weather_ground_overlay,
+            );
+            programs.iter().position(|p| *p == id).unwrap_or_else(|| {
+                programs.push(id);
+                programs.len() - 1
+            })
+        })
+        .collect::<Vec<_>>();
 
     #[derive(Default, Clone, Copy)]
     struct Sum {
@@ -670,7 +725,9 @@ pub fn auto4_audit_lines(map: &PreparedMap) -> Vec<String> {
     let mut auto4_cold = Sum::default();
     let mut ideal = Sum::default();
     let mut ideal_nolm = 0u64;
-    let mut ideal_bindless = 0u64;
+    let mut ideal_bindless = Sum::default();
+    let mut textures_only = Sum::default();
+    let mut same_program = Sum::default();
     let (mut over_minimal, mut over_ideal) = (0u64, 0u64);
     // Ideal recipe memory: unique (class, visible FULL piece set) pairs that
     // are not "everything in this class", and how many are one contiguous run.
@@ -710,6 +767,8 @@ pub fn auto4_audit_lines(map: &PreparedMap) -> Vec<String> {
         let mut full_by_class = vec![Vec::<usize>::new(); class_count];
         let mut nolm = BTreeSet::<usize>::new();
         let mut bindless = BTreeSet::<usize>::new();
+        let mut textures = BTreeSet::<usize>::new();
+        let mut program = BTreeSet::<usize>::new();
         let (mut full_draws, mut full_tris) = (0u64, 0u64);
         for (index, batch) in map
             .pvs_batches
@@ -723,6 +782,8 @@ pub fn auto4_audit_lines(map: &PreparedMap) -> Vec<String> {
                 full_by_class[full_class[index]].push(index);
                 nolm.insert(full_class_nolm[index]);
                 bindless.insert(full_pipeline[index]);
+                textures.insert(full_textures[index]);
+                program.insert(full_program[index]);
             }
         }
         full.add(full_draws, full_tris);
@@ -730,7 +791,9 @@ pub fn auto4_audit_lines(map: &PreparedMap) -> Vec<String> {
         let ideal_draws = merge_classes + min_unmergeable;
         ideal.add(ideal_draws, full_tris);
         ideal_nolm += nolm.len() as u64 + min_unmergeable;
-        ideal_bindless += bindless.len() as u64 + min_unmergeable;
+        ideal_bindless.add(bindless.len() as u64 + min_unmergeable, 0);
+        textures_only.add(textures.len() as u64 + min_unmergeable, 0);
+        same_program.add(program.len() as u64 + min_unmergeable, 0);
         relaxed_by_cluster.push([
             nolm.len() as u64 + min_unmergeable,
             bindless.len() as u64 + min_unmergeable,
@@ -828,7 +891,19 @@ pub fn auto4_audit_lines(map: &PreparedMap) -> Vec<String> {
     lines.push(format!(
         "  IDEAL with lightmap texture-array avg {:.1} draws; with bindless materials avg {:.1} draws",
         ideal_nolm as f64 / n,
-        ideal_bindless as f64 / n,
+        ideal_bindless.draws as f64 / n,
+    ));
+    lines.push(format!(
+        "  MERGE CEILING draws avg/max: now {:.1}/{}, textures only {:.1}/{}, textures+settings (same program) {:.1}/{}, one general program {:.1}/{}; {} program(s)",
+        auto4_warm.draws as f64 / n,
+        auto4_warm.max_draws,
+        textures_only.draws as f64 / n,
+        textures_only.max_draws,
+        same_program.draws as f64 / n,
+        same_program.max_draws,
+        ideal_bindless.draws as f64 / n,
+        ideal_bindless.max_draws,
+        programs.len(),
     ));
     lines.push(format!(
         "  AUTO 4 warm draws above MINIMAL avg {:.2}, above IDEAL avg {:.2} per cluster",

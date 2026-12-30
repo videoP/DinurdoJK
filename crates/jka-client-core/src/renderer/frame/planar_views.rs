@@ -132,7 +132,6 @@ impl Renderer {
                         1,
                         (u32::from(self.static_bsp_ao_enabled) | (u32::from(self.sky_fractal_override) << 1)
                             | (u32::from(self.sky_perf_probe) << 8)
-                            | self.ocean_sky_horizon_flag()
                             | self.overbright_sky_flag()),
                         self.classic_world_render_flags(),
                         0,
@@ -188,6 +187,7 @@ impl Renderer {
         sky_box_allowed: bool,
         render_ocean: bool,
         legacy_ocean: bool,
+        group_movers: bool,
     ) {
         let PassView {
             area_mask, view_proj, force_sight_on, ocean_owners, probe_mask, skip_legacy_world_effects,
@@ -216,8 +216,9 @@ impl Renderer {
                 && (!render_ocean || lake_capture)
                 && self.gpu_compaction_supported
                 && !world.compact_groups.is_empty();
+            // `reflection_visible` drops replaced water movers before grouping.
             let use_reflection_inline_grouping =
-                !planar_binding_test && !render_ocean && self.gpu_compaction_supported;
+                !planar_binding_test && group_movers && self.gpu_compaction_supported;
             // r_planarReflectionMask A/B: 1 scissors each view to its reflector's
             // screen rectangle; 2 also carves the reflector's screen polygon into
             // depth cleared to near, so early-Z rejects every reflected pixel the

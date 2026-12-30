@@ -361,8 +361,10 @@ impl App {
         self.publish_ui();
     }
 
+    /// The map's sun as the editor shows it: its q3map_sun, else the direction
+    /// detected in its lightmaps.
     pub(in crate::app) fn map_sun_editor_values(&self) -> Option<(f32, f32, f32, [f32; 3])> {
-        self.map_authored_sun.map(|sun| {
+        let authored = self.map_authored_sun.map(|sun| {
             let [yaw, pitch] = sun.q3_angles();
             let max_channel = sun.color.into_iter().fold(0.0_f32, f32::max);
             let color = if max_channel > 1e-6 {
@@ -372,7 +374,26 @@ impl App {
                 [1.0, 1.0, 1.0]
             };
             (yaw, pitch, sun.intensity, color)
+        });
+        authored.or_else(|| match self.baked_sun_direction_status {
+            crate::renderer::BakedSunDirectionStatus::Found { azimuth, elevation, .. } => {
+                let d = crate::ui::VideoSettings::default();
+                Some((azimuth, elevation, d.sun_intensity, d.sun_color))
+            }
+            _ => None,
         })
+    }
+
+    /// A map without a q3map_sun takes its sun from the lightmap shadows; ask
+    /// for that search once, when the Sky page needs to show it.
+    pub(in crate::app) fn detect_missing_map_sun(&mut self) {
+        if self.map_sun_detection_sent || self.map_authored_sun.is_some() || self.map_collision.is_none()
+            || self.baked_sun_direction_status != crate::renderer::BakedSunDirectionStatus::Idle
+        {
+            return;
+        }
+        self.map_sun_detection_sent = true;
+        self.render_command(RenderCommand::DetectSunDirection);
     }
 
     pub(in crate::app) fn set_sun_override(&mut self, enabled: bool, seed_from_map: bool) {
@@ -497,44 +518,107 @@ impl App {
         self.sun_custom_initialized = true;
     }
 
-    /// Sky page sun and moon source; see `VideoSettings::relight_time_source`.
-    pub(in crate::app) fn set_relighting_time_source(&mut self, source: usize) {
-        if source == self.video.relight_time_source() { return; }
-        let follow = crate::ui::VideoSettings::SUN_LOCK_YAW | crate::ui::VideoSettings::SUN_LOCK_PITCH;
-        self.video.relight_match_system_time = source == 1;
+    /// Both Sky padlocks closed: the map's sun and moon. Relighting goes back
+    /// off unless another sun or moon change still needs it.
+    pub(in crate::app) fn lock_sun_to_map(&mut self) {
+        let d = crate::ui::VideoSettings::default();
+        let map = self.map_sun_editor_values();
+        self.sky_time_scale = 0.0;
+        self.sky_time_play_pending = 0.0;
         self.relight_clock_effective = None;
-        if source == 3 {
-            // Hold the moon where it is: phase and sun edits should not move it.
-            if !self.video.blue_water_environment.moon_custom {
-                let (elevation, azimuth) = self.automatic_moon();
-                let moon = &mut self.video.blue_water_environment;
-                (moon.moon_elevation, moon.moon_azimuth, moon.moon_custom) = (elevation, azimuth, true);
-            }
-            self.leave_authored_sun_position();
-            self.video.sun_time_locks &= !follow;
-            self.video.sun_intensity = self.manual_sun_intensity();
-            self.video.sky_sun_custom = true;
-            self.sun_custom_initialized = true;
-        } else {
-            self.video.relight_sun_color_mode = u8::from(source == 0);
-            self.video.blue_water_environment.moon_custom = false;
-            self.video.sun_time_locks |= follow;
-            if source != 0 {
-                let hour = if source == 1 {
-                    use chrono::Timelike;
-                    let now = chrono::Local::now();
-                    let hour = system_clock_relighting_hour(now.hour(), now.minute());
-                    self.relight_clock_effective = Some(hour);
-                    hour
-                } else {
-                    self.video.relight_time
-                };
-                self.apply_relighting_celestial_time(hour);
-            }
+        self.sun_custom_initialized = false;
+        let v = &mut self.video;
+        v.relight_match_system_time = false;
+        v.sky_sun_custom = false;
+        v.sun_time_locks = d.sun_time_locks;
+        v.blue_water_environment.moon_custom = false;
+        if v.relight_sun_color_mode != 2 {
+            v.relight_sun_color_mode = 1;
         }
+        if let Some((yaw, pitch, intensity, _)) = map {
+            (v.sun_yaw, v.sun_pitch, v.sun_intensity) = (yaw, pitch, intensity);
+        }
+        let sky = &v.blue_water_environment;
+        let still_edited = v.sun_lighting != d.sun_lighting || v.relight_sun_color_mode == 2
+            || sky.moon_phase != d.blue_water_environment.moon_phase || sky.moon_intensity_custom;
+        if v.sun_override && !still_edited {
+            self.set_relighting_mode(0);
+        } else {
+            self.sync_post_effects();
+            self.mark_config_dirty();
+            self.publish_ui();
+        }
+    }
+
+    /// Open the time padlock (closing the position one): the sun and moon
+    /// follow the stored time of day.
+    pub(in crate::app) fn unlock_sun_time(&mut self) {
+        self.relight_clock_effective = None;
+        self.video.relight_match_system_time = false;
+        self.drive_sun_by_hour(self.video.relight_time);
+    }
+
+    /// "Follow clock": the time padlock stays open and the hour is the local
+    /// clock's, at each map load (Baked) or as the minute changes (Live).
+    pub(in crate::app) fn follow_sun_clock(&mut self) {
+        use chrono::Timelike;
+        let now = chrono::Local::now();
+        let hour = system_clock_relighting_hour(now.hour(), now.minute());
+        self.sky_time_scale = 0.0;
+        self.sky_time_play_pending = 0.0;
+        self.video.relight_match_system_time = true;
+        self.relight_clock_effective = Some(hour);
+        self.drive_sun_by_hour(hour);
+    }
+
+    fn drive_sun_by_hour(&mut self, hour: f32) {
+        let follow = crate::ui::VideoSettings::SUN_LOCK_YAW | crate::ui::VideoSettings::SUN_LOCK_PITCH;
+        if self.video.relight_sun_color_mode == 1 { self.video.relight_sun_color_mode = 0; }
+        self.video.blue_water_environment.moon_custom = false;
+        self.video.sun_time_locks |= follow;
+        self.apply_relighting_celestial_time(hour);
+        self.enable_sky_relighting();
         self.sync_post_effects();
         self.mark_config_dirty();
         self.publish_ui();
+    }
+
+    /// Open the position padlock (closing the time one). The sun and moon stay
+    /// where they are until a slider moves them.
+    pub(in crate::app) fn unlock_sun_position(&mut self) {
+        self.hold_sun_position();
+        self.enable_sky_relighting();
+        self.sync_post_effects();
+        self.mark_config_dirty();
+        self.publish_ui();
+    }
+
+    fn hold_sun_position(&mut self) {
+        if !self.video.sun_position_unlocked() {
+            self.seed_sun_from_map();
+            // Phase and sun edits must not move a hand-placed moon.
+            let (elevation, azimuth) = self.automatic_moon();
+            let moon = &mut self.video.blue_water_environment;
+            (moon.moon_elevation, moon.moon_azimuth, moon.moon_custom) = (elevation, azimuth, true);
+            self.video.sun_time_locks &=
+                !(crate::ui::VideoSettings::SUN_LOCK_YAW | crate::ui::VideoSettings::SUN_LOCK_PITCH);
+        }
+        self.video.relight_match_system_time = false;
+        self.relight_clock_effective = None;
+        self.sky_time_scale = 0.0;
+        self.sky_time_play_pending = 0.0;
+        if self.video.relight_sun_color_mode == 1 { self.video.relight_sun_color_mode = 0; }
+        self.video.sky_sun_custom = true;
+        self.sun_custom_initialized = true;
+    }
+
+    /// Closed padlocks draw the map's sun. Copy it into the player's values
+    /// before anything customizes the sun, so nothing jumps.
+    fn seed_sun_from_map(&mut self) {
+        if self.video.sky_sun_custom && self.video.relight_sun_color_mode != 1 { return; }
+        if let Some((yaw, pitch, intensity, _)) = self.map_sun_editor_values() {
+            (self.video.sun_yaw, self.video.sun_pitch, self.video.sun_intensity) = (yaw, pitch, intensity);
+        }
     }
 
     /// Manual adjustment takes back control from Match system time.
@@ -676,25 +760,9 @@ impl App {
         }
     }
 
-    /// Moving the sun while Authored leaves it for Custom, starting from the
-    /// map's position so the untouched axis does not jump.
-    fn leave_authored_sun_position(&mut self) {
-        if self.video.relight_sun_color_mode != 1 { return; }
-        if let Some((yaw, pitch, _, _)) = self.map_sun_editor_values() {
-            self.video.sun_yaw = yaw;
-            self.video.sun_pitch = pitch;
-            self.video.sun_time_locks &= !(crate::ui::VideoSettings::SUN_LOCK_YAW | crate::ui::VideoSettings::SUN_LOCK_PITCH);
-        }
-        if let Some(sun) = self.map_authored_sun { self.video.sun_intensity = sun.intensity; }
-        self.video.relight_sun_color_mode = 0;
-    }
-
     pub(in crate::app) fn set_sun_yaw(&mut self, yaw: f32) {
-        self.leave_authored_sun_position();
+        self.hold_sun_position();
         self.video.sun_yaw = yaw.rem_euclid(360.0);
-        self.video.sun_time_locks &= !crate::ui::VideoSettings::SUN_LOCK_YAW;
-        self.video.sky_sun_custom = true;
-        self.sun_custom_initialized = true;
         self.touch_sun_ray();
         self.sync_post_effects();
         self.mark_config_dirty();
@@ -702,12 +770,9 @@ impl App {
     }
 
     pub(in crate::app) fn set_sun_pitch(&mut self, pitch: f32) {
-        self.leave_authored_sun_position();
+        self.hold_sun_position();
         self.video.sun_pitch = pitch.clamp(-90.0, 90.0);
-        self.video.sun_time_locks &= !crate::ui::VideoSettings::SUN_LOCK_PITCH;
         self.video.sun_intensity = self.manual_sun_intensity();
-        self.video.sky_sun_custom = true;
-        self.sun_custom_initialized = true;
         self.touch_sun_ray();
         self.sync_post_effects();
         self.mark_config_dirty();
@@ -715,8 +780,10 @@ impl App {
     }
 
     pub(in crate::app) fn set_sun_intensity(&mut self, intensity: f32) {
+        self.seed_sun_from_map();
         self.video.sun_intensity = intensity.max(0.0);
         self.video.sun_time_locks &= !crate::ui::VideoSettings::SUN_LOCK_INTENSITY;
+        if self.video.relight_sun_color_mode == 1 { self.video.relight_sun_color_mode = 0; }
         self.video.sky_sun_custom = true;
         self.sun_custom_initialized = true;
         self.sync_post_effects();
@@ -733,11 +800,9 @@ impl App {
 
     pub(in crate::app) fn set_sun_color(&mut self, color: [f32; 3]) {
         self.video.sun_color = color.map(|channel| channel.clamp(0.0, 1.0));
-        // Editing the color overrides what the time source would pick.
-        self.leave_authored_sun_position();
+        // Editing the color overrides what the time source would pick; it does
+        // not open a padlock.
         self.video.relight_sun_color_mode = 2;
-        self.video.sky_sun_custom = true;
-        self.sun_custom_initialized = true;
         self.sync_post_effects();
         self.mark_config_dirty();
         self.publish_ui();
@@ -1884,7 +1949,7 @@ impl App {
     /// unpromoted water; only Enhanced enables promoted mesh interactions.
     /// RenderCommand carries canonical
     /// (unresolved) settings: Renderer::set_ocean_settings resolves exactly once.
-    /// Otherwise Hybrid transparency multipliers would be applied twice.
+    /// Otherwise transparency multipliers would be applied twice.
     pub(in crate::app) fn effective_ocean_settings(&self) -> crate::ocean::OceanSettings {
         let mut settings = self.video.ocean_settings;
         settings.interaction &= self.video.water_wake == 2;
@@ -1893,30 +1958,28 @@ impl App {
         settings.lake.wake_strength = if settings.interaction {
             settings.interaction_strength.clamp(0.0, 10.0)
         } else { 0.0 };
-        // A map (jaPRO) ocean drives the shared Blue Water/Hybrid simulation:
-        // those backends have one FFT for every pool, so the map's waves are
-        // the shared waves.
-        if let (Some(ocean), Some(sea)) = (self.authored_oceans.first(), self.hybrid_sailing_sea()) {
-            ocean.apply_to_hybrid(&sea, &mut settings);
+        // A map (jaPRO) ocean drives Tidewater's simulation: one FFT for every pool, so the
+        // map's waves are the shared waves.
+        if let (Some(ocean), Some(sea)) = (self.authored_oceans.first(), self.drawn_sailing_sea()) {
+            ocean.apply_to_tidewater(&sea, &mut settings);
         }
         settings
     }
 
     /// The map ocean's sea (`BG_SailingSea`, the waves physics floats in) when
-    /// it drives the shared Blue Water/Hybrid simulation: those backends have
-    /// one FFT for every pool, so the map's waves are the shared waves.
-    pub(in crate::app) fn hybrid_sailing_sea(&self) -> Option<jka_movement::SailingSea> {
+    /// Tidewater draws it.
+    pub(in crate::app) fn drawn_sailing_sea(&self) -> Option<jka_movement::SailingSea> {
         let settings = &self.video.ocean_settings;
-        if settings.backend != 2 {
+        if settings.backend != 4 {
             return None;
         }
         jka_movement::sailing_sea(self.authored_oceans.first()?.index)
     }
 
     /// Sends the map sea's physics waves to the renderer's FFT when they change
-    /// (a preset, the weather, or the backend switching to/from Hybrid).
+    /// (a preset, the weather, or the backend changing).
     pub(in crate::app) fn publish_sailing_sea(&mut self) {
-        let sea = self.hybrid_sailing_sea();
+        let sea = self.drawn_sailing_sea();
         if sea != self.sailing_sea_published {
             self.sailing_sea_published = sea.clone();
             self.render_command(RenderCommand::SetSailingSea(sea.map(std::sync::Arc::new)));
@@ -1932,7 +1995,7 @@ impl App {
     }
 
     pub(in crate::app) fn set_ocean_type(&mut self, ocean_type: u8) {
-        // 1 and 2 are not types of their own (2 is an alias for Hybrid).
+        // 1 and 2 are not types of their own (2 is an alias for Ninja).
         let ocean_type = if matches!(ocean_type, 1 | 2) { 3 } else { ocean_type.min(5) };
         let enabled = ocean_type != 0;
         if enabled {
@@ -2037,7 +2100,7 @@ impl App {
                 sound.set_underwater_oceans(&self.authored_oceans);
             }
             self.publish_authored_oceans();
-            // Blue Water/Hybrid take the map ocean through the shared settings.
+            // Tidewater takes the map ocean through the shared settings.
             self.render_command(RenderCommand::SetOceanSettings(self.effective_ocean_settings()));
             map_wind_changed = true;
         }
@@ -2060,8 +2123,7 @@ impl App {
     }
 
     /// `sailingdebug`: line from the predicted head straight down to the
-    /// predicted (server-physics) ocean surface, plus crosses for what Hybrid's
-    /// analytic swell draws. Rebuilt every tick while on; a few vertices.
+    /// predicted (server-physics) ocean surface, plus crosses on the physics surface at both clocks. Rebuilt every tick while on; a few vertices.
     pub(in crate::app) fn update_sailing_debug(&mut self) {
         if !self.sailing_debug {
             return;
@@ -2105,29 +2167,14 @@ impl App {
                 fmt(drawn_at_camera), fmt(physics_at_camera), diff(drawn_at_camera, physics_at_camera),
                 command_time, render_time,
             ));
-            // Per-tile significant heights as drawn; physics sums big + medium,
-            // so only the small (fine chop) tile is drawn without physics.
-            if let Some((heights, blend)) = crate::ocean::authoring::SAILING_DEBUG_TILES.lock().ok().and_then(|slot| *slot) {
-                let units = crate::ocean::OCEAN_UNITS_PER_METER;
-                let hs = heights.map(|h| h * units * blend);
-                self.push_console_line(format!(
-                    "SAILING tiles Hs (as drawn, blend {blend:.2}): big={:.0}u medium={:.0}u small={:.0}u (not in physics, ~{:.0}u RMS) | map sea waves={}",
-                    hs[0], hs[1], hs[2], hs[2] / 4.0,
-                    self.sailing_sea_published.as_ref().map_or(0, |sea| sea.waves.len()),
-                ));
-            }
-            // What Hybrid is actually drawing with (after any map ocean replaced
-            // the menu values), so devmap and server can be compared line by line.
-            let s = self.effective_ocean_settings();
-            let swell = s.hybrid_swell;
-            let bw = s.blue_water_waves;
+            // What is actually drawn (after any map ocean replaced the menu values),
+            // so devmap and server can be compared line by line.
+            let bw = self.effective_ocean_settings().waves;
             self.push_console_line(format!(
-                "SAILING hybrid source={} | swell amp={:.0}u len={:.0}u steep={:.2} dir={:.0} speed={:.0} absolute={} | fft_blend={:.2} | fft Hs={:.2}m peak_len={:.1}m chop={:.2} wind={:.1}m/s dir={:.0} | long={} medium={} medium_detail={:.2} small_detail={:.2}",
+                "SAILING sea source={} height={:.2}m chop={:.2} dir={:.0} | map sea waves={}",
                 if self.authored_oceans.is_empty() { "menu" } else { "map" },
-                swell.amplitude, swell.wavelength, swell.steepness, swell.direction, swell.speed, s.hybrid_swell_absolute,
-                s.hybrid_fft_blend,
-                bw.height, bw.wavelength, bw.choppiness, bw.wind_speed, bw.direction,
-                s.long_waves, s.medium_waves, s.medium_wave_detail, s.small_wave_detail,
+                bw.height, bw.choppiness, bw.direction,
+                self.sailing_sea_published.as_ref().map_or(0, |sea| sea.waves.len()),
             ));
         }
         // The physics surface at the render clock (magenta): where the drawn

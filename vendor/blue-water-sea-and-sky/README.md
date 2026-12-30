@@ -1,5 +1,7 @@
 # Blue Water: sea and sky
 
+> **DinurdoJK note:** trimmed copy. Only the files DinurdoJK compiles or ported code from are kept (lakes, sky environment, camera, screen reflection, wave spectrum). The ocean renderer was removed on 2026-12-30.
+
 The real-time ocean, physically based sky and volumetric clouds from **Blue Water**, a naval game with a native Rust
 client (wgpu, WGSL shaders composed with [naga_oil](https://github.com/bevyengine/naga_oil)).
 

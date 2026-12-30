@@ -19,7 +19,7 @@ pub(in crate::renderer) struct PreparedResidentFxDraw {
     pub entity_num: u16,
     pub first_instance: u32,
     pub instance_count: u32,
-    pub texture_key: Option<Arc<str>>,
+    pub texture_key: Option<super::slots::SlotKey>,
     pub alpha_mode: DynamicModelAlphaMode,
     pub authored_glow: bool,
 }

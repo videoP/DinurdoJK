@@ -860,14 +860,14 @@ app_cvars! {
 
 
     // Legacy command/config adapter. No independently archived direct-shadow bit.
-    APP_R_CAPSULESHADOWMAXLIGHTS {
+    APP_R_PLAYERSHADOWMAXLIGHTS {
         runtime: CvarDef::new(
-            "r_capsuleShadowMaxLights", "2", "1..4",
-            "Maximum independent direct lights per skeletal caster (capsules or mesh). 1 selects the strongest; 2-4 retain sunlight and additional local sources.",
+            "r_playerShadowMaxLights", "2", "1..4",
+            "Realistic shadows: maximum lights casting a shadow per character. 1 selects the strongest; 2-4 retain sunlight and additional local sources.",
             CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
             |app: &App| CvarValue::String(app.video.capsule_shadow_max_lights.to_string()),
-            |app, value| App::cvar_set_capsuleshadowmaxlights(app, APP_R_CAPSULESHADOWMAXLIGHTS.entry.name, &value.to_string()),
-        ).with_text_setter(App::cvar_set_capsuleshadowmaxlights, None),
+            |app, value| App::cvar_set_playershadowmaxlights(app, APP_R_PLAYERSHADOWMAXLIGHTS.entry.name, &value.to_string()),
+        ).with_text_setter(App::cvar_set_playershadowmaxlights, None),
         config: CvarBinding {
             load_video: Some(|settings, _name, value, _context| {
                 if let Ok(mode @ 1..=4) = value.parse::<u8>() { settings.capsule_shadow_max_lights = mode; }
@@ -877,7 +877,7 @@ app_cvars! {
         },
         implementations: [
             impl App {
-                fn cvar_set_capsuleshadowmaxlights(&mut self, name: &str, value: &str) -> Result<(), String> {
+                fn cvar_set_playershadowmaxlights(&mut self, name: &str, value: &str) -> Result<(), String> {
                     let Ok(mode @ 1..=4) = value.parse::<u8>() else { return Err(format!("{name}: expected 1, 2, 3 or 4")); };
                     self.video.capsule_shadow_max_lights = mode;
                     self.sync_post_effects();
@@ -889,14 +889,14 @@ app_cvars! {
         ]
     }
 
-    APP_R_CHARACTERSHADOWMAPSIZE {
+    APP_R_PLAYERSHADOWMAPSIZE {
         runtime: CvarDef::new(
-            "r_characterShadowMapSize", "256", "32..1024",
-            "Realistic shadows: tile resolution for the nearest characters (any size; farther ones step down to 1/2 and 1/4). The atlas is this times the tile grid from r_characterShadowMaxTiles.",
+            "r_playerShadowMapSize", "256", "32..1024",
+            "Realistic shadows: tile resolution for the nearest characters (any size; farther ones step down to 1/2 and 1/4). The atlas is this times the tile grid from r_playerShadowMaxTiles.",
             CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
             |app: &App| CvarValue::String(app.video.character_shadow_map_size.to_string()),
-            |app, value| App::cvar_set_charactershadowmapsize(app, APP_R_CHARACTERSHADOWMAPSIZE.entry.name, &value.to_string()),
-        ).with_text_setter(App::cvar_set_charactershadowmapsize, None),
+            |app, value| App::cvar_set_playershadowmapsize(app, APP_R_PLAYERSHADOWMAPSIZE.entry.name, &value.to_string()),
+        ).with_text_setter(App::cvar_set_playershadowmapsize, None),
         config: CvarBinding {
             load_video: Some(|settings, _name, value, _context| {
                 if let Ok(size @ 32..=1024) = value.trim().parse::<u16>() { settings.character_shadow_map_size = size; }
@@ -906,7 +906,7 @@ app_cvars! {
         },
         implementations: [
             impl App {
-                fn cvar_set_charactershadowmapsize(&mut self, name: &str, value: &str) -> Result<(), String> {
+                fn cvar_set_playershadowmapsize(&mut self, name: &str, value: &str) -> Result<(), String> {
                     let Ok(size @ 32..=1024) = value.trim().parse::<u16>() else { return Err(format!("{name}: expected 32 to 1024")); };
                     self.video.character_shadow_map_size = size;
                     self.sync_post_effects();
@@ -949,14 +949,14 @@ app_cvars! {
         ]
     }
 
-    APP_R_CHARACTERSHADOWSOFTNESS {
+    APP_R_PLAYERSHADOWSOFTNESS {
         runtime: CvarDef::new(
-            "r_characterShadowSoftness", "1", "0..4",
+            "r_playerShadowSoftness", "1", "0..4",
             "Realistic shadows: penumbra width multiplier. 0 = hard edges, 1 = default growth with occluder distance, 2 = twice as soft.",
             CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
             |app: &App| CvarValue::String(app.video.character_shadow_softness.to_string()),
-            |app, value| App::cvar_set_charactershadowsoftness(app, APP_R_CHARACTERSHADOWSOFTNESS.entry.name, &value.to_string()),
-        ).with_text_setter(App::cvar_set_charactershadowsoftness, None),
+            |app, value| App::cvar_set_playershadowsoftness(app, APP_R_PLAYERSHADOWSOFTNESS.entry.name, &value.to_string()),
+        ).with_text_setter(App::cvar_set_playershadowsoftness, None),
         config: CvarBinding {
             load_video: Some(|settings, _name, value, _context| {
                 if let Ok(v) = value.trim().parse::<f32>() {
@@ -968,7 +968,7 @@ app_cvars! {
         },
         implementations: [
             impl App {
-                fn cvar_set_charactershadowsoftness(&mut self, name: &str, value: &str) -> Result<(), String> {
+                fn cvar_set_playershadowsoftness(&mut self, name: &str, value: &str) -> Result<(), String> {
                     let v = value.trim().parse::<f32>().ok().filter(|v| v.is_finite()).ok_or_else(|| format!("{name}: expected a number from 0 to 4"))?;
                     self.video.character_shadow_softness = v.clamp(0.0, 4.0);
                     self.sync_post_effects();
@@ -980,14 +980,14 @@ app_cvars! {
         ]
     }
 
-    APP_R_CHARACTERSHADOWMAXTILES {
+    APP_R_PLAYERSHADOWMAXTILES {
         runtime: CvarDef::new(
-            "r_characterShadowMaxTiles", "64", "1..64",
+            "r_playerShadowMaxTiles", "64", "1..64",
             "Realistic shadows: full-size atlas slots. A slot holds one near tile, four 1/2 tiles or sixteen 1/4 tiles (one per character and light, nearest first); characters that do not fit cast no shadow. Sizes the atlas once, so joins never reallocate it.",
             CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
             |app: &App| CvarValue::String(app.video.character_shadow_max_tiles.to_string()),
-            |app, value| App::cvar_set_charactershadowmaxtiles(app, APP_R_CHARACTERSHADOWMAXTILES.entry.name, &value.to_string()),
-        ).with_text_setter(App::cvar_set_charactershadowmaxtiles, None),
+            |app, value| App::cvar_set_playershadowmaxtiles(app, APP_R_PLAYERSHADOWMAXTILES.entry.name, &value.to_string()),
+        ).with_text_setter(App::cvar_set_playershadowmaxtiles, None),
         config: CvarBinding {
             load_video: Some(|settings, _name, value, _context| {
                 if let Ok(count @ 1..=64) = value.trim().parse::<u8>() { settings.character_shadow_max_tiles = count; }
@@ -997,7 +997,7 @@ app_cvars! {
         },
         implementations: [
             impl App {
-                fn cvar_set_charactershadowmaxtiles(&mut self, name: &str, value: &str) -> Result<(), String> {
+                fn cvar_set_playershadowmaxtiles(&mut self, name: &str, value: &str) -> Result<(), String> {
                     let Ok(count @ 1..=64) = value.trim().parse::<u8>() else { return Err(format!("{name}: expected 1 to 64")); };
                     self.video.character_shadow_max_tiles = count;
                     self.sync_post_effects();
@@ -1009,14 +1009,14 @@ app_cvars! {
         ]
     }
 
-    APP_R_CHARACTERSHADOWBLURQUALITY {
+    APP_R_PLAYERSHADOWBLURQUALITY {
         runtime: CvarDef::new(
-            "r_characterShadowBlurQuality", "0", "0..2",
+            "r_playerShadowBlurQuality", "0", "0..2",
             "Realistic shadows: penumbra gather taps. 0 = low (9 search, 16 gather), 1 = medium (16, 25), 2 = high (16, 36).",
             CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
             |app: &App| CvarValue::String(app.video.character_shadow_blur_quality.to_string()),
-            |app, value| App::cvar_set_charactershadowblurquality(app, APP_R_CHARACTERSHADOWBLURQUALITY.entry.name, &value.to_string()),
-        ).with_text_setter(App::cvar_set_charactershadowblurquality, None),
+            |app, value| App::cvar_set_playershadowblurquality(app, APP_R_PLAYERSHADOWBLURQUALITY.entry.name, &value.to_string()),
+        ).with_text_setter(App::cvar_set_playershadowblurquality, None),
         config: CvarBinding {
             load_video: Some(|settings, _name, value, _context| {
                 if let Ok(q @ 0..=2) = value.trim().parse::<u8>() { settings.character_shadow_blur_quality = q; }
@@ -1026,7 +1026,7 @@ app_cvars! {
         },
         implementations: [
             impl App {
-                fn cvar_set_charactershadowblurquality(&mut self, name: &str, value: &str) -> Result<(), String> {
+                fn cvar_set_playershadowblurquality(&mut self, name: &str, value: &str) -> Result<(), String> {
                     let Ok(q @ 0..=2) = value.trim().parse::<u8>() else { return Err(format!("{name}: expected 0, 1 or 2")); };
                     self.video.character_shadow_blur_quality = q;
                     self.sync_post_effects();
@@ -1038,14 +1038,14 @@ app_cvars! {
         ]
     }
 
-    APP_R_CAPSULESHADOWDIRECTSTRENGTH {
+    APP_R_PLAYERSHADOWSTRENGTH {
         runtime: CvarDef::new(
-            "r_capsuleShadowDirectStrength", "1.25", "0..3",
-            "Direct capsule shadow strength multiplier. 1 restores original strength; 0 disables direct contribution.",
+            "r_playerShadowStrength", "1.25", "0..3",
+            "Player shadow strength multiplier. 1 restores original strength; 0 disables direct contribution.",
             CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
             |app: &App| CvarValue::String(app.video.capsule_shadow_direct_strength.to_string()),
-            |app, value| App::cvar_set_capsuleshadowdirectstrength(app, APP_R_CAPSULESHADOWDIRECTSTRENGTH.entry.name, &value.to_string()),
-        ).with_text_setter(App::cvar_set_capsuleshadowdirectstrength, None),
+            |app, value| App::cvar_set_playershadowstrength(app, APP_R_PLAYERSHADOWSTRENGTH.entry.name, &value.to_string()),
+        ).with_text_setter(App::cvar_set_playershadowstrength, None),
         config: CvarBinding {
             load_video: Some(|settings, _name, value, _context| {
                 if let Ok(v) = value.parse::<f32>() {
@@ -1057,7 +1057,7 @@ app_cvars! {
         },
         implementations: [
             impl App {
-                fn cvar_set_capsuleshadowdirectstrength(&mut self, name: &str, value: &str) -> Result<(), String> {
+                fn cvar_set_playershadowstrength(&mut self, name: &str, value: &str) -> Result<(), String> {
                     let v = value.parse::<f32>().ok().filter(|v| v.is_finite())
                         .ok_or_else(|| format!("{name}: expected a finite number"))?;
                     self.video.capsule_shadow_direct_strength = v.clamp(0.0, 3.0);

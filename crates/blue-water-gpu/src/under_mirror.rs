@@ -5,7 +5,7 @@
 //! Below full resolution the same pass traces the plane's top side, in the pixels that look down at it.
 //! With planar reflections the underside comes from the renderer's capture instead of the trace.
 
-use crate::{original_surface::SurfaceCamera, shader_host::{self, Stage}};
+use crate::{surface_inputs::SurfaceCamera, shader_host::{self, Stage}};
 
 const SOURCE: &str = include_str!("under_mirror.slang");
 const COLOR: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;

@@ -1137,14 +1137,20 @@ pub(in crate::renderer) fn aabb_behind_plane(
 ///
 /// Reusing these planes for BSP AABBs avoids transforming eight corners with a
 /// Mat4 for every culling candidate. This uses wgpu's z=[0,w] clip convention.
-/// It is intentionally opt-in through r_igpuAB, leaving the historical
-/// eight-corner test available for direct A/B testing.
+/// The main view always uses it. Boxes on a clip edge count as visible, so it
+/// never rejects one that `aabb_intersects_clip_frustum` keeps.
 #[derive(Clone, Copy)]
 pub(in crate::renderer) struct ClipFrustum {
     planes: [[f32; 4]; 6],
+    /// r_frameAB 32: use the eight-corner test on this matrix instead.
+    corner_test: Option<Mat4>,
 }
 
 impl ClipFrustum {
+    pub(in crate::renderer) fn for_main_view(matrix: Mat4, corner_test: bool) -> Self {
+        Self { corner_test: corner_test.then_some(matrix), ..Self::from_view_proj(matrix) }
+    }
+
     pub(in crate::renderer) fn from_view_proj(matrix: Mat4) -> Self {
         // Mat4::to_cols_array_2d is column-major; derive its clip-space rows.
         let columns = matrix.to_cols_array_2d();
@@ -1166,6 +1172,7 @@ impl ClipFrustum {
                 rows[2],             // z >=  0
                 combine(3, 2, true),  // z <=  w
             ],
+            corner_test: None,
         }
     }
 
@@ -1175,6 +1182,9 @@ impl ClipFrustum {
         minimum: [f32; 3],
         maximum: [f32; 3],
     ) -> bool {
+        if let Some(matrix) = self.corner_test {
+            return aabb_intersects_clip_frustum(minimum, maximum, matrix);
+        }
         for plane in &self.planes {
             // The extremal corner maximizes this plane's signed distance.
             // If even that corner lies behind the plane, all eight are outside.

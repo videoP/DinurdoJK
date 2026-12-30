@@ -125,6 +125,21 @@ wgpu-core also has a second DinurdoJK patch in `src/instance.rs`:
 `debug`, so the reason a backend is unavailable reaches latest.log (otherwise
 `create_surface` only reports "any enabled backend: {}").
 
+wgpu-core also reuses upload buffers on Vulkan (`StagingPool` in
+`src/resource.rs`, "DinurdoJK patch"). Upstream creates, binds and destroys one
+staging buffer per queue write. `StagingBuffer::new_pooled` takes an idle one from
+the device, and dropping the `FlushedStagingBuffer` returns it, which already waits
+for the submission that reads it. Sizes are powers of two from 4 KiB to 1 MiB; idle
+buffers are capped at about 20 MiB. Reused buffers hold old bytes, so only the queue
+write paths, which fill everything they copy, use the pool. `mapped_at_creation`,
+ray tracing and indirect validation still use `StagingBuffer::new`. DX12 is unchanged.
+
+Measured 2026-12-30, old and new code swapped every 50 frames in one hidden `-Fast`
+run (RTX 3060): about 6 us of CPU per frame at the t1_sour spot (3 uploads, 470 KiB)
+and about 9 us in a two-player ffa3 duel (5-7 uploads). ffa3 standing still has no
+uploads over 4 KiB. Frame time did not change measurably. Copying the bytes is most of
+what is left.
+
 # dlss_wgpu vendor
 
 `dlss_wgpu-6.0.0` is the crates.io release (archive SHA-256

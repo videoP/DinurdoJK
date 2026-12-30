@@ -73,14 +73,12 @@ properties! {
     Height Ocean "Wave height" 0.0 60.0,
     Chop Ocean "Choppiness" 0.0 4.0,
     Direction Ocean "Swell direction" -180.0 180.0,
-    Length Ocean "Peak wavelength (m)" 2.0 512.0,
     Foam Ocean "Foam gain" 0.0 16.0,
     Gust Weather "Gust strength" 0.00 1.00,
     WindDirection Weather "Wind direction" 0.00 360.00,
     Scatter Weather "Scattered puddles" 0.00 1.00,
     Snow Weather "Snowflake density" 0.00 50.00,
     WindVisuals Weather "Wind visuals" 0.00 1.00,
-    Spectrum Ocean "Spectrum wind speed" 0.10 40.00,
     Fog Atmosphere "Fog strength" 0.0 10.0,
     EV Grade "Exposure (EV)" -4.0 4.0,
     Contrast Grade "Contrast" 0.0 2.0,
@@ -256,7 +254,7 @@ pub struct Clip {
     #[serde(default, skip_serializing_if = "WorldLighting::is_relit")]
     pub world: WorldLighting,
 }
-// Ignore only properties of the retired sky renderer in projects and saved looks.
+// Ignore only properties of the retired sky and ocean renderers in projects and saved looks.
 // All other properties still go through normal curve decoding and validation.
 fn read_curves<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<Curve>, D::Error> {
     #[derive(Deserialize)]
@@ -267,6 +265,8 @@ fn read_curves<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<
         ScatterAngle,
         Multiple,
         Haze,
+        Length,
+        Spectrum,
     }
     #[derive(Deserialize)]
     #[serde(untagged)]

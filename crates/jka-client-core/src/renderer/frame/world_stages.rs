@@ -153,7 +153,7 @@ impl Renderer {
             if mask & ui::wireframe::OCEAN != 0 && render_ocean
                 && self.ocean_settings.surface_pixels {
                 if let Some(ocean) = self.ocean.as_ref() {
-                    // Same PVS / area admission as the shaded Blue Water draw.
+                    // Same PVS / area admission as the shaded water draw.
                     // Preserve the underlying world pipeline bindings after.
                     let mut ocean_drawn = 0;
                     for &batch_index in active.indices {
@@ -167,7 +167,7 @@ impl Renderer {
                         }
                         claim_ocean_clipmap(&mut ocean_drawn, batch);
                     }
-                    ocean.draw_original_wireframe(pass, ocean_drawn);
+                    ocean.draw_native_wireframe(pass, ocean_drawn);
                     pass.set_vertex_buffer(0, world.vertex_buffer.slice(..));
                     pass.set_vertex_buffer(1, world.legacy_dlight_surface_id_buffer.slice(..));
                     pass.set_index_buffer(world.index_buffer.slice(..), wgpu::IndexFormat::Uint32);

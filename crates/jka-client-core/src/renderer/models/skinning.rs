@@ -22,7 +22,7 @@ fn record_rt_surface_ranges(
     draws: &mut Vec<DynamicPreparedDraw>,
     rt_casters: &mut Vec<RayTracedSkinnedPrepared>,
     surface: &DynamicModelSurface,
-    texture_key: Option<Arc<str>>,
+    texture_key: Option<super::slots::SlotKey>,
     base_vertex: u32,
     first_index: u32,
     vertex_count: usize,
@@ -311,7 +311,6 @@ impl DynamicModelRenderer {
         fx_sprite_instances.clear();
         self.skin_draws.clear();
         self.skin_instance_entities.clear();
-        self.frame_texture_keys.clear();
         self.ghoul2_input_instances = 0;
         self.ghoul2_encoded_draws = 0;
 
@@ -437,7 +436,7 @@ impl DynamicModelRenderer {
                 if skin.vertices.is_empty() || skin.indices.is_empty() || skin.bones.is_empty() {
                     continue;
                 }
-                let mesh_key = Arc::clone(&skin.mesh_key);
+                let mesh_key = Arc::clone(skin.mesh_key.name());
                 let needs_mesh = self
                     .rt_skinning
                     .as_ref()
@@ -484,6 +483,7 @@ impl DynamicModelRenderer {
                             draw_indices_capacity,
                             bind_group,
                             vertex_count: u32::try_from(skin.vertices.len()).unwrap_or(u32::MAX),
+                            last_used: 0,
                         },
                     );
                 }
@@ -511,10 +511,13 @@ impl DynamicModelRenderer {
                 };
                 let draw_index = u32::try_from(gpu_draw_data.len()).unwrap_or(u32::MAX);
                 // This path never selects a Source material pipeline (see ensure_texture above).
-                gpu_draw_data.push(super::prepare::pack_ghoul2_uniform(
+                let mut uniform = Zeroable::zeroed();
+                super::prepare::pack_ghoul2_uniform(
+                    &mut uniform,
                     skin, classic_light, bone_base, base_vertex, false, None,
                     self.entity_water.get(&surface.entity_num), self.deform_seconds,
-                ));
+                );
+                gpu_draw_data.push(uniform);
                 mesh_draw_indices
                     .entry(Arc::clone(&mesh_key))
                     .or_default()
@@ -646,6 +649,7 @@ impl DynamicModelRenderer {
                 .meshes
                 .get_mut(&mesh_key)
                 .expect("created while preparing surface");
+            mesh.last_used = self.ghoul2_prepare_serial;
             let bytes = bytemuck::cast_slice(draw_indices.as_slice());
             if bytes.len() as u64 > mesh.draw_indices_capacity {
                 mesh.draw_indices_capacity = (bytes.len() as u64).next_power_of_two().max(4);

@@ -1,6 +1,7 @@
 //! Native audio device/mixer and registered SFX cache. No CGame event IDs here.
 pub mod variometer;
 mod underwater;
+pub mod latency;
 mod bench_capture;
 pub mod audiobench;
 pub use bench_capture::BenchCapture;
@@ -4093,6 +4094,7 @@ impl AudioBackend {
         self.refresh_voice_gains();
         self.refresh_water_routes();
         self.log_mix_frame();
+        latency::report();
         let mut ambience = std::mem::take(&mut self.ambience);
         ambience.frame(self);
         self.ambience = ambience;
@@ -4820,6 +4822,7 @@ impl AudioBackend {
     }
     fn play_with_loop(&mut self, mut request: SoundRequest, sound: Arc<RegisteredSound>, volume: f32, loop_start: Option<usize>) {
         self.reap_finished_voices();
+        if latency::enabled() { latency::begin_play(&request.qpath, request.entity, &sound.samples, sound.sample_rate.get()); }
         // JK2MV's default software path replaces only the same channel.
         // TaystJK additionally merges the three voice variants and exempts
         // CHAN_LESS_ATTEN from replacement; preserve that JKA distinction.

@@ -1249,9 +1249,105 @@ pub struct StagingBuffer {
     pub(crate) size: wgt::BufferSize,
     is_coherent: bool,
     ptr: NonNull<u8>,
+    /// DinurdoJK patch: the [`StagingPool`] size class this buffer returns to.
+    pool_class: Option<usize>,
+}
+
+/// DinurdoJK patch: idle upload buffers, kept for reuse on Vulkan.
+///
+/// Upstream creates, binds, maps and destroys one buffer per queue write.
+/// A pooled buffer comes back when its [`FlushedStagingBuffer`] is dropped,
+/// which already waits for the submission that reads it to finish.
+///
+/// Buffers are grouped by power-of-two size. Each class keeps at most
+/// `MAX_CLASS_BYTES` and `MAX_CLASS_BUFFERS`, about 20 MiB over all classes.
+#[derive(Debug, Default)]
+pub(crate) struct StagingPool {
+    classes: [Vec<Box<dyn hal::DynBuffer>>; StagingPool::CLASSES],
+}
+
+impl StagingPool {
+    /// 4 KiB, 8 KiB, ... 1 MiB.
+    const CLASSES: usize = 9;
+    const MIN_SHIFT: u32 = 12;
+    const MAX_CLASS_BYTES: u64 = 4 << 20;
+    const MAX_CLASS_BUFFERS: usize = 32;
+
+    fn class_of(size: u64) -> Option<usize> {
+        if size > Self::class_size(Self::CLASSES - 1) {
+            return None;
+        }
+        let shift = size.next_power_of_two().trailing_zeros();
+        Some(shift.saturating_sub(Self::MIN_SHIFT) as usize)
+    }
+
+    const fn class_size(class: usize) -> u64 {
+        1 << (Self::MIN_SHIFT + class as u32)
+    }
+
+    fn take(&mut self, class: usize) -> Option<Box<dyn hal::DynBuffer>> {
+        self.classes[class].pop()
+    }
+
+    /// Hands the buffer back when the class is full.
+    fn put(
+        &mut self,
+        class: usize,
+        buffer: Box<dyn hal::DynBuffer>,
+    ) -> Option<Box<dyn hal::DynBuffer>> {
+        let limit =
+            Self::MAX_CLASS_BUFFERS.min((Self::MAX_CLASS_BYTES / Self::class_size(class)) as usize);
+        let idle = &mut self.classes[class];
+        if idle.len() >= limit {
+            return Some(buffer);
+        }
+        idle.push(buffer);
+        None
+    }
+
+    pub(crate) fn into_buffers(self) -> impl Iterator<Item = Box<dyn hal::DynBuffer>> {
+        self.classes.into_iter().flatten()
+    }
 }
 
 impl StagingBuffer {
+    /// DinurdoJK patch: [`Self::new`] through the device's [`StagingPool`].
+    ///
+    /// The contents are whatever the previous user wrote, so this is only for
+    /// callers that fill every byte they copy.
+    pub(crate) fn new_pooled(
+        device: &Arc<Device>,
+        size: wgt::BufferSize,
+    ) -> Result<Self, DeviceError> {
+        // Vulkan memory stays mapped for the buffer's whole life.
+        let class = (device.backend() == wgt::Backend::Vulkan)
+            .then(|| StagingPool::class_of(size.get()))
+            .flatten();
+        let Some(class) = class else {
+            return Self::new(device, size);
+        };
+
+        let idle = device.staging_pool.lock().take(class);
+        let mut staging_buffer = if let Some(raw) = idle {
+            let mapping = unsafe { device.raw().map_buffer(raw.as_ref(), 0..size.get()) }
+                .map_err(|e| device.handle_hal_error(e))?;
+            StagingBuffer {
+                raw,
+                device: device.clone(),
+                size,
+                is_coherent: mapping.is_coherent,
+                ptr: mapping.ptr,
+                pool_class: None,
+            }
+        } else {
+            let capacity = wgt::BufferSize::new(StagingPool::class_size(class)).unwrap();
+            Self::new(device, capacity)?
+        };
+        staging_buffer.size = size;
+        staging_buffer.pool_class = Some(class);
+        Ok(staging_buffer)
+    }
+
     pub(crate) fn new(device: &Arc<Device>, size: wgt::BufferSize) -> Result<Self, DeviceError> {
         profiling::scope!("StagingBuffer::new");
         let stage_desc = hal::BufferDescriptor {
@@ -1272,6 +1368,7 @@ impl StagingBuffer {
             size,
             is_coherent: mapping.is_coherent,
             ptr: mapping.ptr,
+            pool_class: None,
         };
 
         Ok(staging_buffer)
@@ -1340,13 +1437,18 @@ impl StagingBuffer {
         unsafe { device.unmap_buffer(self.raw.as_ref()) };
 
         let StagingBuffer {
-            raw, device, size, ..
+            raw,
+            device,
+            size,
+            pool_class,
+            ..
         } = self;
 
         FlushedStagingBuffer {
             raw: ManuallyDrop::new(raw),
             device,
             size,
+            pool_class,
         }
     }
 }
@@ -1359,6 +1461,8 @@ pub struct FlushedStagingBuffer {
     raw: ManuallyDrop<Box<dyn hal::DynBuffer>>,
     device: Arc<Device>,
     pub(crate) size: wgt::BufferSize,
+    /// DinurdoJK patch: see [`StagingBuffer::pool_class`].
+    pool_class: Option<usize>,
 }
 
 impl FlushedStagingBuffer {
@@ -1372,7 +1476,14 @@ impl Drop for FlushedStagingBuffer {
         resource_log!("Destroy raw StagingBuffer");
         // SAFETY: We are in the Drop impl and we don't use self.raw anymore after this point.
         let raw = unsafe { ManuallyDrop::take(&mut self.raw) };
-        unsafe { self.device.raw().destroy_buffer(raw) };
+        // DinurdoJK patch: keep it for the next upload if the pool has room.
+        let raw = match self.pool_class {
+            Some(class) => self.device.staging_pool.lock().put(class, raw),
+            None => Some(raw),
+        };
+        if let Some(raw) = raw {
+            unsafe { self.device.raw().destroy_buffer(raw) };
+        }
     }
 }
 

@@ -938,7 +938,7 @@ impl App {
         }
         if self.ocean_restart_required() {
             add("ocean", "Water renderer", format!("Off -> {}", match self.ocean_type() {
-                3 => "Hybrid", 4 => "Lakes / ponds", 5 => "Tidewater", _ => "On",
+                3 => "Ninja", 4 => "Lakes / ponds", 5 => "Tidewater", _ => "On",
             }));
         }
         if self.gpu_driven_restart_required() {

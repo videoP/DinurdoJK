@@ -70,7 +70,6 @@ impl App {
             theme::Reset::Video(row) => self.reset_video_row(row),
             theme::Reset::Environment(row) => self.reset_environment_row(row),
             theme::Reset::Physics(field) => self.reset_physics_field(field),
-            theme::Reset::Ocean(field) => self.reset_ocean_global(field),
         }
         self.egui_repaint_requested = true;
         self.publish_ui();
@@ -677,20 +676,7 @@ impl App {
                 self.sync_post_effects();
                 self.mark_config_dirty();
             }
-            ui::ENV_ROW_SUN_YAW => {
-                let yaw = self
-                    .map_sun_editor_values()
-                    .map(|v| v.0)
-                    .unwrap_or(defaults.sun_yaw);
-                self.set_sun_yaw(yaw);
-            }
-            ui::ENV_ROW_SUN_PITCH => {
-                let pitch = self
-                    .map_sun_editor_values()
-                    .map(|v| v.1)
-                    .unwrap_or(defaults.sun_pitch);
-                self.set_sun_pitch(pitch);
-            }
+            ui::ENV_ROW_SUN_YAW | ui::ENV_ROW_SUN_PITCH => self.lock_sun_to_map(),
             ui::ENV_ROW_SUN_INTENSITY => self.set_sun_light_scale(defaults.sun_lighting),
             ui::ENV_ROW_SUN_COLOR => {
                 let color = self
@@ -701,7 +687,7 @@ impl App {
                 // as the starting point for a later edit.
                 self.video.sun_color = color;
                 if self.video.relight_sun_color_mode == 2 {
-                    self.video.relight_sun_color_mode = 0;
+                    self.video.relight_sun_color_mode = u8::from(!self.video.sky_sun_custom);
                 }
                 self.sync_post_effects();
                 self.mark_config_dirty();
@@ -802,18 +788,5 @@ impl App {
             }
             _ => {}
         }
-    }
-
-    pub(in crate::app::egui_settings) fn reset_ocean_global(&mut self, field: u8) {
-        let defaults = crate::ocean::OceanSettings::default();
-        let settings = &mut self.video.ocean_settings;
-        match field {
-            OCEAN_UPDATES => settings.updates_per_second = defaults.updates_per_second,
-            OCEAN_FOAM_COLOR => settings.foam_color = defaults.foam_color,
-            14 => settings.optics.caustics = defaults.optics.caustics,
-            15 => settings.optics.underwater_cull = defaults.optics.underwater_cull,
-            _ => return,
-        }
-        self.commit_ocean_settings();
     }
 }

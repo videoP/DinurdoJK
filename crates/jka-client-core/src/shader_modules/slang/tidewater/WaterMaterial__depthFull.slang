@@ -15,6 +15,7 @@
 // traced beforehand at half resolution (r_waterReflectionResolution) or the planar capture. TW_SSR_MIRROR 0: only the march.
 // TW_FROZEN 0: no grease-ice / slush layer (r_tidewaterFrozen 0).
 // TW_SLICKS 0: no calm streaks (r_tidewaterSlicks 0); default in tw_seaDetail.
+// TW_SAILING 0: not a jaPRO sailing map's sea (tw_sailing_sea.slang).
 // TW_WIND_FOAM 0: no wind-drawn foam lines (r_tidewaterWindFoam 0, or too little wind).
 #ifndef TW_WIND_FOAM
 #define TW_WIND_FOAM 1
@@ -558,54 +559,50 @@ WaterSurfaceVertex waterSurfaceVertex( float4 node, float2 grid ) {
 
 	{
 		// band-limit to the mesh spacing to avoid aliasing / swimming
-		let level = max( log2( spacing / 2.863281 ) + 0.7, 0.0 );
+		let level = max( log2( spacing * 256.0 / ocean.sizes[ 0 ].x ) + 0.7, 0.0 );
 		let att = waterSurfaceCascadeAttenuation( 0, depth );
-		let uv = worldXZ / ocean.sizes[ 0 ].x;
-		let s = oceanDisplacement.SampleLevel( smpLinearRepeat, float3(uv, float(0)), level );
+		let s = oceanDisplacementAt( oceanDisplacement, worldXZ, 0, level );
 		disp += s.xyz * att;
 		// foam coverage is smooth enough to evaluate per vertex (sampled at a fixed detail level,
 		// the displacement sample itself from there on)
 		var fv = s.w;
-		if ( level < 1.5 ) { fv = oceanDisplacement.SampleLevel( smpLinearRepeat, float3(uv, float(0)), 1.5 ).w; }
+		if ( level < 1.5 ) { fv = oceanDisplacementAt( oceanDisplacement, worldXZ, 0, 1.5 ).w; }
 		foam += fv * 0.350000 * att;
 	}
 	{
 		// band-limit to the mesh spacing to avoid aliasing / swimming
-		let level = max( log2( spacing / 0.613281 ) + 0.7, 0.0 );
+		let level = max( log2( spacing * 256.0 / ocean.sizes[ 1 ].x ) + 0.7, 0.0 );
 		let att = waterSurfaceCascadeAttenuation( 1, depth );
-		let uv = worldXZ / ocean.sizes[ 1 ].x;
-		let s = oceanDisplacement.SampleLevel( smpLinearRepeat, float3(uv, float(1)), level );
+		let s = oceanDisplacementAt( oceanDisplacement, worldXZ, 1, level );
 		disp += s.xyz * att;
 		// foam coverage is smooth enough to evaluate per vertex (sampled at a fixed detail level,
 		// the displacement sample itself from there on)
 		var fv = s.w;
-		if ( level < 1.5 ) { fv = oceanDisplacement.SampleLevel( smpLinearRepeat, float3(uv, float(1)), 1.5 ).w; }
+		if ( level < 1.5 ) { fv = oceanDisplacementAt( oceanDisplacement, worldXZ, 1, 1.5 ).w; }
 		foam += fv * 0.450000 * att;
 	}
 	{
 		// band-limit to the mesh spacing to avoid aliasing / swimming
-		let level = max( log2( spacing / 0.130078 ) + 0.7, 0.0 );
+		let level = max( log2( spacing * 256.0 / ocean.sizes[ 2 ].x ) + 0.7, 0.0 );
 		let att = waterSurfaceCascadeAttenuation( 2, depth );
-		let uv = worldXZ / ocean.sizes[ 2 ].x;
-		let s = oceanDisplacement.SampleLevel( smpLinearRepeat, float3(uv, float(2)), level );
+		let s = oceanDisplacementAt( oceanDisplacement, worldXZ, 2, level );
 		disp += s.xyz * att;
 		// foam coverage is smooth enough to evaluate per vertex (sampled at a fixed detail level,
 		// the displacement sample itself from there on)
 		var fv = s.w;
-		if ( level < 1.5 ) { fv = oceanDisplacement.SampleLevel( smpLinearRepeat, float3(uv, float(2)), 1.5 ).w; }
+		if ( level < 1.5 ) { fv = oceanDisplacementAt( oceanDisplacement, worldXZ, 2, 1.5 ).w; }
 		foam += fv * 0.500000 * att;
 	}
 	{
 		// band-limit to the mesh spacing to avoid aliasing / swimming
-		let level = max( log2( spacing / 0.027734 ) + 0.7, 0.0 );
+		let level = max( log2( spacing * 256.0 / ocean.sizes[ 3 ].x ) + 0.7, 0.0 );
 		let att = waterSurfaceCascadeAttenuation( 3, depth );
-		let uv = worldXZ / ocean.sizes[ 3 ].x;
-		let s = oceanDisplacement.SampleLevel( smpLinearRepeat, float3(uv, float(3)), level );
+		let s = oceanDisplacementAt( oceanDisplacement, worldXZ, 3, level );
 		disp += s.xyz * att;
 		// foam coverage is smooth enough to evaluate per vertex (sampled at a fixed detail level,
 		// the displacement sample itself from there on)
 		var fv = s.w;
-		if ( level < 1.5 ) { fv = oceanDisplacement.SampleLevel( smpLinearRepeat, float3(uv, float(3)), 1.5 ).w; }
+		if ( level < 1.5 ) { fv = oceanDisplacementAt( oceanDisplacement, worldXZ, 3, 1.5 ).w; }
 		foam += fv * 0.250000 * att;
 	}
 
@@ -672,8 +669,18 @@ WaterSurfaceFrag waterSurfaceFragment( float2 lagXZ, float footprint, float dept
 	let lagDy = ddy( lagXZ );
 #endif
 
-	d += oceanDerivatives.Sample( smpAniso4Repeat, float3(lagXZ / ocean.sizes[ 0 ].x, float(0)) ) * ( waterSurfaceCascadeAttenuation( 0, depth ) );
-	d += oceanDerivatives.Sample( smpAniso4Repeat, float3(lagXZ / ocean.sizes[ 1 ].x, float(1)) ) * ( waterSurfaceCascadeAttenuation( 1, depth ) * lerp( 1.0, rough, 0.4 ) );
+#if TW_SAILING
+	let sailDx = ddx( lagXZ );
+	let sailDy = ddy( lagXZ );
+	if ( oceanSailing() ) {
+		d += sailingDerivativesGrad( oceanDerivatives, smpAniso4Repeat, lagXZ, 0, sailDx, sailDy );
+		d += sailingDerivativesGrad( oceanDerivatives, smpAniso4Repeat, lagXZ, 1, sailDx, sailDy );
+	} else
+#endif
+	{
+		d += oceanDerivatives.Sample( smpAniso4Repeat, float3(lagXZ / ocean.sizes[ 0 ].x, float(0)) ) * ( waterSurfaceCascadeAttenuation( 0, depth ) );
+		d += oceanDerivatives.Sample( smpAniso4Repeat, float3(lagXZ / ocean.sizes[ 1 ].x, float(1)) ) * ( waterSurfaceCascadeAttenuation( 1, depth ) * lerp( 1.0, rough, 0.4 ) );
+	}
 	d += oceanDerivatives.Sample( smpAniso4Repeat, float3(lagXZ / ocean.sizes[ 2 ].x, float(2)) ) * ( waterSurfaceCascadeAttenuation( 2, depth ) * rough );
 	d += oceanDerivatives.Sample( smpAniso4Repeat, float3(lagXZ / ocean.sizes[ 3 ].x, float(3)) ) * ( waterSurfaceCascadeAttenuation( 3, depth ) * rough );
 
@@ -696,7 +703,8 @@ WaterSurfaceFrag waterSurfaceFragment( float2 lagXZ, float footprint, float dept
 		slopes += g * twNear;
 	}
 #endif
-	let jac = ( d.z + 1.0 ) * ( d.w + 1.0 );
+	let foamStrain = oceanFoamStrain();
+	let jac = ( d.z * foamStrain + 1.0 ) * ( d.w * foamStrain + 1.0 );
 
 
 	// base normal: large shoreline waves (per-vertex, can overhang) perturbed by FFT detail
@@ -2074,8 +2082,18 @@ struct FragOut {
 	let depth = vs.vSeaDepth;
 	let rough = seaDetailSample( lagXZ ).rough;
 	var d = (float4)(0.0);
-	d += oceanDerivatives.Sample( smpAniso4Repeat, float3(lagXZ / ocean.sizes[ 0 ].x, float(0)) ) * ( waterSurfaceCascadeAttenuation( 0, depth ) );
-	d += oceanDerivatives.Sample( smpAniso4Repeat, float3(lagXZ / ocean.sizes[ 1 ].x, float(1)) ) * ( waterSurfaceCascadeAttenuation( 1, depth ) * lerp( 1.0, rough, 0.4 ) );
+#if TW_SAILING
+	let sailDx = ddx( lagXZ );
+	let sailDy = ddy( lagXZ );
+	if ( oceanSailing() ) {
+		d += sailingDerivativesGrad( oceanDerivatives, smpAniso4Repeat, lagXZ, 0, sailDx, sailDy );
+		d += sailingDerivativesGrad( oceanDerivatives, smpAniso4Repeat, lagXZ, 1, sailDx, sailDy );
+	} else
+#endif
+	{
+		d += oceanDerivatives.Sample( smpAniso4Repeat, float3(lagXZ / ocean.sizes[ 0 ].x, float(0)) ) * ( waterSurfaceCascadeAttenuation( 0, depth ) );
+		d += oceanDerivatives.Sample( smpAniso4Repeat, float3(lagXZ / ocean.sizes[ 1 ].x, float(1)) ) * ( waterSurfaceCascadeAttenuation( 1, depth ) * lerp( 1.0, rough, 0.4 ) );
+	}
 	d += oceanDerivatives.Sample( smpAniso4Repeat, float3(lagXZ / ocean.sizes[ 2 ].x, float(2)) ) * ( waterSurfaceCascadeAttenuation( 2, depth ) * rough );
 	d += oceanDerivatives.Sample( smpAniso4Repeat, float3(lagXZ / ocean.sizes[ 3 ].x, float(3)) ) * ( waterSurfaceCascadeAttenuation( 3, depth ) * rough );
 	d *= waterSurface.amplitude;

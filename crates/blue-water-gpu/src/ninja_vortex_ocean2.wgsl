@@ -15,5 +15,4 @@ fn ninja_vortex_host_sim_normal(world: vec3<f32>) -> vec3<f32> {
     if share <= 0.0 { return vec3<f32>(0.0, 0.0, 1.0); }
     return mix(vec3<f32>(0.0, 0.0, 1.0), ninja_vortex_sim_normal(ninja_pd, ninja_clamp, uv), share);
 }
-fn ninja_vortex_scene_light() -> f32 { return 1.0; }
 fn ninja_vortex_admission(grid: vec2<f32>, height_m: f32) -> f32 { return jka_water_sky_admission(grid); }

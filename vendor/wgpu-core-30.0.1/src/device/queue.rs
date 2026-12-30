@@ -754,7 +754,7 @@ impl Queue {
         // Platform validation requires that the staging buffer always be
         // freed, even if an error occurs. All paths from here must call
         // `device.pending_writes.consume`.
-        let mut staging_buffer = StagingBuffer::new(&self.device, data_size)?;
+        let mut staging_buffer = StagingBuffer::new_pooled(&self.device, data_size)?;
 
         let staging_buffer = {
             profiling::scope!("copy");
@@ -791,7 +791,7 @@ impl Queue {
 
         self.device.check_is_valid()?;
 
-        let staging_buffer = StagingBuffer::new(&self.device, buffer_size)?;
+        let staging_buffer = StagingBuffer::new_pooled(&self.device, buffer_size)?;
         let ptr = unsafe { staging_buffer.ptr() };
 
         Ok((staging_buffer, ptr))
@@ -1129,7 +1129,7 @@ impl Queue {
             profiling::scope!("copy aligned");
             // Fast path if the data is already being aligned optimally.
             let stage_size = wgt::BufferSize::new(required_bytes_in_copy).unwrap();
-            let mut staging_buffer = StagingBuffer::new(&self.device, stage_size)?;
+            let mut staging_buffer = StagingBuffer::new_pooled(&self.device, stage_size)?;
             staging_buffer.write(&data[data_layout.offset as usize..]);
             staging_buffer
         } else {
@@ -1144,7 +1144,7 @@ impl Queue {
                 .checked_mul(block_rows_in_copy)
                 .and_then(wgt::BufferSize::new)
                 .unwrap();
-            let mut staging_buffer = StagingBuffer::new(&self.device, stage_size)?;
+            let mut staging_buffer = StagingBuffer::new_pooled(&self.device, stage_size)?;
             for layer in 0..u64::from(size.depth_or_array_layers) {
                 let rows_offset = layer * u64::from(rows_per_image);
                 for row in rows_offset..rows_offset + u64::from(height_in_blocks) {

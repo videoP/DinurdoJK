@@ -339,10 +339,12 @@ pub(in crate::renderer) struct Ghoul2GpuMesh {
     pub(in crate::renderer) last_used: u64,
 }
 
-/// Mesh keys carrying this marker belong to transient dynamic-cut pieces.
-/// They are evicted once unused instead of living until the next map.
-pub(in crate::renderer) const DYNAMIC_CUT_MESH_MARKER: &str = "#dyncut";
-pub(in crate::renderer) const DYNAMIC_CUT_MESH_IDLE_PREPARES: u64 = 600;
+/// Dynamic-cut pieces and wound marks are made during play and never come back once gone.
+/// Their meshes leave the GPU when unused; one that is only out of view is uploaded again.
+pub(in crate::renderer) fn transient_mesh_expired(key: &str, last_used: u64, now: u64) -> bool {
+    const IDLE_PREPARES: u64 = 600;
+    now.saturating_sub(last_used) >= IDLE_PREPARES && (key.contains("#dyncut") || key.contains("#gore"))
+}
 
 pub(in crate::renderer) struct Ghoul2RtComputeMesh {
     pub(in crate::renderer) input_buffer: wgpu::Buffer,
@@ -350,6 +352,8 @@ pub(in crate::renderer) struct Ghoul2RtComputeMesh {
     pub(in crate::renderer) draw_indices_capacity: u64,
     pub(in crate::renderer) bind_group: wgpu::BindGroup,
     pub(in crate::renderer) vertex_count: u32,
+    /// `ghoul2_prepare_serial` of the last prepare that drew this mesh.
+    pub(in crate::renderer) last_used: u64,
 }
 
 #[derive(Clone)]
@@ -393,8 +397,8 @@ pub(in crate::renderer) struct Ghoul2PreparedDraw {
     pub(in crate::renderer) skin_gore: Option<Arc<str>>,
     pub(in crate::renderer) entity_num: u16,
     pub(in crate::renderer) portal_only: bool,
-    pub(in crate::renderer) mesh_key: Arc<str>,
-    pub(in crate::renderer) texture_key: Option<Arc<str>>,
+    pub(in crate::renderer) mesh_key: super::slots::SlotKey,
+    pub(in crate::renderer) texture_key: Option<super::slots::SlotKey>,
     pub(in crate::renderer) alpha_mode: DynamicModelAlphaMode,
     pub(in crate::renderer) wireframe_class: DynamicWireframeClass,
     pub(in crate::renderer) authored_glow: bool,
@@ -409,15 +413,15 @@ pub(in crate::renderer) struct Ghoul2PendingDraw {
     pub(in crate::renderer) skin_gore: Option<Arc<str>>,
     pub(in crate::renderer) entity_num: u16,
     pub(in crate::renderer) portal_only: bool,
-    pub(in crate::renderer) mesh_key: Arc<str>,
-    pub(in crate::renderer) texture_key: Option<Arc<str>>,
+    pub(in crate::renderer) mesh_key: super::slots::SlotKey,
+    pub(in crate::renderer) texture_key: Option<super::slots::SlotKey>,
     pub(in crate::renderer) alpha_mode: DynamicModelAlphaMode,
     pub(in crate::renderer) wireframe_class: DynamicWireframeClass,
     pub(in crate::renderer) authored_glow: bool,
     pub(in crate::renderer) source_material: bool,
     /// Stable material bind-group ID, for material-local Ghoul2 sorting.
     pub(in crate::renderer) texture_binding_id: u64,
-    pub(in crate::renderer) uniform: Ghoul2GpuDrawUniform,
+    /// Submission order, and the index of this draw's record in `scratch_skin_uniforms`.
     pub(in crate::renderer) sequence: u32,
     // Cached sort/probe hash; exact keys are compared before instancing, so
     // collisions cannot combine incompatible GLM surfaces.
@@ -548,7 +552,7 @@ pub(in crate::renderer) struct FxGpuSpritePreparedDraw {
     pub(in crate::renderer) entity_num: u16,
     pub(in crate::renderer) first_instance: u32,
     pub(in crate::renderer) instance_count: u32,
-    pub(in crate::renderer) texture_key: Option<Arc<str>>,
+    pub(in crate::renderer) texture_key: Option<super::slots::SlotKey>,
     pub(in crate::renderer) alpha_mode: DynamicModelAlphaMode,
     pub(in crate::renderer) wireframe_class: DynamicWireframeClass,
     pub(in crate::renderer) authored_glow: bool,
@@ -597,7 +601,7 @@ pub(in crate::renderer) struct DynamicPreparedDraw {
     pub(in crate::renderer) first_index: u32,
     pub(in crate::renderer) index_count: u32,
     pub(in crate::renderer) base_vertex: i32,
-    pub(in crate::renderer) texture_key: Option<Arc<str>>,
+    pub(in crate::renderer) texture_key: Option<super::slots::SlotKey>,
     pub(in crate::renderer) alpha_mode: DynamicModelAlphaMode,
     pub(in crate::renderer) wireframe_class: DynamicWireframeClass,
     pub(in crate::renderer) authored_glow: bool,
@@ -833,7 +837,7 @@ pub(in crate::renderer) struct DynamicModelRenderer {
     /// `r_aoDebug 3` for models (models/ao_debug.rs).
     pub(in crate::renderer) ao_debug: Option<super::ao_debug::ModelAoDebug>,
     pub(in crate::renderer) fallback_bind_group: wgpu::BindGroup,
-    pub(in crate::renderer) textures: HashMap<Arc<str>, DynamicGpuTexture>,
+    pub(in crate::renderer) textures: super::slots::SlotMap<DynamicGpuTexture>,
     pub(in crate::renderer) vertex_buffer: wgpu::Buffer,
     pub(in crate::renderer) index_buffer: wgpu::Buffer,
     pub(in crate::renderer) vertex_capacity: u64,
@@ -861,7 +865,7 @@ pub(in crate::renderer) struct DynamicModelRenderer {
     pub(in crate::renderer) blob_mesh_indices: Vec<u32>,
     pub(in crate::renderer) ground_marker_mesh_vertices: Vec<DynamicModelVertex>,
     pub(in crate::renderer) ground_marker_mesh_indices: Vec<u32>,
-    pub(in crate::renderer) ghoul2_meshes: HashMap<Arc<str>, Ghoul2GpuMesh>,
+    pub(in crate::renderer) ghoul2_meshes: super::slots::SlotMap<Ghoul2GpuMesh>,
     pub(in crate::renderer) ghoul2_prepare_serial: u64,
     /// Frame shader time for `ModelDeform::seconds == None`; set before `prepare`.
     pub(in crate::renderer) deform_seconds: f32,
@@ -926,12 +930,15 @@ pub(in crate::renderer) struct DynamicModelRenderer {
     pub(in crate::renderer) scratch_indices: Vec<u32>,
     pub(in crate::renderer) scratch_bones: Vec<Ghoul2GpuBone>,
     pub(in crate::renderer) scratch_draw_data: Vec<Ghoul2GpuDrawUniform>,
-    pub(in crate::renderer) scratch_bone_offsets: HashMap<usize, u32>,
+    pub(in crate::renderer) scratch_bone_offsets: super::texture_keys::FastMap<usize, u32>,
     pub(in crate::renderer) scratch_skin_pending: Vec<Ghoul2PendingDraw>,
+    /// Draw records by `Ghoul2PendingDraw::sequence`, packed in place. Keeps its
+    /// longest length; only this frame's first `skin_pending.len()` are valid.
+    pub(in crate::renderer) scratch_skin_uniforms: Vec<Ghoul2GpuDrawUniform>,
     /// Reuse adaptive group counts across frames (no per-frame hashmap allocation).
     pub(in crate::renderer) scratch_batch_counts: HashMap<(u64, u32), u32>,
     /// Linear-time cached-group path; these retain allocations across frames.
-    pub(in crate::renderer) scratch_group_lookup: HashMap<(u64, u32), usize>,
+    pub(in crate::renderer) scratch_group_lookup: super::texture_keys::FastMap<(u64, u32), usize>,
     pub(in crate::renderer) scratch_frame_groups: Vec<super::prepare::Ghoul2FrameGroup>,
     pub(in crate::renderer) scratch_group_sort: Vec<usize>,
     pub(in crate::renderer) scratch_group_order: Vec<usize>,
@@ -941,12 +948,11 @@ pub(in crate::renderer) struct DynamicModelRenderer {
     /// GPU cloth (r_clothSolver 1) simulation state and per-frame dispatches.
     pub(in crate::renderer) cloth_gpu: super::cloth_gpu::ClothGpuRenderer,
     pub(in crate::renderer) rt_prepared: bool,
-    // Per-frame (colour map, normal map) pointer pair -> stable key cache.
-    // TextureData is Arc-backed and immutable during prepare, so identical
-    // surfaces can avoid rebuilding the same formatted texture cache key
-    // hundreds of times in crowd scenes. Cleared every frame so allocator
-    // pointer reuse can never alias an older TextureData.
-    pub(in crate::renderer) frame_texture_keys: HashMap<[usize; 3], Arc<str>>,
+    /// Material image addresses -> key into `textures`, so a surface does not
+    /// format and hash its texture key again every frame.
+    pub(in crate::renderer) texture_keys: super::texture_keys::TextureKeyCache,
+    /// r_frameAB 128: rebuild the texture keys every frame.
+    pub(in crate::renderer) rebuild_texture_keys: bool,
     /// Latched `r_picmip` for the authored fishing fish maps.
     pub(in crate::renderer) fish_picmip: u32,
 }

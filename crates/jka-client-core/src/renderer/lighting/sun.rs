@@ -14,6 +14,22 @@ pub(in crate::renderer) fn overcast_direct_fraction(coverage_steps: u8) -> f32 {
     1.0 - 0.92 * coverage.powf(1.35)
 }
 
+/// What the hour, the clouds and falling rain, snow or sand leave of the map's own ambient and minimum light.
+/// The hour is the day/night ratio that the relit lightmaps take (`sky_gain_calibrated` mode 2), never above 1.
+/// Its night level is kept in any weather, so rooms with no other light stay readable. Clouds follow Kasten and
+/// Czeplak's daylight by cloud cover; the particles' part is the one the rain takes from the light grid.
+fn authored_fill_fraction(toward_sun_y: f32, authored_sun_y: f32, cloud_cover: f32, weather_cut: f32) -> f32 {
+    const NIGHT: f32 = 0.15;
+    const STEPS: f32 = 128.0; // A moving clock rewrites the lightmap for changes that can be seen only.
+    let level = |y: f32| {
+        let t = ((y + 0.10) / 0.30).clamp(0.0, 1.0);
+        0.10 + 0.90 * t * t * (3.0 - 2.0 * t)
+    };
+    let hour = (level(toward_sun_y) / level(authored_sun_y)).clamp(NIGHT, 1.0);
+    let weather = (1.0 - 0.75 * cloud_cover.clamp(0.0, 1.0).powf(3.4)) * (1.0 - 0.6 * weather_cut.clamp(0.0, 1.0));
+    ((NIGHT + (hour - NIGHT) * weather) * STEPS).round() / STEPS
+}
+
 /// Positive Y means the sunlight travels downward from below the horizon.
 /// Twilight starts shortly before sunset and reaches full darkness ~10 degrees
 /// below the horizon. Using the existing celestial direction keeps manual time,
@@ -113,7 +129,7 @@ impl Renderer {
     /// Only relit BSPs inherit volumetric cloud coverage. Ordinary JKA
     /// lightmaps/CSM retain their previous lighting without this feature.
     pub(in crate::renderer) fn relight_cloud_coverage_steps(&self) -> u8 {
-        if self.sun_override && self.baked_sun_cache {
+        if self.sun_override {
             (self.overlay_cloud_cover() * 20.0).round() as u8
         } else {
             0
@@ -124,6 +140,23 @@ impl Renderer {
     /// the relit sun is dimmed, so baked, live and model light agree.
     pub(in crate::renderer) fn relight_direct_fraction(&self) -> f32 {
         overcast_direct_fraction(self.relight_cloud_coverage_steps()) * self.relight_weather_fraction()
+    }
+
+    /// The same for the sea and the rivers, whether or not the map is relit.
+    pub(in crate::renderer) fn water_direct_fraction(&self) -> f32 {
+        overcast_direct_fraction((self.overlay_cloud_cover() * 20.0).round() as u8) * self.relight_weather_fraction()
+    }
+
+    /// What multiplies the map's own ambient now: `authored_fill_fraction` and, in Live, the hue of Weather light
+    /// (sand, snow, rain, acid rain) as far as the particles go. Baked takes that hue per receiver when it composes.
+    pub(in crate::renderer) fn relight_fill(&self) -> [f32; 3] {
+        if !self.sun_override { return [1.0; 3]; }
+        let cut = self.weather_sun_cut();
+        let level = authored_fill_fraction(-self.active_sun().direction[1], self.sky_gain_calibration()[1],
+            f32::from(self.relight_cloud_coverage_steps()) / 20.0, cut);
+        let hue = self.entity_weather_light().filter(|_| cut > 0.0 && self.fully_realtime_world())
+            .map_or([1.0; 3], |light| light.hue);
+        hue.map(|c| level * (1.0 + (c - 1.0) * cut))
     }
 
     /// What Weather light (`r_snowWeatherLight`, `r_sandWeatherLight`) leaves of the relit direct light.
@@ -151,7 +184,9 @@ impl Renderer {
             // Pending or low-confidence calibration must not guess: preserve the BSP.
             return self.world.as_ref().and_then(|world| world.sun_bake.auto_strength).unwrap_or(0.0);
         }
-        self.baked_sun_removal.max(f32::from(self.relight_cloud_coverage_steps()) / 20.0)
+        // Live keeps no baked sun cache and never takes the authored sun out.
+        let clouds = if self.baked_sun_cache { self.relight_cloud_coverage_steps() } else { 0 };
+        self.baked_sun_removal.max(f32::from(clouds) / 20.0)
     }
 
     /// Feeds the sun-to-head beam shown while the sun angles are edited. The head
@@ -191,19 +226,19 @@ impl Renderer {
     /// Visual/atmospheric sun may be customized without touching the BSP's
     /// authored world light and its shadow/ambient reconstruction.
     pub(in crate::renderer) fn active_sun(&self) -> DirectionalSun {
-        if self.sun_override || self.sky_sun_custom {
+        if self.sun_override || self.sky_sun_custom || self.relight_sun_color_mode == 2 {
             let mut sun = DirectionalSun::from_q3_angles(
                 self.resolved_sun_color(),
                 self.sun_intensity,
                 self.sun_yaw,
                 self.sun_pitch,
             );
-            // Authored is the map's sun: q3map_sun position and intensity as well as hue.
-            if self.relight_sun_color_mode == 1 {
-                if let Some(map) = self.world.as_ref().and_then(|w| w.sun) {
-                    sun.direction = map.direction;
-                    sun.intensity = map.intensity;
-                }
+            // Closed Sky padlocks (nothing customized the sun) and Authored are
+            // the map's sun: q3map_sun, else the one detected in its lightmaps.
+            if (self.relight_sun_color_mode == 1 || !self.sky_sun_custom) && self.world.is_some() {
+                let map = self.authored_sun();
+                sun.direction = map.direction;
+                sun.intensity = map.intensity;
             }
             return sun;
         }
@@ -226,13 +261,17 @@ impl Renderer {
         }
     }
 
-    /// Original map sun for world lighting when Relight world is disabled.
+    /// Original map sun for world lighting when Relight world is disabled. A
+    /// map without one takes the direction detected in its lightmap shadows, so
+    /// the sky and the character shadows show the same sun.
     pub(in crate::renderer) fn authored_sun(&self) -> DirectionalSun {
-        self.world
-            .as_ref()
+        let world = self.world.as_ref();
+        world
             .and_then(|world| world.sun)
-            .unwrap_or(DirectionalSun {
-                direction: FALLBACK_SUN_DIRECTION,
+            .unwrap_or_else(|| DirectionalSun {
+                direction: world
+                    .and_then(|world| world.sun_bake.shadow_direction())
+                    .map_or(FALLBACK_SUN_DIRECTION, |sun| sun.direction),
                 color: FALLBACK_SUN_COLOR,
                 intensity: FALLBACK_SUN_INTENSITY,
             })
@@ -266,6 +305,11 @@ impl Renderer {
             }
             let peak = sun.color.into_iter().fold(0.0f32, f32::max);
             if peak > 1e-8 { sun.color = sun.color.map(|c| c.max(0.0) / peak); }
+            // The hue alone made a sun at the horizon as strong as at noon: the air dims it too, and the weather's haze.
+            if self.sky_backend == 2 {
+                sun.intensity *= crate::renderer::environment::ponlai::day_curve::sun_at_sea(
+                    f64::from(-sun.direction[1]), sun.color.map(f64::from)) * self.ponlai_relight.sun_haze() * self.blue_water_environment.ponlai_exposure.exp2();
+            }
             // Snow weather shifts the relit sun, so the map and the snow share it.
             sun = self.snow_shift_sun(sun);
         }
@@ -296,6 +340,9 @@ impl Renderer {
                 light.direction = (-toward_moon).to_array();
                 light.color = [0.70, 0.82, 1.0];
                 light.intensity = self.blue_water_environment.effective_moon_intensity() * (255.0 / crate::blue_water_environment::Settings::SUN_REFERENCE_INTENSITY);
+                if self.sky_backend == 2 {
+                    light.intensity *= crate::renderer::environment::ponlai::day_curve::moon_at_sea(f64::from(toward_moon.y));
+                }
             }
         }
         // Clouds scatter the celestial key into the diffuse sky. Keep the
@@ -345,7 +392,7 @@ impl Renderer {
     /// The scene's key light for the rivers (`scene_sky`).
     pub(in crate::renderer) fn river_scene_sun(&self) -> Option<crate::river_slw::SceneSun> {
         if let Some(light) = self.ponlai_relight.light().filter(|_| self.ponlai_lights_scene()) {
-            return crate::river_slw::SceneSun::blue_water(light.direction.to_array(), light.color.to_array(), light.intensity);
+            return crate::river_slw::SceneSun::blue_water(light.direction.to_array(), light.color.to_array(), light.intensity * self.water_direct_fraction());
         }
         let sun = self.map_sky_sun();
         crate::river_slw::SceneSun::classic(sun.direction, sun.color, sun.intensity)

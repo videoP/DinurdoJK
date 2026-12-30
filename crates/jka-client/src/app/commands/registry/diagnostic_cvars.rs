@@ -449,12 +449,6 @@ CvarDef::new("r_riverTileGuard", "2", "1..4", "Sparse river guard ring in tiles 
     app.push_console_line(format!("^3r_riverTileGuard:^7 {} tiles", jka_river::river_tiles::guard_tiles()));
     Ok(())
 }),
-CvarDef::new("r_oceanUpdateSpread", "1", "0|1", "Blue Water ocean FFT pacing (live): 1 spreads each throttled update (r_oceanUpdates > 0) over the rendered frames of its period, computing it for the time it publishes; 0 encodes the whole update on its tick. The original/Hybrid ocean FFT already spreads its phases.", CvarType::Bool, CvarFlags::NONE, LatchScope::None, |_app| CvarValue::Bool(crate::ocean::update_spread()), |app, value| {
-    let CvarValue::Bool(enabled) = value else { unreachable!() };
-    crate::ocean::set_update_spread(enabled);
-    app.push_console_line(format!("^3r_oceanUpdateSpread:^7 {}", if enabled { "1 spread over rendered frames" } else { "0 whole update on its tick" }));
-    Ok(())
-}),
 CvarDef::new("r_riverSolverSpread", "1", "0|1", "River solver pacing (live, same results): 1 encodes each 1/60 s solver frame's substeps as their time comes due, spreading its GPU cost evenly over the rendered frames; 0 encodes whole frames, a burst every 1/60 s (the native reference).", CvarType::Bool, CvarFlags::NONE, LatchScope::None, |_app| CvarValue::Bool(crate::river_runtime::solver_spread()), |app, value| {
     let CvarValue::Bool(enabled) = value else { unreachable!() };
     crate::river_runtime::set_solver_spread(enabled);
@@ -524,6 +518,21 @@ let CvarValue::Bool(enabled) = value else { unreachable!() };
 
 Ok(())
 }),
+CvarDef::new("cg_eventWorkerMin", "32", "2..1024", "Smallest event batch cg_eventWorkers 1 sends to the worker pool; smaller batches are prepared on the CGame thread. Sound decoding is not affected. Session only.", CvarType::Int { min: 2, max: 1024 }, CvarFlags::NONE, LatchScope::None, |_app| CvarValue::Int(event_workers::parallel_min() as i32), |_app, value| {
+    let CvarValue::Int(minimum) = value else { unreachable!() };
+    event_workers::set_parallel_min(minimum as usize);
+    Ok(())
+}),
+CvarDef::new("r_frameAB", "0", "0..255", "Turn shipped renderer optimizations OFF to measure them. Add: 1 concurrent encoder finish; 2 tile-limited HDR blend conversion; 4 mover grouping; 8 cached see-through draws; 16 snow/sand ground pre-draw; 32 plane frustum test (uses the eight-corner test); 64 separate finish for models and see-through draws; 128 model texture keys kept across frames. 0 = normal. Session only.", CvarType::Int { min: 0, max: 255 }, CvarFlags::NONE, LatchScope::None, |_app| CvarValue::Int(i32::from(crate::renderer::frame_ab::mask())), |_app, value| {
+    let CvarValue::Int(mask) = value else { unreachable!() };
+    crate::renderer::frame_ab::set_mask(mask as u8);
+    Ok(())
+}),
+CvarDef::new("r_frameABFlip", "0", "0..10000", "Alternate r_frameAB between 0 and its value every N frames, so one render_perf_capture holds both sides (column frame_ab_mask). 0 = no alternation. Session only.", CvarType::Int { min: 0, max: 10000 }, CvarFlags::NONE, LatchScope::None, |_app| CvarValue::Int(crate::renderer::frame_ab::flip_frames() as i32), |_app, value| {
+    let CvarValue::Int(frames) = value else { unreachable!() };
+    crate::renderer::frame_ab::set_flip_frames(frames as u32);
+    Ok(())
+}),
 CvarDef::new("cg_eventWorkers", "1", "0|1", "Event semantic preparation: 0 CGame thread, 1 dedicated worker pool (default); ordered side effects remain on CGame.", CvarType::Bool, CvarFlags::NONE, LatchScope::None, |app| CvarValue::Bool(app.cg_event_workers), |app, value| {
 let CvarValue::Bool(enabled) = value else { unreachable!() };
 
@@ -535,7 +544,7 @@ let CvarValue::Bool(enabled) = value else { unreachable!() };
                     0
                 };
                 app.push_console_line(if enabled {
-                    format!("^3cg_eventWorkers:^7 ON ({workers} pool thread(s); single-event batches stay inline)")
+                    format!("^3cg_eventWorkers:^7 ON ({workers} pool thread(s); batches below cg_eventWorkerMin stay inline)")
                 } else {
                     "^3cg_eventWorkers:^7 OFF (event preparation runs on the CGame thread)".to_owned()
                 });

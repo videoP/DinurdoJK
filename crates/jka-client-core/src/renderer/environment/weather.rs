@@ -151,7 +151,16 @@ impl Renderer {
         let peak = rgb.into_iter().fold(0.0f32, f32::max);
         let hue = if peak > 1e-6 { rgb.map(|c| c.max(0.0) / peak) } else if rain { [1.0; 3] } else { return 0; };
         // Rain clouds hide most of the sky's own color.
-        let hue = if rain { std::array::from_fn(|i| hue[i] + (RAIN_CLOUD_HUE[i] - hue[i]) * 0.7) } else { hue };
+        let hue = if rain {
+            let clouds = if self.weather.rain.acid() {
+                // Acid rain turns its clouds toward `r_acidRainColor`, more in heavier rain. The share is by eye.
+                let acid = super::super::ninja_snow_volume::acid_vapour(self.weather.rain.tint);
+                let share = 0.7 * self.weather_sun_cut();
+                let acid = acid / acid.max_element().max(1e-6);
+                std::array::from_fn(|i| RAIN_CLOUD_HUE[i] + (acid[i] - RAIN_CLOUD_HUE[i]) * share)
+            } else { RAIN_CLOUD_HUE };
+            std::array::from_fn(|i| hue[i] + (clouds[i] - hue[i]) * 0.7)
+        } else { hue };
         let [r, g, b] = hue.map(|c| (c * 255.0).round() as u32);
         (r | (g << 8) | (b << 16)).max(1)
     }
@@ -359,16 +368,10 @@ impl Renderer {
         }
     }
 
-    /// Hybrid decides "under water" and the underwater cull from the rasterized wave over the eye, not the flat BSP plane.
-    pub(in crate::renderer) fn hybrid_wave_surface_active(&self) -> bool {
-        // Tidewater classifies the eye by its camera water query readback.
-        if self.ocean_enabled && self.ocean_settings.backend == 4 {
-            return self.ocean.as_ref().is_some_and(|gpu| gpu.backend() == 4);
-        }
-        self.ocean_enabled
-            && self.ocean_settings.backend == 2
-            && self.ocean.as_ref().is_some_and(|gpu| gpu.backend() != 0)
-            && (self.ocean_settings.ninja_requested() || self.ocean_settings.blue_water_adapter)
+    /// The drawn wave over the eye, not the flat BSP plane, decides "under water" and the underwater cull:
+    /// the Ninja ocean by its GPU solve, Tidewater by its camera water query, a lake by its relief.
+    pub(in crate::renderer) fn wave_surface_active(&self) -> bool {
+        self.ocean_enabled && self.ocean.is_some()
     }
 
     /// Promoted pool whose footprint (and outline) lies over `eye`; where several
@@ -388,79 +391,13 @@ impl Renderer {
             .map(|(slot, _)| slot)
     }
 
-    /// `hybridwave` command: settings summary plus the last ~600 frames of
-    /// classification, written next to the screenshot the command also queues.
-    pub(in crate::renderer) fn write_hybrid_wave_dump(&self, path: &std::path::Path) {
-        use std::fmt::Write as _;
-        let s = &self.ocean_settings;
-        let mut header = String::new();
-        let _ = writeln!(header, "DinurdoJK hybridwave dump");
-        let _ = writeln!(header, "exe: {:?}", std::env::current_exe().ok());
-        let _ = writeln!(header, "backend={} underwater_mode={} adapter={} hybrid_active={}",
-            s.backend, s.blue_water_underwater_mode, s.blue_water_adapter,
-            self.hybrid_wave_surface_active());
-        let _ = writeln!(header, "waves: {:?}", s.blue_water_waves);
-        let _ = writeln!(header, "underwater_cull_distance={} absorption_distance={}",
-            s.underwater_cull_distance(), s.optics.absorption_distance());
-        let _ = writeln!(header, "sky_extend={} sky_infinite={} extension_mask={:#b}",
-            self.ocean_sky_extend, self.ocean_sky_infinite, self.ocean_extension_mask);
-        let _ = writeln!(header, "now: eye_wave_slot={:?} offset={} correction={:?} camera_water_surface={}",
-            self.eye_wave_slot, self.eye_wave_offset, self.eye_wave_correction, self.camera_water_surface);
-        let _ = writeln!(header, "water_boxes ({}):", self.water_boxes.len());
-        for (i, volume) in self.water_boxes.iter().enumerate() {
-            let _ = writeln!(header, "  [{i}] {volume:?}");
-        }
-        if let Some(world) = &self.world {
-            let _ = writeln!(header, "promoted surfaces ({}):", world.ocean_surfaces.len());
-            for (i, surface) in world.ocean_surfaces.iter().enumerate() {
-                let _ = writeln!(header, "  [{i}] {surface:?} masked={}", world.ocean_masks.is_masked(i));
-            }
-        }
-        match self.eye_wave_log.write(path, &header) {
-            Ok(()) => println!("[HYBRIDWAVE] wrote {}", path.display()),
-            Err(error) => eprintln!("[HYBRIDWAVE] could not write {}: {error}", path.display()),
-        }
-    }
-
     /// Refreshes `eye_wave_slot` / `eye_wave_offset` from the latest probe sample.
-    /// Zero (the flat plane) whenever Hybrid is not classifying by waves.
+    /// Zero (the flat plane) without one.
     pub(in crate::renderer) fn refresh_eye_wave_offset(&mut self, eye: Vec3) {
-        let lakes = self.ocean_enabled && self.ocean_settings.backend == 3;
-        let slot = (lakes || self.hybrid_wave_surface_active()).then(|| self.promoted_pool_over(eye)).flatten();
+        let slot = self.wave_surface_active().then(|| self.promoted_pool_over(eye)).flatten();
         self.eye_wave_slot = slot;
         let sample = slot.and_then(|slot| self.ocean.as_ref()?.eye_wave_sample(slot));
-        self.eye_wave_offset = sample.map_or(0.0, |s| s.offset());
-        self.eye_wave_correction = sample.map(|s| s.correction());
-    }
-
-    /// One classification of the camera against the water for every consumer (`CameraWater`), from the same
-    /// eye solve `refresh_water_boxes` reads. Run after it, with the frame's render size.
-    pub(in crate::renderer) fn classify_camera_water(&mut self, camera: &Camera, width: u32, height: u32) {
-        self.camera_water = if self.camera_water_surface > NO_WATER_SURFACE {
-            crate::renderer::CameraWater::Submerged
-        } else {
-            self.camera_clear_of_water(camera, width, height)
-                .map_or(crate::renderer::CameraWater::Unknown, |clear| match clear {
-                    Some(slot) => crate::renderer::CameraWater::Air { slot },
-                    None => crate::renderer::CameraWater::Near,
-                })
-        };
-    }
-
-    /// None without a fresh eye solve; else the pool when the near plane clears its surface by the sea's
-    /// possible rise since the solve plus the camera's drift across slopes up to `eye_wave::MAX_SLOPE`.
-    fn camera_clear_of_water(&self, camera: &Camera, width: u32, height: u32) -> Option<Option<usize>> {
-        let slot = self.eye_wave_slot?;
-        let ocean = self.ocean.as_ref()?;
-        let sample = ocean.eye_wave_sample(slot)?;
-        let rise_m = ocean.eye_wave_rise_m(&sample)?;
-        let plane = self.world.as_ref()?.ocean_surfaces.get(slot)?.plane_height;
-        let eye = camera.position;
-        let drift = ((eye.x - sample.eye_xz[0]).powi(2) + (eye.z - sample.eye_xz[1]).powi(2)).sqrt();
-        let margin = crate::ocean::near_plane_reach(camera, width, height)
-            + rise_m * crate::ocean::OCEAN_UNITS_PER_METER
-            + crate::ocean::eye_wave::MAX_SLOPE * drift;
-        Some((eye.y - (plane + sample.offset()) > margin).then_some(slot))
+        self.eye_wave_offset = sample.map_or(0.0, |s| s.height);
     }
 
     /// Collects this frame's water volumes (authored oceans first, then promoted

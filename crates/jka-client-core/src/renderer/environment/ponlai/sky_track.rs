@@ -9,9 +9,6 @@ pub(super) fn tables()->&'static Value {
     static DATA:OnceLock<Value>=OnceLock::new();
     DATA.get_or_init(||serde_json::from_str(include_str!("../../../../../../vendor/ponlai/sky-look.json")).expect("Ponlai look export"))
 }
-/// JKA calibration: the display's metered EV over the cycle's base exposure at night (log2 of 2^EV / exposure),
-/// measured at costadelsol 18.98 h (sun -11.5 degrees): EV 22 (P 19) against 25 * 2^12.41.
-const MOON_NIGHT_METER_STOPS:f64=4.95;
 fn num(v:&Value)->f64{v.as_f64().expect("Ponlai look number")}
 fn rgb(v:&Value)->Rgb{std::array::from_fn(|i|num(&v[i]))}
 fn mix(a:f64,b:f64,t:f64)->f64{a+(b-a)*t}
@@ -124,29 +121,35 @@ impl FrameState {
         let t=tables();let mut values=BTreeMap::new();
         macro_rules! s {($k:literal,$v:expr)=>{values.insert($k,vec![$v]);};}
         macro_rules! a {($k:literal,$v:expr)=>{values.insert($k,($v).to_vec());};}
-        let e=day.elevation;let rising=day.rising();let cloud=weather::clouded_share(shares);let overcast_share=shares[3];let n=day.weights(cloud);let illum=11./16.;let tint=day.engine.map_or([1.,0.97,0.9],|v|scale(v.sun_color,1./v.sun_color.iter().copied().fold(0.,f64::max).max(1e-6)));let extinction=Extinction::from(medium);
-        let solar=scale(tint,illum);let moon_above=illum*10_f64.powf(-0.4*14.)*day.engine.map_or(1.,|v|v.moon_intensity/f64::from(crate::blue_water_environment::Settings::FULL_MOON_WORLD_INTENSITY));let moon_gain=day.moon_key_gain;let moon_e=day.moon_elevation;let moon_key_level=moon_above*luma(extinction.sun_transmittance(day.moon_dir[1],view_height_km));
+        let e=day.elevation;let rising=day.rising();let cloud=weather::clouded_share(shares);let overcast_share=shares[3];let n=day.weights(cloud);let illum=11./16.;let night_lift=day.engine.map_or(1.,|_|super::day_curve::night_lift(e));let tint=day.engine.map_or([1.,0.97,0.9],|v|scale(v.sun_color,1./v.sun_color.iter().copied().fold(0.,f64::max).max(1e-6)));let extinction=Extinction::from(medium);
+        // The sun over the air is one light at every hour, as Blue Water's: the engine's sky takes upstream's noon
+        // colour and gain, and the air alone colours the hours. Upstream repaints it (dusk without its blue).
+        let (light_e,light_rising)=if day.engine.is_some(){(super::day_curve::REFERENCE_ELEVATION,false)}else{(e,rising)};
+        let solar=scale(tint,illum);let moon_above=night_lift*illum*10_f64.powf(-0.4*14.)*day.engine.map_or(1.,|v|v.moon_intensity/f64::from(crate::blue_water_environment::Settings::FULL_MOON_WORLD_INTENSITY));let moon_gain=day.moon_key_gain;let moon_e=day.moon_elevation;let moon_key_level=moon_above*luma(extinction.sun_transmittance(day.moon_dir[1],view_height_km));
         let moon_key=rgb(&t["moonKey"]["colour"]);let key_luma=num(&t["moonKeyLuminance"]);let moon_key_color=scale(moon_key,moon_key_level*moon_gain/key_luma);
         let r=num(&t["moonHue"]["red"])/num(&t["moonKey"]["red"]);let b=num(&t["moonHue"]["blue"])/num(&t["moonKey"]["blue"]);let moon_hue=scale([r,1.,b],key_luma/luma(mul(moon_key,[r,1.,b])));
-        let day_sky_moon=weather::day_sky_at(w.moon_sky,w.moon_sky_exponent,moon_e);let day_sky=weather::day_sky_at(w.day_sky,w.day_sky_exponent,e);
+        let day_sky_moon=weather::day_sky_at(w.moon_sky,w.moon_sky_exponent,moon_e);let day_sky=weather::day_sky_at(w.day_sky,w.day_sky_exponent,light_e);
         let moon_sky=scale(rgb(&t["moonSkyHue"]),moon_gain*moon_above*luma(sky_gain(t,moon_e,false,cloud,day_sky_moon)));let moon_beam=scale(rgb(&t["moonSkyHue"]),moon_gain*moon_above*luma(sky_gain(t,moon_e,false,cloud,1.)));
-        let sun_illuminance=mul(solar,sky_gain(t,e,rising,cloud,day_sky));let sun_visible=Extinction::sun_visible_share(day.sun_dir[1],view_height_km,SUN_SETTING_RADIUS);
-        let sun_beam=scale(mul(solar,sky_gain(t,e,rising,cloud,1.)),mix(1.,sun_visible,overcast_share));let sun_color=if sun_visible>0.{scale(key_hue(t,extinction.sun_transmittance(day.sun_dir[1],view_height_km),tint,rising),sun_visible*illum)}else{[0.;3]};
-        let gap_sun=clear_sky(t,e,rising,0.)/clear_sky(t,e,rising,cloud);let gap_moon=clear_sky(t,moon_e,false,0.)/clear_sky(t,moon_e,false,cloud);
+        let sun_illuminance=mul(solar,sky_gain(t,light_e,light_rising,cloud,day_sky));let sun_visible=Extinction::sun_visible_share(day.sun_dir[1],view_height_km,SUN_SETTING_RADIUS);
+        let sun_beam=scale(mul(solar,sky_gain(t,light_e,light_rising,cloud,1.)),mix(1.,sun_visible,overcast_share));let sun_color=if sun_visible>0.{scale(key_hue(t,extinction.sun_transmittance(day.sun_dir[1],view_height_km),tint,light_rising),sun_visible*illum)}else{[0.;3]};
+        let gap_sun=clear_sky(t,light_e,light_rising,0.)/clear_sky(t,light_e,light_rising,cloud);let gap_moon=clear_sky(t,moon_e,false,0.)/clear_sky(t,moon_e,false,cloud);
         let moon_key_above=mul(moon_key_color,moon_hue);let key_above=add(scale(sun_color,by_elevation(&t["lowKey"],e,"gain")),moon_key_above);
         let floor=moon_key_level*moon_e.to_radians().sin().max(0.)*num(&t["nightAmbientShare"])/std::f64::consts::PI*n.ambient;let night_ambient=scale(rgb(&t["nightAmbientHue"]),floor);
-        // Host airglow is a visible radiance floor, not an exposure-meter input.
-        let controls=day.engine.map_or([0.,1.,1.,0.],|v|[v.night_sky*day.night_visibility/day.exposure.max(1.),v.sun_size.clamp(0.1,30.),v.moon_size.clamp(0.1,30.),f64::from(v.sun_experiments)]);
+        // Host airglow is a visible radiance floor.
+        let controls=day.engine.map_or([0.,1.,1.,0.],|v|[v.night_sky*day.night_visibility*night_lift/super::day_cycle::NIGHT_EXPOSURE,v.sun_size.clamp(0.1,30.),v.moon_size.clamp(0.1,30.),1.]);
         a!("engine.skyControls",controls);
-        let mut land=land_sky(t,e,rising,cloud);let clouded=weather::clouded_high_sun(e,shares,12.);if clouded>0.{let row=&t["cloudLightTint"];for i in 0..3{land[i]=num(&row[i]);}land[3]=num(&row[3])*clouded;}
-        let overcast=smooth(0.65,0.98,w.coverage);let base_exposure=day.exposure*(1.+3.7*overcast*day.daylight*(1.-0.7*w.rain))*(1.+overcast*day.overcast_adaptation);let night_level=day.night_sky_level.min(1.);
-        // Upstream (SkyTrack.ts) holds the disc's display through `nightSkyLevel` = nightSky*nightGain/the cycle's
-        // base exposure, which its comment says "follows the metered exposure". Through the blue hour it does not:
-        // from -1 to -7 degrees the base exposure rises about one stop while the meter rises about ten, so the
-        // disc (and its glow) clipped white over the twilight horizon. Hold the disc to the display it has at night
-        // against the display's own metered EV: never brighter than night, unchanged at night.
-        let moon_level=night_level*day.engine.and_then(|v|v.display_ev).map_or(1.,|ev|(day.exposure*2_f64.powf(MOON_NIGHT_METER_STOPS-ev)).min(1.));
-        let moon_color=scale([0.04,0.041,0.043],0.32*day.moon_visibility*moon_level*w.direct_visibility);let star_visibility=day.night_visibility*n.stars*(1.-0.22*day.moon_visibility)*night_level*w.ambient_gain;
+        // Fog droplets take the sun's beam past the air table, and the engine's beam is noon's at every hour: this is
+        // what the air and the horizon leave of it, against noon. Upstream's beam carries its own hours.
+        let fog_sun=if day.engine.is_some(){let noon=extinction.sun_transmittance(super::day_curve::REFERENCE_ELEVATION.to_radians().sin(),view_height_km);let now=extinction.sunlight_at(day.sun_dir[1],view_height_km,SUN_SETTING_RADIUS);std::array::from_fn(|i|(now[i]/noon[i].max(1e-6)).min(1.))}else{[1.;3]};
+        a!("engine.fogSun",fog_sun);
+        let mut land=land_sky(t,light_e,light_rising,cloud);let clouded=weather::clouded_high_sun(e,shares,12.);if clouded>0.{let row=&t["cloudLightTint"];for i in 0..3{land[i]=num(&row[i]);}land[3]=num(&row[3])*clouded;}
+        let overcast=smooth(0.65,0.98,w.coverage);// The engine only gives back what a weather takes off its own sky light (`day_sky`, the overcast deck's), the
+        // same at every hour, and shows a closed sky darker than an open one (`day_curve::CLOSED_SKY`, `RAIN_STOPS`). Upstream opens up
+        // under every closed deck, to 28x at a low sun, and meters the rest.
+        let base_exposure=day.exposure*if day.engine.is_some(){(1.+3.7*overcast*(1.-w.day_sky.clamp(0.,1.)))*mix(1.,super::day_curve::CLOSED_SKY,overcast.max(w.fog))*2_f64.powf(-super::day_curve::RAIN_STOPS*w.rain)}
+            else{(1.+3.7*overcast*day.daylight*(1.-0.7*w.rain))*(1.+overcast*day.overcast_adaptation)};// Upstream's level follows its base exposure; the engine's sky holds the night's own at every hour.
+        let night_level=(if day.engine.is_some(){super::day_cycle::NIGHT_SKY_LEVEL*night_lift}else{day.night_sky_level}).min(1.);
+        let moon_color=scale([0.04,0.041,0.043],0.32*day.moon_visibility*night_level*w.direct_visibility);let star_visibility=day.night_visibility*n.stars*(1.-0.22*day.moon_visibility)*night_level*w.ambient_gain;
         let key=scale(key_above,w.direct_visibility);let key= mix3(key,[luma(key);3],overcast*mix(num(&t["keyDeckWhite"]),1.,w.rain));let solar_display=scale(solar,w.direct_visibility);
         let sun_share=if luma(key_above)>0.{(luma(key_above)-luma(moon_key_above)).max(0.)/luma(key_above)}else{0.};let deck_day=weather::overcast_deck_light(e);let seen_night=2_f64.powf(-w.seen_night*n.display);let floor_sun=1.-overcast_share*sun_share*(1.-weather::overcast_floor_sun(e));
         let row=|k:&str|->f64{(0..4).map(|i|shares[i]*tune.cloud(i,k)).sum()};let base=row("base");let thickness=(row("top")-base).max(100.);let middle=(base+thickness/2.)/1000.;let k=0.75*(1.-0.8)*thickness*0.6*w.density*(0.019/0.9);let transmission=if k>1e-6{((1.+k)/(1.+k*(1.-0.92))).ln()/(k*0.92)}else{1.};

@@ -442,28 +442,95 @@ pub(in crate::renderer::lighting) fn valid_local([w,h]:[u32;2],words:&[u32])->bo
         && words.get(..4)==Some(&[LOCAL_MAGIC,w,h,words.len() as u32][..])
         && words[4..7].iter().all(|&v| {let f=f32::from_bits(v);f.is_finite() && f>0.0})
 }
-// Preserve the celestial directory and coordinates. GPU header word 3 (the
-// CPU cache's length) becomes a row-aligned offset to the RGB page. The CPU
-// payloads remain independent for time-of-day reuse and disk validation.
-// Each tile's packed Y coordinate is relative to its own <=4096-row page;
-// the shaders add the RGB page's row offset after unpacking. A capable GPU
-// can therefore hold both independent 64 MiB pages in an 8192-row texture.
+// GPU layout. The CPU/disk payloads keep one directory entry per lightmap
+// texel; almost all are empty, so the upload compacts them to two levels: one
+// word per 8x8 block of texels (0 = no tile in it, else the word address of
+// the block's 64 entries). Header: [0] first row of the celestial tiles,
+// [3] address of the RGB block table (0 = no RGB tiles), [4..7] RGB scales,
+// [7] first row of the RGB tiles. The celestial block table follows the header.
+// An entry's Y is relative to its own tile rows, which keeps it in 12 bits.
+const GPU_HEADER:usize=16;
+const BLOCK:usize=8;
+fn compact_directory(entries:&[u32],w:usize,h:usize,rows:usize,out:&mut Vec<u32>) {
+    let columns=w.div_ceil(BLOCK);
+    let table=out.len();
+    out.resize(table+columns*h.div_ceil(BLOCK),0);
+    for (i,&entry) in entries.iter().enumerate() {
+        if entry==0 {continue;}
+        let (x,y)=(i%w,i/w);
+        let slot=table+y/BLOCK*columns+x/BLOCK;
+        if out[slot]==0 {
+            out[slot]=out.len() as u32;
+            out.resize(out.len()+BLOCK*BLOCK,0);
+        }
+        let leaf=out[slot] as usize;
+        out[leaf+y%BLOCK*BLOCK+x%BLOCK]=entry-((rows as u32)<<12);
+    }
+}
 pub(in crate::renderer::lighting) fn combine_detail(size:[u32;2],sun:&[u32],local:&[u32],limit:u32)->(Vec<u32>,bool,bool) {
     let has_sun=valid(size,sun);
     let has_local=valid_local(size,local);
-    if !has_sun && !has_local {return (Vec::new(),false,false);}
-    let mut words=if has_sun {sun.to_vec()} else {vec![0;directory_rows(size[0] as usize,size[1] as usize)*ATLAS_WIDTH]};
-    let offset=words.len();
-    let include_local=has_local && offset+local.len()<=ATLAS_WIDTH*limit.min(8192) as usize;
-    if include_local {words.extend_from_slice(local);}
-    words[3]=if include_local {offset as u32} else {0};
-    if !has_sun && !include_local {return (Vec::new(),false,false);}
-    (words,has_sun,include_local)
+    let (w,h)=(size[0] as usize,size[1] as usize); let n=w*h;
+    let sun_rows=directory_rows(w,h);
+    let local_rows=(LOCAL_HEADER+n).div_ceil(ATLAS_WIDTH);
+    let sun_tiles=if has_sun {&sun[sun_rows*ATLAS_WIDTH..]} else {&[][..]};
+    let build=|include_local:bool| {
+        let mut words=vec![0u32;GPU_HEADER];
+        // Without celestial tiles this is an all-zero block table.
+        compact_directory(if has_sun {&sun[HEADER..HEADER+n]} else {&[][..]},w,h,sun_rows,&mut words);
+        if include_local {
+            words[3]=words.len() as u32;
+            words[4..7].copy_from_slice(&local[4..7]);
+            compact_directory(&local[LOCAL_HEADER..LOCAL_HEADER+n],w,h,local_rows,&mut words);
+        }
+        words.resize(words.len().next_multiple_of(ATLAS_WIDTH),0);
+        words[0]=(words.len()/ATLAS_WIDTH) as u32;
+        words.extend_from_slice(sun_tiles);
+        if include_local {
+            words[7]=(words.len()/ATLAS_WIDTH) as u32;
+            words.extend_from_slice(&local[local_rows*ATLAS_WIDTH..]);
+        }
+        words
+    };
+    if has_local {
+        let words=build(true);
+        if words.len()<=ATLAS_WIDTH*limit.min(8192) as usize {return (words,has_sun,true);}
+    }
+    if has_sun {(build(false),true,false)} else {(Vec::new(),false,false)}
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Every texel finds the same tile through the GPU's two-level table as
+    /// through the CPU page's flat directory.
+    fn assert_same_tiles([w,h]:[u32;2],page:&[u32],header:usize,gpu:&[u32],table:usize,row:usize) {
+        let (w,h)=(w as usize,h as usize);
+        for y in 0..h {for x in 0..w {
+            let entry=page[header+y*w+x];
+            let leaf=gpu[table+y/BLOCK*w.div_ceil(BLOCK)+x/BLOCK] as usize;
+            let found=if leaf==0 {0} else {gpu[leaf+y%BLOCK*BLOCK+x%BLOCK]};
+            assert_eq!(entry==0,found==0,"{x} {y}");
+            if entry==0 {continue;}
+            assert_eq!(entry&0xff000fff,found&0xff000fff);
+            let side=LEVEL_SIDES[(entry>>30) as usize];
+            let (px,from,to)=((entry&4095) as usize,((entry>>12)&4095) as usize,((found>>12)&4095) as usize+row);
+            for sy in 0..side {
+                let (a,b)=((from+sy)*ATLAS_WIDTH+px,(to+sy)*ATLAS_WIDTH+px);
+                assert_eq!(page[a..a+side],gpu[b..b+side]);
+            }
+        }}
+    }
+    #[test]
+    fn gpu_directory_finds_every_tile_across_blocks() {
+        let size=[21u32,19]; let n=21*19;
+        let flux=vec![0.0;n];
+        let cells=(0..n).step_by(7).map(|i|(i,[(80+i%170) as u8;64])).collect();
+        let (pages,_,_)=pack_pages(&[size],&[flux],&[cells]);
+        let (gpu,has_sun,has_local)=combine_detail(size,&pages[0],&[],4096);
+        assert!(has_sun&&!has_local); assert_eq!(gpu[3],0);
+        assert_same_tiles(size,&pages[0],HEADER,&gpu,GPU_HEADER,gpu[0] as usize);
+    }
     fn lookup(words:&[u32],w:usize,h:usize,x:f32,y:f32)->f32 {
         if words.is_empty(){return 0.0;}
         let x=x.clamp(0.0,(w*8-1) as f32); let y=y.clamp(0.0,(h*8-1) as f32);
@@ -506,12 +573,12 @@ mod tests {
         }
         let (sun,_,_)=pack_pages(&[size],&[vec![0.0;n]],&[vec![(4,[255;64])]]);
         let (both,has_sun,has_local)=combine_detail(size,&sun[0],&local,4096);
-        assert!(has_sun&&has_local); assert_eq!(both[3] as usize,sun[0].len());
-        assert_eq!(&both[4..sun[0].len()],&sun[0][4..]);
-        assert_eq!(&both[both[3] as usize..],local.as_slice());
+        assert!(has_sun&&has_local); assert_eq!(both[4..7],local[4..7]);
+        assert_same_tiles(size,&sun[0],HEADER,&both,GPU_HEADER,both[0] as usize);
+        assert_same_tiles(size,&local,LOCAL_HEADER,&both,both[3] as usize,both[7] as usize);
         let (lamp_only,has_sun,has_local)=combine_detail(size,&[],&local,4096);
-        assert!(!has_sun&&has_local); assert_eq!(lamp_only[4+4],0);
-        assert_eq!(&lamp_only[lamp_only[3] as usize..],local.as_slice());
+        assert!(!has_sun&&has_local); assert_eq!(lamp_only[GPU_HEADER],0);
+        assert_same_tiles(size,&local,LOCAL_HEADER,&lamp_only,lamp_only[3] as usize,lamp_only[7] as usize);
     }
     #[test] fn exact_full_support_and_coarse_knot() {
         let size=[3,3]; let flux=vec![0.,1.,0.,1.,0.,1.,0.,1.,0.];

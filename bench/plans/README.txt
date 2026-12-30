@@ -2,7 +2,7 @@ Bench plans
 ===========
 
 Run:      bench.cmd bench\plans\deluxe.bench
-          bench.cmd bench\plans\ocean.bench   (GodotOcean cost on RaceArena_Pro)
+          bench.cmd bench\plans\ocean.bench   (ocean on/off on RaceArena_Pro)
 Options:  --launches N   override launches        --only a,b   run only those cases
           --dry-run      print launch commands only
 Output:   bench\results\<plan>-<timestamp>.txt  (summary report; give this to Claude)

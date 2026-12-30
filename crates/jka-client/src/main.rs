@@ -560,7 +560,7 @@ fn main() -> std::process::ExitCode {
                         stats.worker_count,
                     );
                 }
-                for line in scene::auto4_audit_lines(&map) {
+                for line in scene::auto4_audit_lines(&map, renderer::audit_world_program) {
                     println!("{line}");
                 }
                 // Ocean promotion audit: which authored faces become the FFT

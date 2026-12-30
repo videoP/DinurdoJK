@@ -273,6 +273,8 @@ pub struct Device {
     pub(crate) instance_flags: wgt::InstanceFlags,
     pub(crate) deferred_destroy: Mutex<Vec<DeferredDestroy>>,
     pub(crate) usage_scopes: UsageScopePool,
+    /// DinurdoJK patch: idle upload buffers, see [`crate::resource::StagingPool`].
+    pub(crate) staging_pool: Mutex<crate::resource::StagingPool>,
     pub(crate) indirect_validation: Option<crate::indirect_validation::IndirectValidation>,
     // Optional so that we can late-initialize this after the queue is created.
     pub(crate) timestamp_normalizer:
@@ -323,6 +325,12 @@ impl Drop for Device {
         }
         if let Some(timestamp_normalizer) = self.timestamp_normalizer.take() {
             timestamp_normalizer.dispose(self.raw.as_ref());
+        }
+        // DinurdoJK patch: every in-flight staging buffer holds an `Arc<Device>`,
+        // so only idle ones are left here.
+        let idle_staging = mem::take(&mut *self.staging_pool.lock());
+        for buffer in idle_staging.into_buffers() {
+            unsafe { self.raw.destroy_buffer(buffer) };
         }
         unsafe {
             self.raw.destroy_buffer(zero_buffer);
@@ -558,6 +566,7 @@ impl Device {
             instance_flags,
             deferred_destroy: Mutex::new(rank::DEVICE_DEFERRED_DESTROY, Vec::new()),
             usage_scopes: Mutex::new(rank::DEVICE_USAGE_SCOPES, Default::default()),
+            staging_pool: Mutex::new(rank::DEVICE_STAGING_POOL, Default::default()),
             timestamp_normalizer: OnceCellOrLock::new(),
             indirect_validation,
         })

@@ -2,6 +2,7 @@
 #define TW_SHARED_71BFF362A677
 // ---- underwater
 #include "tw_shore_field.slang"
+#include "tw_sailing_sea.slang"
 
 struct UnderwaterLongWaves { float height; float2 slope; float foam;};
 
@@ -12,12 +13,11 @@ UnderwaterLongWaves underwaterLongWaves( float2 xz, float texel ) {
 	var h = 0.0;
 	var slope = (float2)(0.0);
 	for ( var c = 0; c < 3; c++ ) {
-		let uv = xz / ocean.sizes[ c ].x;
 		let att = waterSurfaceCascadeAttenuation( c, seaDepth );
 		let lvl = max( 2.0, log2( texel * 256.0 / ocean.sizes[ c ].x ) );
-		h += oceanDisplacement.SampleLevel( smpLinearRepeat, float3(uv, float(c)), lvl ).y * att;
+		h += oceanDisplacementAt( oceanDisplacement, xz, c, lvl ).y * att;
 		if ( c < 2 ) {
-			let d = oceanDerivatives.SampleLevel( smpLinearRepeat, float3(uv, float(c)), lvl );
+			let d = oceanDerivativesAt( oceanDerivatives, xz, c, lvl );
 			slope += float2( d.x, d.y ) * att;
 		}
 	}
@@ -45,7 +45,7 @@ float3 underwaterSigT(  ) { return frame.waterAbsorption + frame.waterScattering
 float underwaterMeanLevel( float2 xz ) {
 	var h = 0.0;
 	for ( var c = 0; c < 2; c++ ) {
-		h += oceanDisplacement.SampleLevel( smpLinearRepeat, float3(xz / ocean.sizes[ c ].x, float(c)), 3.0 ).y;
+		h += oceanDisplacementAt( oceanDisplacement, xz, c, 3.0 ).y;
 	}
 
 	let beach = shoreAt(xz);

@@ -12,12 +12,6 @@ use crate::ui::{FxGeometryMode, Ghoul2BatchMode, Ghoul2SkinningMode, PvsMode, Vi
 
 const PVS: [PvsMode; 4] = [PvsMode::Off, PvsMode::Minimal, PvsMode::Full, PvsMode::Auto];
 const THREE: [&str; 3] = ["CPU", "CPU workers", "GPU"];
-const MESH_SEGMENTS: [u32; 3] = [64, 128, 256];
-const MESH_LEVELS: [u32; 4] = [6, 7, 8, 9];
-const TOLERANCES: [f32; 6] = [0.5, 1.0, 2.0, 4.0, 8.0, 16.0];
-const SCREEN_LOD: [f32; 5] = [0.0, 1.0, 2.0, 4.0, 8.0];
-const SSR_STEPS: [u32; 6] = [4, 8, 12, 16, 24, 32];
-const BOUNDARY: [(u8, &str); 4] = [(0, "Exact"), (3, "Exact binned"), (1, "Box/PVS"), (2, "Off/test")];
 
 impl App {
     pub(super) fn optimization_rows(&self, rows: &mut Rows) -> (String, String) {
@@ -66,7 +60,7 @@ impl App {
             "1 baseline, 2 draws singleton visible groups directly. Keeps map-load packing and GPU-driven behaviour. Session only.",
             "r_worldCompactMinDraws", &[("1", "Baseline"), ("2", "Singletons direct")], &self.cv("r_worldCompactMinDraws"));
         rows.cvar_choice("Encoder finish threads",
-            "0 original encoder; 1 split world/model-post encoders finished serially; 2 finish world on a persistent worker concurrently with remaining recording (default). Same-frame ordered submit. CPU raster at any MSAA level; not used with map water, optics, RT or planar views. Session only.",
+            "0 original encoder; 1 split world/model-post encoders finished serially; 2 finish world on a persistent worker concurrently with remaining recording (default). Same-frame ordered submit. CPU raster at any MSAA level; not used with RT. Session only.",
             "r_encoderFinishThreads", &[("0", "Original"), ("1", "Split"), ("2", "Concurrent")], &self.cv("r_encoderFinishThreads"));
         rows.cvar_switch("Reverse lightmap fold (experimental)",
             "Experimental OpenJK reverse lightmap modulation fold. Rebuilds GPU world batches from the cached source when toggled (no BSP/asset reparse); may briefly stall during upload.",
@@ -148,7 +142,7 @@ impl App {
             "r_fxParticleSimulation", self.cv_on("r_fxParticleSimulation"));
         rows.disable_last(!gpu_fx);
         rows.cvar_switch("Event worker queue",
-            "Client event preparation on workers. Multi-event receive batches are prepared on a worker pool, then all side effects apply in the original queue order; off does it on the CGame thread. Single-event batches stay inline.",
+            "Client event preparation on workers. Multi-event receive batches are prepared on a worker pool, then all side effects apply in the original queue order; off does it on the CGame thread. Small batches (below cg_eventWorkerMin) stay inline.",
             "cg_eventWorkers", self.cg_event_workers);
 
         rows.section("Grass & rain");
@@ -201,81 +195,8 @@ impl App {
         rows.section("Ocean");
         rows.switch(act(|app, value| if let Value::Bool(on) = value { app.edit_shared_ocean(|o| o.surface_pixels = on) }),
             "Render ocean surface pixels (A/B)",
-            "Turns off all ocean surface draws. Including native Blue Water and infinite water; FFT, water interaction and CPU mesh updates keep running. For benchmarking.",
+            "Turns off all ocean surface draws. The simulation keeps running. For benchmarking.",
             "r_oceanSurfacePixels", o.surface_pixels);
         rows.set_default(Some(Value::Bool(d.surface_pixels)));
-        rows.cvar_switch("Skip idle underwater optics",
-            "No optics capture when nothing can use it. Skips the underwater optics capture while the camera is dry and no ocean surface is on screen.",
-            "r_oceanOpticsCull", self.cv_on("r_oceanOpticsCull"));
-        let labels = |values: &[u32]| values.iter().map(u32::to_string).collect::<Vec<_>>();
-        let segments = labels(&MESH_SEGMENTS);
-        rows.choice(act(|app, value| if let Value::Index(k) = value {
-                if let Some(&n) = MESH_SEGMENTS.get(k) { app.edit_shared_ocean(|o| o.blue_water_mesh_segments = n as _) }
-            }),
-            "Native mesh segments", "Blue Water mesh density. 64, 128 (reference) or 256; rebuilds native mesh buffers.",
-            "r_blueWaterMeshSegments", &segments.iter().map(String::as_str).collect::<Vec<_>>(),
-            MESH_SEGMENTS.iter().position(|n| *n as f64 == o.blue_water_mesh_segments as f64).unwrap_or(usize::MAX));
-        let levels = labels(&MESH_LEVELS);
-        rows.choice(act(|app, value| if let Value::Index(k) = value {
-                if let Some(&n) = MESH_LEVELS.get(k) { app.edit_shared_ocean(|o| o.blue_water_mesh_levels = n as _) }
-            }),
-            "Native clipmap levels", "Blue Water clipmap rings. 6 to 9, reference 9; fewer rings reduce horizon reach.",
-            "r_blueWaterMeshLevels", &levels.iter().map(String::as_str).collect::<Vec<_>>(),
-            MESH_LEVELS.iter().position(|n| *n as f64 == o.blue_water_mesh_levels as f64).unwrap_or(usize::MAX));
-        rows.choice(act(|app, value| if let Value::Index(k) = value { app.edit_shared_ocean(|o| o.adaptive_mesh = k.min(2) as _) }),
-            "Adaptive ocean geometry",
-            "Curvature-based mesh LOD. Rings is a conservative whole-ring LOD; Local is experimental per-tile wave-curvature LOD with GPU geomorph and stitched edges. All modes keep screen-space LOD.",
-            "", &["Off", "Rings", "Local"], (o.adaptive_mesh as usize).min(2));
-        rows.choice(act(|app, value| if let Value::Index(k) = value {
-                if let Some(&t) = TOLERANCES.get(k) { app.edit_shared_ocean(|o| o.adaptive_mesh_tolerance = t) }
-            }),
-            "Local mesh tolerance",
-            "Allowed geometric error in Local mode. Higher = fewer triangles, possibly more visible error; 1x keeps the original thresholds.",
-            "", &["0.5x", "1x", "2x", "4x", "8x", "16x"], TOLERANCES.iter().position(|t| *t == o.adaptive_mesh_tolerance).unwrap_or(usize::MAX));
-        rows.choice(act(|app, value| if let Value::Index(k) = value {
-                if let Some(&t) = SCREEN_LOD.get(k) { app.edit_shared_ocean(|o| o.screen_lod_pixels = t) }
-            }),
-            "Screen-space mesh LOD",
-            "Decimates outer rings at shallow angles. The nearest three rings are protected when adaptive mesh is Off; with it on, both combine. Boundary vertices stay stitched. Default Off.",
-            "r_oceanScreenLodPixels", &["Off", "1px", "2px", "4px", "8px"], SCREEN_LOD.iter().position(|t| *t == o.screen_lod_pixels).unwrap_or(usize::MAX));
-        rows.dropdown(act(|app, value| if let Value::Index(k) = value { app.edit_shared_ocean(|o| o.pixel_detail_mode = k.min(5) as _) }),
-            "Expensive pixel detail",
-            "Shades the water at reduced resolution. The original material on real 1/2 or 1/4 resolution targets, depth-aware upscaled against full-resolution geometry. Far modes blend to full shading near the camera. Adaptive 2x2 shades full resolution only where the 2x2 image would visibly differ (edges, crests, glints, foam lace); not hardware VRS.",
-            "r_oceanPixelDetail", &["Full", "2x2", "4x4", "Far 2x2", "Far 4x4", "Adaptive 2x2"], (o.pixel_detail_mode as usize).min(5));
-        if matches!(o.pixel_detail_mode, 3 | 4) {
-            rows.slider(act(|app, value| if let Value::Number(n) = value { app.edit_shared_ocean(|o| o.pixel_detail_distance = n) }),
-                "Detail falloff distance", "Full shading within this many metres. Coarse shading outside.",
-                "", o.pixel_detail_distance, 1.0, 1000.0, 1.0);
-            rows.set_default(Some(Value::Number(d.pixel_detail_distance)));
-            rows.display_last(&format!("{:.0} m", o.pixel_detail_distance));
-        }
-        if o.pixel_detail_mode == 5 {
-            rows.slider(act(|app, value| if let Value::Number(n) = value { app.edit_shared_ocean(|o| o.pixel_detail_contrast = n) }),
-                "Adaptive contrast", "How much a 2x2 block may bend before full shading. Lower = more full-resolution blocks: closer to Full, slower.",
-                "", o.pixel_detail_contrast, 0.001, 0.2, 0.001);
-            rows.set_default(Some(Value::Number(d.pixel_detail_contrast)));
-            rows.display_last(&format!("{:.1} %", o.pixel_detail_contrast * 100.0));
-        }
-        let steps = labels(&SSR_STEPS);
-        rows.choice(act(|app, value| if let Value::Index(k) = value {
-                if let Some(&n) = SSR_STEPS.get(k) { app.edit_shared_ocean(|o| o.blue_water_ssr_steps = n as _) }
-            }),
-            "SSR trace steps", "Compile-time SSR ray budget. 16 is upstream; fewer can speed water-heavy views but reduce hit quality. Rebuilds only the native surface shader.",
-            "r_blueWaterSSRSteps", &steps.iter().map(String::as_str).collect::<Vec<_>>(),
-            SSR_STEPS.iter().position(|n| *n as f64 == o.blue_water_ssr_steps as f64).unwrap_or(usize::MAX));
-        rows.choice(act(|app, value| if let Value::Index(k) = value {
-                if let Some(&(mode, _)) = BOUNDARY.get(k) { app.edit_shared_ocean(|o| o.blue_water_boundary_mode = mode as _) }
-            }),
-            "JKA boundary tests", "Water footprint test. Exact binned uses per-tile triangle candidates and keeps the precise footprint/PVS test.",
-            "r_blueWaterBoundaryMode", &BOUNDARY.iter().map(|(_, l)| *l).collect::<Vec<_>>(),
-            BOUNDARY.iter().position(|(m, _)| *m as f64 == o.blue_water_boundary_mode as f64).unwrap_or(usize::MAX));
-        rows.switch(act(|app, value| if let Value::Bool(on) = value { app.edit_shared_ocean(|o| o.blue_water_adapter = on) }),
-            "Legacy wave adapter (A/B)", "Feeds old JKA water textures. Off leaves them stale; the native surface keeps using Blue Water waves.",
-            "r_blueWaterAdapter", o.blue_water_adapter);
-        if o.backend == 2 && o.hybrid_caustics_mode == 3 {
-            rows.switch(act(|app, value| if let Value::Bool(on) = value { app.edit_shared_ocean(|o| o.hybrid_caustics_fast = on) }),
-                "Fast caustic receiver (A/B)", "Three normal taps per caustic pixel instead of four. Slightly less stable focusing; keeps exact outline and scene-depth tests.",
-                "", o.hybrid_caustics_fast);
-        }
     }
 }

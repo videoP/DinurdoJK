@@ -1084,7 +1084,7 @@ app_cvars! {
     }
 
     APP_R_RAINWEATHERLIGHT {
-        runtime: CvarDef::new("r_rainWeatherLight", "1", "0|1", "Rain clouds dim the map's sun with the rain amount and turn its sky and sky light grey. Rooms the sky does not reach keep the map's light. 0 keeps the map's light and sky.",
+        runtime: CvarDef::new("r_rainWeatherLight", "1", "0|1", "Rain clouds dim the map's sun with the rain amount and turn its sky and sky light grey, slightly green in acid rain (r_acidRainColor). Rooms the sky does not reach keep the map's light. 0 keeps the map's light and sky.",
             CvarType::Bool, CvarFlags::ARCHIVE, LatchScope::None,
             |app: &App| CvarValue::String(bool_value(app.video.rain_weather_light)),
             |app, value| {

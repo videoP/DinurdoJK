@@ -1,5 +1,5 @@
-//! Tidewater's underwater view for the water that does not run Tidewater's simulation: the lakes and stock
-//! JKA water. One pass over the finished scene, with the waterline, plus the shimmer. Rivers have the same medium in
+//! Tidewater's underwater view for the water that does not run Tidewater's simulation: the Ninja ocean,
+//! the lakes and stock JKA water. One pass over the finished scene, with the waterline, plus the shimmer. Rivers have the same medium in
 //! river_underwater.slang, the Tidewater ocean its full composite (`tidewater::post_effects`).
 use blue_water_gpu::scene_copy::{SceneCopy, SceneCopyPipelines};
 use bytemuck::{Pod, Zeroable};
@@ -138,8 +138,8 @@ pub struct CameraMedium {
     pub surface: f32,
     /// The light in the waterline's rim, while the lens can reach the surface. None: the whole view is under water.
     pub waterline: Option<Light>,
-    /// A promoted lake, whose scene copy the pass can use.
-    pub lake: bool,
+    /// Promoted water, whose scene copy the pass can use.
+    pub promoted: bool,
     /// r_tidewaterDiveLamp, in map units; all zero where the water lights itself with it (Tidewater's receivers).
     pub lamps: super::DiveLampParams,
     /// What the water takes from the lamps' light, per metre. Not `medium`'s own in a river, which draws its
@@ -187,7 +187,7 @@ pub struct WaterMedium {
     pot: wgpu::RenderPipeline,
     shimmer: wgpu::RenderPipeline,
     copy: SceneCopyPipelines,
-    /// Stock water's scene copy; the lakes lend theirs.
+    /// Stock water's scene copy; promoted water lends its own.
     scene: Option<SceneCopy>,
     idle_since: Option<std::time::Instant>,
     params: wgpu::Buffer,

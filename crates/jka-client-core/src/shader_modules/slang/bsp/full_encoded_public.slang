@@ -677,7 +677,7 @@ float3 sample_authored_baked_sun(float3 lightmap, VertexOut input);
 
 float3 remove_baked_sun(float3 lightmap, float flux, VertexOut input);
 
-float3 adaptive_local_delta(float2 uv);
+float3 refine_composed_lamps(float3 lightmap,float alpha,float2 uv);
 float3 light_bsp_surface(float3 lightmap, float flux, VertexOut input);
 
 float4 shade_surface(VertexOut vertex, bool front);

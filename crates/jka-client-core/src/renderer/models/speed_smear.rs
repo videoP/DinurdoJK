@@ -6,13 +6,13 @@
 use super::native;
 use crate::renderer::{
     camera_depth_compare, depth_format, pipeline_hash, scene, Arc, DynamicModelAlphaMode, DynamicModelRenderer,
-    DynamicModelSurface, Entry, Ghoul2GpuBone, Ghoul2GpuDrawUniform, Ghoul2GpuVertex, HashMap, PipelineJobKey,
+    DynamicModelSurface, Entry, Ghoul2GpuBone, Ghoul2GpuDrawUniform, Ghoul2GpuVertex, PipelineJobKey,
     PipelineJobManager, GHOUL2_GPU_VERTEX_ATTRIBUTES,
 };
 
 struct SmearDraw {
-    mesh_key: Arc<str>,
-    texture_key: Option<Arc<str>>,
+    mesh_key: super::slots::SlotKey,
+    texture_key: Option<super::slots::SlotKey>,
     entity_num: u16,
     portal_only: bool,
     instance: u32,
@@ -36,10 +36,10 @@ impl DynamicModelRenderer {
         &mut self,
         device: &wgpu::Device,
         surface: &DynamicModelSurface,
-        texture_key: Option<&Arc<str>>,
+        texture_key: Option<&super::slots::SlotKey>,
         classic_light: Option<scene::ClassicEntityLight>,
         bones: &mut Vec<Ghoul2GpuBone>,
-        bone_offsets: &mut HashMap<usize, u32>,
+        bone_offsets: &mut super::texture_keys::FastMap<usize, u32>,
         draws: &mut Vec<Ghoul2GpuDrawUniform>,
     ) -> bool {
         let Some((skin, past)) = surface.ghoul2_gpu.as_ref()
@@ -56,16 +56,18 @@ impl DynamicModelRenderer {
             }
         };
         let (now, past) = (palette(&skin.bones), palette(past));
-        let mut uniform = super::prepare::pack_ghoul2_uniform(
-            skin, classic_light, now, past, false, None,
+        let mut uniform = bytemuck::Zeroable::zeroed();
+        super::prepare::pack_ghoul2_uniform(
+            &mut uniform, skin, classic_light, now, past, false, None,
             self.entity_water.get(&surface.entity_num), self.deform_seconds,
         );
         uniform.axis1[3] = f32::from(u8::from(surface.alpha_mode == DynamicModelAlphaMode::MaskBlend));
         let serial = self.ghoul2_prepare_serial;
-        super::draw::ghoul2_mesh(&mut self.ghoul2_meshes, device, skin).last_used = serial;
+        let (mesh_key, mesh) = super::draw::ghoul2_mesh(&mut self.ghoul2_meshes, device, skin);
+        mesh.last_used = serial;
         self.speed_smear.draws.push(SmearDraw {
-            mesh_key: Arc::clone(&skin.mesh_key),
-            texture_key: texture_key.map(Arc::clone),
+            mesh_key,
+            texture_key: texture_key.cloned(),
             entity_num: surface.entity_num,
             portal_only: surface.portal_only,
             instance: u32::try_from(draws.len()).unwrap_or(u32::MAX),

@@ -134,7 +134,7 @@ fn daylight_share(response: [f32; 2]) -> f32 {
 /// hard color seams where a floor changes slope.
 fn trace_key(sizes: &[[u32; 2]]) -> Key {
     Key {
-        run: 0, cached_texel: 0, sun_authored: false, direction: [0.0, -1.0, 0.0],
+        run: 0, cached_texel: 0, local_texel: 0, sun_authored: false, direction: [0.0, -1.0, 0.0],
         cloud_coverage_steps: 0, angular_diameter_cdeg: 0,
         visibility: SunVisibilityMode::Filtered, models: true, tinted: false,
         sizes: sizes.to_vec(), bake_sun: false, aa: 0, normals: 2, terminator: false, debug_layers: 0,
@@ -334,11 +334,13 @@ impl Renderer {
     }
 
     /// The weather light for light baked per receiver, or None while it is off, its sky share is not
-    /// traced, or live world shadows decide per pixel where the map's own sun is dimmed.
+    /// traced, or live world shadows decide per pixel where the map's own sun is dimmed. A map grade
+    /// overrides that last one: the weather tint replaces the light's colour, so the grade has to go on
+    /// after it, in the same bake.
     pub(in crate::renderer) fn weather_light_inputs(&self) -> Option<WeatherLightInputs> {
         let world = self.world.as_ref()?;
         if world.static_sun.weather_light.pages.is_empty()
-            || (self.cascaded_shadows_enabled && !self.sun_override) { return None; }
+            || (self.cascaded_shadows_enabled && !self.sun_override && self.authored_map_grade().is_none()) { return None; }
         let weather_light = self.entity_weather_light()?;
         // Relighting moves its own sun; the light underneath still has the map's.
         let sun = if self.sun_override { world.sun } else { Some(self.snow_sun()) };
@@ -354,10 +356,13 @@ impl Renderer {
     /// What to bake into the copy of the lightmap, or None while relighting's compositor writes the lightmaps.
     fn weather_light_bake_inputs(&self) -> Option<BakeInputs> {
         let world = self.world.as_ref()?;
-        if self.sun_override || self.baked_lighting_shader_needed()
+        let grade = self.authored_map_grade();
+        // The baked lighting shader can take the weather light itself but not the grade, and it
+        // is selected without the compositor writing anything (sun cache with cascaded shadows).
+        if self.sun_override || (grade.is_none() && self.baked_lighting_shader_needed())
             || world.baked_sun_cache.as_ref().is_some_and(|cache| cache.active)
             || world.lightmaps.iter().any(|page| page._texture.mip_level_count() > 1) { return None; }
-        let (weather, grade) = (self.weather_light_inputs(), self.authored_map_grade());
+        let weather = self.weather_light_inputs();
         if weather.is_none() && grade.is_none() { return None; }
         Some(BakeInputs { weather: weather.unwrap_or_default(), grade })
     }

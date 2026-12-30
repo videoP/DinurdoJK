@@ -817,8 +817,8 @@ impl Renderer {
             return None;
         }
 
-        // Evaluate the ocean-sky flag before mutably borrowing the companion targets.
-        let sky_horizon_flag = self.ocean_sky_horizon_flag() | self.overbright_sky_flag();
+        // Evaluate the sky flag before mutably borrowing the companion targets.
+        let overbright_sky_flag = self.overbright_sky_flag();
         let target = self.companion_scene_targets.get_mut(&request.id)?;
         if target.last_render_at.elapsed() < COMPANION_SCENE_FRAME_INTERVAL {
             return None;
@@ -839,7 +839,7 @@ impl Renderer {
             ],
             clip_plane: [0.0; 4],
             render_flags: [0, (u32::from(static_bsp_ao) | (u32::from(self.sky_fractal_override) << 1)
-                | sky_horizon_flag), classic_flags, 0],
+                | overbright_sky_flag), classic_flags, 0],
             camera_forward: request.camera.forward().extend(0.0).to_array(),
             unjittered_view_proj: view_proj.to_cols_array_2d(),
             previous_unjittered_view_proj: view_proj.to_cols_array_2d(),

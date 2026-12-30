@@ -26,7 +26,7 @@ use crate::{
     materials::{self, TextureData, Textures},
     renderer::{
         DynamicModelAlphaMode, DynamicModelSurface, DynamicWireframeClass, DynamicModelVertex,
-        Ghoul2GpuBone, Ghoul2GpuSkinning, Ghoul2GpuVertex, ModelDeform,
+        Ghoul2GpuBone, Ghoul2GpuSkinning, Ghoul2GpuVertex, MeshKey, ModelDeform,
         InlineModelInstance, RayTracedRigidInstance,
     },
     scene,
@@ -112,7 +112,7 @@ struct Md3SurfaceAsset {
     alpha_mode: DynamicModelAlphaMode,
     authored_glow: bool,
     source_material: Option<crate::renderer::SourceMaterialParams>,
-    gpu_vertices: Option<Arc<Vec<crate::renderer::Ghoul2GpuVertex>>>,
+    gpu_vertices: Option<(MeshKey, Arc<Vec<crate::renderer::Ghoul2GpuVertex>>)>,
     material_trace: Arc<str>,
     /// Current effective shader has no color/depth effect. This only gates
     /// submission; the model and vertices remain cached for later remaps.
@@ -232,6 +232,35 @@ struct Md3Asset {
     content_hash: u64,
     model: Arc<Md3Model>,
     surfaces: Vec<Md3SurfaceAsset>,
+}
+
+/// One frame of an MD3 surface, as the renderer keeps it. The shader stage is left out:
+/// it does not affect model-space vertices or triangle winding.
+#[derive(PartialEq, Eq, Hash)]
+struct StaticMd3Slot {
+    asset: Arc<str>,
+    content_hash: u64,
+    surface: usize,
+    two_sided: bool,
+    frame: usize,
+}
+
+impl StaticMd3Slot {
+    fn new(asset: &Md3Asset, surface: usize, two_sided: bool, frame: usize) -> Self {
+        Self { asset: Arc::clone(&asset.key), content_hash: asset.content_hash, surface, two_sided, frame }
+    }
+
+    fn mesh_key(&self) -> MeshKey {
+        let frame = if self.frame == 0 { String::new() } else { format!(":frame{}", self.frame) };
+        MeshKey::new(format!("static-md3:{}:{:016x}:{}:{}{frame}",
+            self.asset, self.content_hash, self.surface, u8::from(self.two_sided)))
+    }
+}
+
+struct StaticMd3Mesh {
+    key: MeshKey,
+    vertices: Arc<Vec<Ghoul2GpuVertex>>,
+    indices: Arc<Vec<u32>>,
 }
 
 struct Md3Chain {
@@ -472,7 +501,7 @@ pub struct EntityPresenter {
     /// Developer A/B: reuse the existing resident Ghoul2 mesh/instance renderer
     /// for repeated misc_model_static MD3s. Off is the original CPU path.
     static_md3_instances: bool,
-    static_md3_meshes: HashMap<String, (Arc<Vec<Ghoul2GpuVertex>>, Arc<Vec<u32>>)>,
+    static_md3_meshes: HashMap<StaticMd3Slot, StaticMd3Mesh>,
     static_md3_identity_bone: Arc<Vec<Ghoul2GpuBone>>,
     md3_geometry_cache_enabled: bool,
     md3_geometry: HashMap<Md3GeometrySlot, CachedMd3Geometry>,
@@ -534,7 +563,8 @@ pub struct EntityPresenter {
     imported_props: HashMap<String,Arc<jka_emotes::prop_mesh::Mesh>>,
     prop_indices: HashMap<PropIndexKey, CachedPropIndices>,
     prop_index_bytes: usize,
-    prop_gpu_vertices:HashMap<String,Arc<Vec<crate::renderer::Ghoul2GpuVertex>>>,
+    /// By model: the vertices all its sections share, and each section's key by its first index.
+    prop_gpu_vertices:HashMap<String,(Arc<Vec<crate::renderer::Ghoul2GpuVertex>>,HashMap<usize,MeshKey>)>,
     prop_normals:HashMap<String,Option<Arc<TextureData>>>,
     ue_materials:HashMap<String,Option<Arc<jka_ue_assets::material::Program>>>,
     material_eye:[f32;3],
@@ -1695,12 +1725,9 @@ impl EntityPresenter {
                             && v.normal.iter().map(|n| n * n).sum::<f32>() > 1.0e-10
                     }))
                 {
-                    // Geometry source ignores the shader stage, as it does not
-                    // affect model-space vertices or triangle winding.
-                    let key = format!("static-md3:{}:{:016x}:{}:{}",
-                        asset.key, asset.content_hash, surface_asset.surface_index,
-                        u8::from(surface_asset.two_sided_indices.is_some()));
-                    let (vertices, indices) = self.static_md3_meshes.entry(key.clone()).or_insert_with(|| {
+                    let slot = StaticMd3Slot::new(&asset, surface_asset.surface_index,
+                        surface_asset.two_sided_indices.is_some(), 0);
+                    let mesh = self.static_md3_meshes.entry(slot).or_insert_with_key(|slot| {
                         let vertices = source.frame_vertices(0).unwrap().iter().map(|v| Ghoul2GpuVertex {
                             position: v.position, normal: v.normal, uv: v.uv,
                             bone_indices: [0; 4], weights: [1.0, 0.0, 0.0, 0.0],
@@ -1709,16 +1736,16 @@ impl EntityPresenter {
                         }).collect();
                         let indices = surface_asset.two_sided_indices.as_ref()
                             .unwrap_or(&surface_asset.cached_indices);
-                        (Arc::new(vertices), Arc::clone(indices))
+                        StaticMd3Mesh { key: slot.mesh_key(), vertices: Arc::new(vertices), indices: Arc::clone(indices) }
                     });
                     let mut gpu_draw = draw.clone();
                     gpu_draw.vertices = Arc::new(Vec::new());
                     gpu_draw.indices = Arc::new(Vec::new());
                     if !self.ao_fields_enabled { gpu_draw.rt_rigid = None; }
                     gpu_draw.ghoul2_gpu = Some(Ghoul2GpuSkinning { capsule_proxy: None, skin_gore: None, speed_smear: None, view_model: false, foliage_wind: surface_asset.foliage_wind,
-                        mesh_key: Arc::from(key),
-                        vertices: Arc::clone(vertices),
-                        indices: Arc::clone(indices),
+                        mesh_key: mesh.key.clone(),
+                        vertices: Arc::clone(&mesh.vertices),
+                        indices: Arc::clone(&mesh.indices),
                         bones: Arc::clone(&self.static_md3_identity_bone), heat_bone: 0,
                         axis: submission.axis,
                         origin: submission.origin,
@@ -2738,8 +2765,9 @@ impl EntityPresenter {
                 }
             }
             let gpu=if stage==0&&material.tc_mods.is_empty()&&program.is_none(){normal.as_ref().map(|normal|{
-                let vertices=self.prop_gpu_vertices.entry(path.into()).or_insert_with(||Arc::new(mesh.vertices.iter().map(|v|crate::renderer::Ghoul2GpuVertex{position:v.position,normal:v.normal,uv:v.uv,bone_indices:v.bones.map(|n|n as u32),weights:v.weights,weight_count:4,jiggle_region:u32::MAX,jiggle_weight:0.,jiggle_slope:0}).collect())).clone();
-                crate::renderer::Ghoul2GpuSkinning{ capsule_proxy: None, skin_gore: None, speed_smear: None, view_model: false, foliage_wind: false,mesh_key:Arc::from(format!("{path}#native{}",section.first)),vertices,indices:indices.clone(),bones:bones.clone(),heat_bone:0,axis,origin,color,uv_xform:[1.,1.,0.,0.],uv_cross:[0.;4],specular:None,deform:Default::default(),env_map:false,jiggle_offsets:Default::default(),source_material:Some(crate::renderer::SourceMaterialParams{normal_map:Some(normal.clone()),phong_boost:0.15,phong_exponent:32.,phong_fresnel:[0.,0.5,1.],rimlight_boost:0.,rimlight_exponent:1.,half_lambert:false,volume_bump:false, metal_rough: false, pbr: None})}
+                let (vertices,keys)=self.prop_gpu_vertices.entry(path.into()).or_insert_with(||(Arc::new(mesh.vertices.iter().map(|v|crate::renderer::Ghoul2GpuVertex{position:v.position,normal:v.normal,uv:v.uv,bone_indices:v.bones.map(|n|n as u32),weights:v.weights,weight_count:4,jiggle_region:u32::MAX,jiggle_weight:0.,jiggle_slope:0}).collect()),HashMap::new()));
+                let mesh_key=keys.entry(section.first).or_insert_with(||MeshKey::new(format!("{path}#native{}",section.first))).clone();
+                crate::renderer::Ghoul2GpuSkinning{ capsule_proxy: None, skin_gore: None, speed_smear: None, view_model: false, foliage_wind: false,mesh_key,vertices:vertices.clone(),indices:indices.clone(),bones:bones.clone(),heat_bone:0,axis,origin,color,uv_xform:[1.,1.,0.,0.],uv_cross:[0.;4],specular:None,deform:Default::default(),env_map:false,jiggle_offsets:Default::default(),source_material:Some(crate::renderer::SourceMaterialParams{normal_map:Some(normal.clone()),phong_boost:0.15,phong_exponent:32.,phong_fresnel:[0.,0.5,1.],rimlight_boost:0.,rimlight_exponent:1.,half_lambert:false,volume_bump:false, metal_rough: false, pbr: None})}
             })}else{None};
             let masked=definition.as_ref().and_then(|s|s.stages.get(stage)).is_some_and(|s|!s.alpha_test.is_empty());
             draws.push(DynamicModelSurface{ min_light: false, geometry_source:crate::renderer::ModelGeometrySource::Md3,authored_lighting:false,material_trace:None,entity_num,wireframe_class:DynamicWireframeClass::Entity,raster_visible:true, portal_only: false,vertices:Arc::new(tinted),indices:Arc::clone(&indices),lighting_origin:if program.as_ref().is_some_and(|p|p.unlit){None}else{Some(origin)},rt_rigid:None,ao_glm: None, rt_skinned_key:None,ghoul2_gpu:gpu,cloth_gpu: None, fx_gpu_sprites:None,texture:material.texture,alpha_mode:if masked{DynamicModelAlphaMode::Mask}else{material.blend.custom_shader_alpha_mode()},authored_glow:material.authored_glow||program.as_ref().is_some_and(|p|p.unlit)});
@@ -2766,11 +2794,9 @@ impl EntityPresenter {
         if pbr.is_none() && (view_model || deforms.is_empty()) { return None; }
         let source = asset.model.surfaces.get(surface_asset.surface_index)?;
         let frame_vertices = source.frame_vertices(frame).filter(|vertices| !vertices.is_empty())?;
-        // Same keys as `static_md3_gpu_surfaces` for the shared frame 0.
-        let mut key = format!("static-md3:{}:{:016x}:{}:{}",
-            asset.key, asset.content_hash, surface_asset.surface_index, u8::from(two_sided));
-        if frame != 0 { key.push_str(&format!(":frame{frame}")); }
-        let (vertices, indices) = self.static_md3_meshes.entry(key.clone()).or_insert_with(|| {
+        // `static_md3_gpu_surfaces` shares the meshes of frame 0.
+        let slot = StaticMd3Slot::new(asset, surface_asset.surface_index, two_sided, frame);
+        let mesh = self.static_md3_meshes.entry(slot).or_insert_with_key(|slot| {
             let vertices = frame_vertices.iter().map(|v| {
                 let length = v.normal.iter().map(|n| n * n).sum::<f32>();
                 Ghoul2GpuVertex {
@@ -2781,12 +2807,13 @@ impl EntityPresenter {
                     jiggle_weight: 0.0, jiggle_slope: 0,
                 }
             }).collect();
-            (Arc::new(vertices), md3_two_sided_indices(&surface_asset.cached_indices, two_sided))
+            StaticMd3Mesh { key: slot.mesh_key(), vertices: Arc::new(vertices),
+                indices: md3_two_sided_indices(&surface_asset.cached_indices, two_sided) }
         });
         Some(Ghoul2GpuSkinning {
             capsule_proxy: None, skin_gore: None, speed_smear: None, view_model, foliage_wind: surface_asset.foliage_wind,
-            mesh_key: Arc::from(key),
-            vertices: Arc::clone(vertices), indices: Arc::clone(indices),
+            mesh_key: mesh.key.clone(),
+            vertices: Arc::clone(&mesh.vertices), indices: Arc::clone(&mesh.indices),
             bones: Arc::clone(&self.static_md3_identity_bone), heat_bone: 0,
             axis: axis.map(|row| row.map(|c| c * scale)), origin, color,
             uv_xform: [uv[0], uv[3], uv[4], uv[5]], uv_cross: [uv[2], uv[1], 0.0, 0.0],
@@ -3592,8 +3619,8 @@ impl EntityPresenter {
                 if !material.tc_mods.is_empty(){for vertex in Arc::make_mut(&mut vertices){for modifier in &material.tc_mods{vertex.uv=crate::fx::draw::modified_uv(vertex.uv,vertex.position,*modifier,seconds-material.shader_time_offset);}}}
                 if definition.as_ref().is_some_and(|s|s.cull.eq_ignore_ascii_case("none")||s.cull.eq_ignore_ascii_case("twosided")){let original=indices.clone();for tri in original.chunks_exact(3){Arc::make_mut(&mut indices).extend([tri[2],tri[1],tri[0]]);}}
                 let masked=definition.as_ref().and_then(|s|s.stages.get(stage)).is_some_and(|s|!s.alpha_test.is_empty());
-                let gpu=if stage==0&&frame==0&&material.tc_mods.is_empty(){surface.gpu_vertices.as_ref().map(|gpu|crate::renderer::Ghoul2GpuSkinning { capsule_proxy: None, skin_gore: None, speed_smear: None, view_model: false, foliage_wind: surface.foliage_wind,
-                    mesh_key:Arc::from(format!("{}#surface{}",asset.key,surface.surface_index)),vertices:gpu.clone(),indices:indices.clone(),
+                let gpu=if stage==0&&frame==0&&material.tc_mods.is_empty(){surface.gpu_vertices.as_ref().map(|(mesh_key,gpu)|crate::renderer::Ghoul2GpuSkinning { capsule_proxy: None, skin_gore: None, speed_smear: None, view_model: false, foliage_wind: surface.foliage_wind,
+                    mesh_key:mesh_key.clone(),vertices:gpu.clone(),indices:indices.clone(),
                     bones:Arc::new(vec![crate::renderer::Ghoul2GpuBone{row0:[1.,0.,0.,0.],row1:[0.,1.,0.,0.],row2:[0.,0.,1.,0.]}]),heat_bone:0,axis,origin,color,uv_xform:[1.,1.,0.,0.],uv_cross:[0.;4],specular:None,deform:Default::default(),env_map:false,jiggle_offsets:Default::default(),source_material:surface.source_material.clone()
                 })}else{None};
                 draws.push(DynamicModelSurface { min_light: false, geometry_source:crate::renderer::ModelGeometrySource::Md3,authored_lighting:false,material_trace:None,entity_num,wireframe_class:DynamicWireframeClass::Entity,raster_visible:true, portal_only: false,vertices,indices,lighting_origin:Some(origin),rt_rigid:None,ao_glm: None, rt_skinned_key:None,ghoul2_gpu:gpu,cloth_gpu: None, fx_gpu_sprites:None,texture:material.texture.clone(),alpha_mode:if masked{DynamicModelAlphaMode::Mask}else{blend_for_alpha(material.blend.custom_shader_alpha_mode(),color[3])},authored_glow:material.authored_glow});
@@ -3783,7 +3810,7 @@ impl EntityPresenter {
             })
         } else { None };
         // `source_material` is still the imported kind here; PBR surfaces take `md3_deform_skinning` instead.
-        let gpu_vertices = source_material.as_ref().map(|_| Arc::new(surface.vertices.iter().map(|v| crate::renderer::Ghoul2GpuVertex { position: v.position, normal: v.normal, uv: v.uv, bone_indices: [0; 4], weights: [1., 0., 0., 0.], weight_count: 1, jiggle_region: u32::MAX, jiggle_weight: 0., jiggle_slope: 0 }).collect()));
+        let gpu_vertices = source_material.as_ref().map(|_| (MeshKey::new(format!("{key}#surface{surface_index}")), Arc::new(surface.vertices.iter().map(|v| crate::renderer::Ghoul2GpuVertex { position: v.position, normal: v.normal, uv: v.uv, bone_indices: [0; 4], weights: [1., 0., 0., 0.], weight_count: 1, jiggle_region: u32::MAX, jiggle_weight: 0., jiggle_slope: 0 }).collect())));
         let source_material = source_material.or_else(|| {
             let shader = definition.as_ref();
             let base = shader.and_then(Shader::primary);

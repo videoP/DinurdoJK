@@ -1067,7 +1067,7 @@ impl Renderer {
         let world = self.world.as_ref()?;
         (self.baked_sun_shadow_map && !self.shadow_resources.parked() && !world.source_map
             && world.remap_asset_hash == cache.map_identity
-            && world.sun_bake.baked_direction().is_some_and(|sun| sun.direction == cache.direction))
+            && world.sun_bake.shadow_direction().is_some_and(|sun| sun.direction == cache.direction))
             .then(|| (cache.view_proj, -Vec3::from_array(cache.direction).normalize_or_zero()))
     }
 
@@ -1087,7 +1087,7 @@ impl Renderer {
         let Some(world) = self.world.as_ref().filter(|world| !world.source_map) else {
             return;
         };
-        let Some(sun) = world.sun_bake.baked_direction() else { return; };
+        let Some(sun) = world.sun_bake.shadow_direction() else { return; };
         let cache_valid = self.shadow_resources.original_sun_cache.is_some_and(|cache| {
             cache.map_identity == world.remap_asset_hash && cache.direction == sun.direction
         });

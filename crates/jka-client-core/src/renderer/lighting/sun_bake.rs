@@ -56,6 +56,9 @@ impl Drop for Pending {
 struct DirectionPending {
     rx: mpsc::Receiver<Result<DirectionFit, String>>,
     cancelled: Arc<AtomicBool>,
+    /// Select the fit as the baked sun when it arrives. False when only the
+    /// character shadows asked: selecting switches world shader variants.
+    select: bool,
 }
 impl Drop for DirectionPending {
     fn drop(&mut self) { self.cancelled.store(true, Ordering::Relaxed); }
@@ -182,6 +185,14 @@ impl SunBake {
     /// The original baked direction can differ from the current/edited map sun.
     pub(in crate::renderer) fn baked_direction(&self) -> Option<scene::DirectionalSun> {
         self.selected_sun
+    }
+
+    /// The sun baked into the lightmaps, for character shadows and, on a map
+    /// with no sun of its own, the sky: the selected one, else a detected
+    /// direction that the world lighting does not select.
+    pub(in crate::renderer) fn shadow_direction(&self) -> Option<scene::DirectionalSun> {
+        self.selected_sun.or_else(|| self.fitted_direction.map(|fit|
+            scene::DirectionalSun::from_q3_angles([1.0; 3], 350.0, fit.azimuth, fit.elevation)))
     }
 
     pub(in crate::renderer) fn selection(&self) -> SunBakeSelection {
@@ -468,13 +479,28 @@ impl Renderer {
     /// Explicit one-shot request. Only the worker traces candidate shadows.
     /// The rendering thread merely installs a finished fit at a frame boundary.
     pub(in crate::renderer) fn find_baked_sun_direction(&mut self) {
+        self.search_baked_sun_direction(true);
+    }
+
+    /// The same search for the Sky page's padlocked sliders on a map with no
+    /// sun of its own; the world lighting does not select the result.
+    pub(in crate::renderer) fn detect_sun_direction(&mut self) {
+        self.search_baked_sun_direction(false);
+    }
+
+    /// `select` makes the fit the baked sun of the world lighting; without it
+    /// the fit only serves `SunBake::shadow_direction`.
+    fn search_baked_sun_direction(&mut self, select: bool) {
         let Some(world) = self.world.as_mut().filter(|world| !world.source_map) else { return; };
         let state = &mut world.sun_bake;
-        if state.direction_pending.is_some() { return; }
+        if let Some(pending) = state.direction_pending.as_mut() {
+            pending.select |= select;
+            return;
+        }
         if state.fitted_direction.is_some() {
-            // Already computed (automatically in sky gain mode C, or by an earlier
-            // press): reuse it instead of searching again.
-            self.select_baked_sun_direction(true);
+            // Already computed (automatically in sky gain mode C, for character
+            // shadows, or by an earlier press): reuse it instead of searching again.
+            if select { self.select_baked_sun_direction(true); }
             return;
         }
         let Some(source) = state.source.clone() else {
@@ -490,7 +516,7 @@ impl Renderer {
             let _ = tx.send(result);
         }) {
             Ok(_) => {
-                state.direction_pending = Some(DirectionPending { rx, cancelled });
+                state.direction_pending = Some(DirectionPending { rx, cancelled, select });
                 state.direction_status = crate::renderer::BakedSunDirectionStatus::Searching;
                 println!("[BAKED SUN] Searching low-resolution shadow gradients for original yaw/pitch");
             }
@@ -620,15 +646,25 @@ impl Renderer {
         let direction_result = self.world.as_mut().and_then(|world| {
             let state = &mut world.sun_bake;
             let result = state.direction_pending.as_ref().and_then(|pending| match pending.rx.try_recv() {
-                Ok(result) => Some(result),
-                Err(mpsc::TryRecvError::Disconnected) => Some(Err("direction worker disconnected".into())),
+                Ok(result) => Some((result, pending.select)),
+                Err(mpsc::TryRecvError::Disconnected) => Some((Err("direction worker disconnected".into()), pending.select)),
                 Err(mpsc::TryRecvError::Empty) => None,
             });
             if result.is_some() { state.direction_pending.take(); }
             result
         });
-        if let Some(result) = direction_result {
+        if let Some((result, select)) = direction_result {
             match result {
+                Ok(fit) if !select => {
+                    let state = &mut self.world.as_mut().unwrap().sun_bake;
+                    state.fitted_direction = Some(fit);
+                    state.direction_status = direction_selection_status(Some(fit), state.using_detected);
+                    println!("[BAKED SUN] Detected map sun: yaw {:.2}°, pitch {:.2}°, score {:.3}, {} shadow edges",
+                        fit.azimuth, fit.elevation, fit.confidence, fit.transitions);
+                    // A map without a sun now takes this one (`authored_sun`).
+                    self.update_lighting_settings();
+                    self.update_grass_environment();
+                }
                 Ok(fit) => {
                     self.world.as_mut().unwrap().sun_bake.fitted_direction = Some(fit);
                     self.select_baked_sun_direction_impl(true, true);
@@ -651,15 +687,26 @@ impl Renderer {
         // Sky gain mode C needs the map's authored time of day. With no
         // q3map_sun, run the same one-shot shadow search as FIND ORIGINAL SUN
         // once per map (a failed or rejected search is not retried).
-        let auto_find = self.sun_override && self.sky_world_gain_mode == 2
+        // Realistic character shadows and the Ponlai sky without relighting need
+        // the same direction, but must not select it: the world lighting stays as is.
+        let world_wants = self.sun_override && self.sky_world_gain_mode == 2;
+        let shadows_want = !self.sun_override && self.capsule_shadow_mode & 1 != 0 && self.baked_sun_shadow_map;
+        // The Ponlai sky and clouds draw a sun, so they need one too.
+        let sky_wants = !self.sun_override && !self.sky_sun_custom && self.ponlai_capture_requested()
+            && self.world.as_ref().is_some_and(|world| world.has_sky);
+        // Relit with the Sky padlocks closed on a map without a sun.
+        let locked_wants = self.sun_override && !self.sky_sun_custom
+            && self.world.as_ref().is_some_and(|world| world.sun.is_none());
+        let auto_find = (world_wants || shadows_want || sky_wants || locked_wants)
             && self.world.as_ref().is_some_and(|world| {
                 let state = &world.sun_bake;
                 !world.source_map && state.source.is_some() && state.selected_sun.is_none()
-                    && state.fitted_direction.is_none() && state.direction_pending.is_none()
-                    && matches!(state.direction_status, crate::renderer::BakedSunDirectionStatus::Idle)
+                    && state.direction_pending.is_none()
+                    && if state.fitted_direction.is_some() { world_wants }
+                        else { matches!(state.direction_status, crate::renderer::BakedSunDirectionStatus::Idle) }
             });
         if auto_find {
-            self.find_baked_sun_direction();
+            self.search_baked_sun_direction(world_wants);
         }
         let desired = self.authored_sun_removal_needed()
             && (self.baked_sun_removal_auto || self.baked_sun_removal_contour

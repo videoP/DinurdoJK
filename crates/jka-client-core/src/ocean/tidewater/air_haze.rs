@@ -257,7 +257,7 @@ impl AirHaze {
     pub fn over_water(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder,
         water: OpenWater<'_>, scene: &wgpu::TextureView, depth: &wgpu::TextureView, size: (u32, u32), input: HazeInput<'_>) {
         if self.pipelines.is_none() { return; }
-        let still = super::super::original_surface::surface_camera(water.camera, water.plane, size.0, size.1, [0.0; 2], 0.0, 0.0, 0);
+        let still = super::super::native_surface::surface_camera(water.camera, water.plane, size.0, size.1, [0.0; 2], 0.0, 0.0, 0);
         let mut frame = Frame::defaults();
         let now = frame.set_view(&still, &still, self.previous, [0.0; 2]);
         frame.sun_dir = water.sky.light.direction.to_array();
