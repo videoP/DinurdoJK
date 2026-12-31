@@ -1,7 +1,8 @@
-//! Contextual lighting subsettings, built only for the active feature.
+//! Setup > Video > Relighting, plus the relighting rows of the Sky and Light quality pages.
 use super::video::{act, modes, step, VideoId};
 use super::video_lighting::{on_off, vreset};
 use super::{Rows, Value};
+use crate::app::egui_menu::VideoSection;
 use crate::app::egui_theme::Reset as R;
 use crate::app::App;
 use crate::renderer::{BakedSunAutoStatus, BakedSunDirectionStatus, RenderCommand};
@@ -20,19 +21,10 @@ impl App {
         self.mark_config_dirty();
     }
 
-    /// Sky page, Sky section: how much the sky lights the relit world, and in what color.
-    pub(super) fn sky_light_rows(&self, rows: &mut Rows, developer: bool) {
+    /// Sky page, Sky section: the color of the sky's light.
+    pub(super) fn sky_light_rows(&self, rows: &mut Rows) {
         let v = &self.video;
-        let d = VideoSettings::default();
         let mode = v.active_relighting_mode();
-        if v.sun_override {
-            rows.slider(act(|app, value| if let Value::Number(n) = value { app.set_baked_field(|v| v.sky_world_lighting_strength = n) }),
-                "Sky world lighting",
-                "World brightness from the sky, including the sky light World GI bounces. 0% off, 100% full. Baked updates cached lighting; Realtime uses live lighting with live CSM, or cached sky gain with room protection.",
-                "", v.sky_world_lighting_strength, 0.0, 1.0, 0.01);
-            rows.set_default(Some(Value::Number(d.sky_world_lighting_strength)));
-            rows.display_last(&format!("{:.0}%", v.sky_world_lighting_strength * 100.0));
-        }
         // With relighting Off the sky light color still drives the snow light
         // (r_snowWeatherLight), so its source and color stay editable.
         if !v.sun_override || mode == 1 || mode == 2 {
@@ -41,16 +33,16 @@ impl App {
                 let peak = rgb.into_iter().fold(0.0f32, f32::max);
                 if peak > 0.0 { rgb.map(|c| c / peak) } else { [0.0; 3] }
             });
-            // On the authored skybox, Automatic and Authored are the same light.
-            let vanilla = v.sky_backend == 0;
-            let (sources, source): (&[&str], usize) = if vanilla {
+            // Without relighting, Automatic and Authored are the same color.
+            let unlit = !v.sun_override;
+            let (sources, source): (&[&str], usize) = if unlit {
                 (&["Authored", "Custom"], usize::from(v.relight_sky_color_mode == 2))
             } else {
                 (&["Automatic", "Authored", "Custom"], usize::from(v.relight_sky_color_mode))
             };
             rows.choice(act(|app, value| if let Value::Index(k) = value {
-                let k = if app.video.sky_backend == 0 && k == 1 { 2 } else { k };
-                if k == 2 && app.video.relight_sky_color_mode != 2 && (app.video.relight_sky_color_mode == 1 || app.video.sky_backend == 0) {
+                let k = if !app.video.sun_override && k == 1 { 2 } else { k };
+                if k == 2 && app.video.relight_sky_color_mode != 2 && (app.video.relight_sky_color_mode == 1 || !app.video.sun_override) {
                     if let Some(rgb) = app.map_authored_sky_light {
                         let peak = rgb.into_iter().fold(0.0f32, f32::max);
                         app.video.relight_sky_color = if peak > 0.0 { rgb.map(|c| c / peak) } else { [0.0; 3] };
@@ -58,17 +50,17 @@ impl App {
                 }
                 app.set_baked_field(|v| v.relight_sky_color_mode = k.min(2) as u8);
                 if k == 2 { app.enable_sky_relighting(); }
-            }), "Sky light color source", if vanilla {
+            }), "Sky light color source", if unlit {
                 "Authored: the map's compiler sky color, or its skybox's average if none is defined. Custom affects illumination only."
             } else {
-                "Automatic: selected sky's native diffuse radiance. Authored: map compiler sky hue, or automatic if absent. Custom affects illumination only."
+                "Automatic: the atmosphere's light at this hour, the same under every skybox. Authored: map compiler sky hue, or automatic if absent. Custom affects illumination only."
             },
                 "", sources, source);
             rows.set_default(Some(Value::Index(0)));
             let sky_preview = match v.relight_sky_color_mode {
                 2 => Some(v.relight_sky_color),
                 1 => authored_sky,
-                _ if v.sky_backend == 0 => authored_sky,
+                _ if unlit => authored_sky,
                 _ => None,
             };
             if let Some(rgb) = sky_preview {
@@ -76,18 +68,14 @@ impl App {
                     app.set_baked_field(|v| { v.relight_sky_color = rgb; v.relight_sky_color_mode = 2; });
                     app.enable_sky_relighting();
                 }), "Sky light color", "Editing switches to Custom; sky intensity and visibility are preserved.", "", rgb, &[]);
-                let default = authored_sky.map_or_else(|| (if vanilla { "Authored" } else { "Automatic" }).to_owned(),
-                    crate::ui::color_picker::hex);
+                let default = if unlit { authored_sky.map_or_else(|| "Authored".to_owned(), crate::ui::color_picker::hex) }
+                    else { "Automatic".to_owned() };
                 rows.reset_by(&default, act(|app, _| {
-                    let mode = u8::from(app.map_authored_sky_light.is_some());
-                    app.set_baked_field(|v| v.relight_sky_color_mode = mode);
+                    app.set_baked_field(|v| v.relight_sky_color_mode = 0);
                     app.publish_ui();
                 }));
-            } else { rows.note(if v.sky_backend == 0 { "This map defines no sky light color; its skybox's average is used." }
+            } else { rows.note(if unlit { "This map defines no sky light color; its skybox's average is used." }
                 else { "Automatic sky radiance varies by direction; no single RGB swatch." }, Tone::Faint); }
-        }
-        if developer && v.sun_override {
-            self.sky_illumination_developer_rows(rows);
         }
     }
 
@@ -119,47 +107,90 @@ impl App {
         }
     }
 
-    fn sky_illumination_developer_rows(&self, rows: &mut Rows) {
+    /// Environment > Relighting: whether the map is relit, and the look of the relit map.
+    pub(super) fn relighting_rows(&self, rows: &mut Rows) -> (String, String) {
         let v = &self.video;
-        let mode = v.active_relighting_mode();
-        let baked_mode = mode == 1;
-        let relit = mode != 0;
-        if mode != 2 {
-        rows.cvar_switch("Protect authored room lighting",
-            "Keeps enclosed rooms lit by their own lights. Off uses the original sky multiplier everywhere (including indoors). On estimates daylight dependence from direct sky access and two diffuse bounces: rooms keep local illumination while outdoor shadows follow the sky. With Realtime room protection, static BSP surfaces use the cached sky bake; live CSM remains. An approximation, not full indirect-light separation; needs CSM and the sky bake.",
-            "r_skyWorldLightIsolation", v.sky_world_light_isolation);
-        rows.disable_last(!relit);
-        if v.sky_world_light_isolation {
-            rows.cvar_choice("Sky transport preview",
-                "White-sky response diagnostic on lightmaps. Direct shows sky access; Bounced follows two diffuse reflections; Total combines them. Brighter means more sky response, not the fraction of authored daylight. Fixed 60% reflectance, no artificial lights; magenta means unavailable. Lightmap-only view hides textures.",
-                "r_lightmapSignal", &[("0", "Off"), ("9", "Direct"), ("10", "Bounced"), ("11", "Total")], &v.lightmap_signal.to_string());
-            rows.disable_last(!relit);
-            if baked_mode && !v.baked_sun_cache {
-                rows.note("Baked mode needs the baked sun cache for room protection.", Tone::Dim);
-            }
+        let developer = self.lighting_developer_visible();
+        let studio = self.studio_graphics_native();
+        let title = ("Relighting".to_owned(),
+            "How the map is lit: its original lighting, or relit by the sun, sky and lamps.".to_owned());
+
+        if studio {
+            rows.note("Use Track > Environment for sky, time and lighting changes.", Tone::Faint);
+        } else {
+            rows.buttons("Related settings.", &[
+                (act(|app, _| app.video_section = VideoSection::Sun).into(), "Sky / time & sun", false),
+                (act(|app, _| app.video_section = VideoSection::Lighting).into(), "Light quality", false),
+            ]);
+            self.lighting_developer_switch(rows);
+            rows.section("Map lighting");
+            rows.choice(act(|app, value| if let Value::Index(k) = value {
+                    let mode = if k == 0 { 0 } else { app.video.enabled_relighting_mode() };
+                    app.set_relighting_mode(mode);
+                }),
+                "World lighting",
+                "Original keeps the lighting built into the map. Relit lights it with the sun and sky from the Sky page and the lamps below. Baked or Live is chosen on Light quality. The sun stays where the map has it, or where its shadows show it, until a padlock on the Sky page is opened.",
+                "r_relightMap", &["Original", "Relit"], usize::from(v.sun_override));
+            rows.set_default(Some(Value::Index(0)));
         }
+        if v.active_relighting_mode() == 0 { return title; }
+
+        if !studio {
+            rows.subsettings(|rows| {
+                self.world_brightness_rows(rows, developer);
+                self.sky_world_lighting_rows(rows, developer);
+            });
         }
-        rows.cvar_choice("Sky gain calibration",
-            "Day/night calibration of map illumination. A: absolute gain. B: daylight approaches authored exposure. C: compares the time of day to the map's authored sunlight (or an assumed daytime reference). Shared by all sky models. In Cached mode, gain calibrates retained original lightmap illumination, not generated direct or local lights; with no retained lightmap contribution, gain has little effect.",
-            "r_skyWorldGainMode", &[("0", "A: Original"), ("1", "B: Daylight"), ("2", "C: Map time")], &v.sky_world_gain_mode.to_string());
-        rows.disable_last(!relit);
+        rows.section("Bounce light");
+        self.bounce_light_rows(rows);
+        rows.section("Lamps that add light");
+        rows.subsettings(|rows| self.lamp_light_rows(rows));
+        if developer && !studio {
+            rows.buttons("Restore relighting defaults (also resets added map lights, baked balance, and nearby world shadows).", &[
+                (act(|app, _| app.reset_relighting_page()).into(), "Restore relighting defaults", false),
+            ]);
+        }
+        title
     }
 
-    /// Lighting page: the relighting mode and the map-wide brightness balance.
-    pub(super) fn world_lighting_rows(&self, rows: &mut Rows, developer: bool) {
-        rows.section("World lighting");
-        rows.cvar_choice("World lighting mode",
-            "Baked caches lighting and rebakes after slider release. Live uses real-time sun and moon shadows with flat ambient. Choose a source in Sky to enable relighting. Vanilla keeps the original map lighting and remembers this method.",
-            "r_environmentMode", &[("0", "Baked"), ("1", "Live")], &self.video.environment_mode.to_string());
-        if !self.video.sun_override { return; }
-        rows.subsettings(|rows| {
-            self.world_brightness_rows(rows, developer);
-            if developer {
-                rows.buttons("Restore relighting defaults (also resets added map lights, baked balance, and nearby world shadows).", &[
-                    (act(|app, _| app.reset_relighting_page()).into(), "Restore relighting defaults", false),
-                ]);
-            }
-        });
+    /// Settings search: reveal developer rows on this page when the match is one.
+    pub(in crate::app) fn relighting_search_target(&mut self, label: &'static str) -> &'static str {
+        let visible = |app: &App| {
+            let mut rows = Rows::default();
+            app.relighting_rows(&mut rows);
+            rows.items.iter().any(|item| matches!(&item.kind,
+                crate::ui::settings_page::ItemKind::Row { label: row, .. } if row.as_str() == label))
+        };
+        if visible(self) { return label; }
+        let was_visible = self.lighting_developer_visible();
+        self.set_lighting_developer_visible(true);
+        if visible(self) { return label; }
+        self.set_lighting_developer_visible(was_visible);
+        "World lighting"
+    }
+
+    /// Strength of the world and dynamic light bounce.
+    fn bounce_light_rows(&self, rows: &mut Rows) {
+        let mode = self.video.active_relighting_mode();
+        rows.cvar_slider("World GI strength",
+            "Environmental bounce light from sun/moon, sky and selected map lamps. 0 = off, 1 = unscaled. Baked: multiplies the path-traced bake instantly, no rebake. Live: scales the sun, sky and lamp light feeding the realtime surfels; changes settle over a moment. Dynamic GI is not scaled.",
+            "r_worldGI", self.cv_f("r_worldGI"), 0.0, 10.0, 0.05);
+        rows.segmented_last(1.0);
+        rows.pending_key("world_gi");
+        let world_gi = crate::renderer::effective_gi_sources(mode) & crate::renderer::GI_WORLD != 0;
+        if world_gi && mode == 1 {
+            if self.rc_hit_table_restart_pending() {
+                rows.note("WORLD GI: RELOAD MAP to prepare this map", Tone::Warning);
+            } else if let Some((progress, status)) = self.world_gi_progress {
+                let text = if progress < 1000 { format!("{status} — {:.1}%", progress as f32 / 10.0) } else { status.to_owned() };
+                rows.note(&text, Tone::Faint);
+            } else { rows.note("WORLD GI: WAITING FOR PREPARATION", Tone::Faint); }
+        }
+        rows.cvar_slider("Dynamic GI strength",
+            "Bounce light from transient gameplay lights only: sabers, blaster bolts, explosions. 0 = off, 1 = unscaled. Changes settle over a moment. World GI is not scaled.",
+            "r_dynamicGI", self.cv_f("r_dynamicGI"), 0.0, 10.0, 0.05);
+        rows.segmented_last(1.0);
+        rows.pending_key("dynamic_gi");
     }
 
     /// Brightness controls for the active relighting mode; the rest of the
@@ -314,6 +345,73 @@ impl App {
         rows.disable_last(!relit);
 
         }
+    }
+
+    /// How much the sky lights the relit world.
+    fn sky_world_lighting_rows(&self, rows: &mut Rows, developer: bool) {
+        let v = &self.video;
+        let d = VideoSettings::default();
+        rows.slider(act(|app, value| if let Value::Number(n) = value { app.set_baked_field(|v| v.sky_world_lighting_strength = n) }),
+            "Sky world lighting",
+            "World brightness from the sky, including the sky light World GI bounces. 0% off, 100% full. Baked updates cached lighting; Realtime uses live lighting with live CSM, or cached sky gain with room protection.",
+            "", v.sky_world_lighting_strength, 0.0, 1.0, 0.01);
+        rows.set_default(Some(Value::Number(d.sky_world_lighting_strength)));
+        rows.display_last(&format!("{:.0}%", v.sky_world_lighting_strength * 100.0));
+        if developer {
+            self.sky_illumination_developer_rows(rows);
+        }
+    }
+
+    fn sky_illumination_developer_rows(&self, rows: &mut Rows) {
+        let v = &self.video;
+        let mode = v.active_relighting_mode();
+        let baked_mode = mode == 1;
+        let relit = mode != 0;
+        if mode != 2 {
+        rows.cvar_switch("Protect authored room lighting",
+            "Keeps enclosed rooms lit by their own lights. Off uses the original sky multiplier everywhere (including indoors). On estimates daylight dependence from direct sky access and two diffuse bounces: rooms keep local illumination while outdoor shadows follow the sky. With Realtime room protection, static BSP surfaces use the cached sky bake; live CSM remains. An approximation, not full indirect-light separation; needs CSM and the sky bake.",
+            "r_skyWorldLightIsolation", v.sky_world_light_isolation);
+        rows.disable_last(!relit);
+        if v.sky_world_light_isolation {
+            rows.cvar_choice("Sky transport preview",
+                "White-sky response diagnostic on lightmaps. Direct shows sky access; Bounced follows two diffuse reflections; Total combines them. Brighter means more sky response, not the fraction of authored daylight. Fixed 60% reflectance, no artificial lights; magenta means unavailable. Lightmap-only view hides textures.",
+                "r_lightmapSignal", &[("0", "Off"), ("9", "Direct"), ("10", "Bounced"), ("11", "Total")], &v.lightmap_signal.to_string());
+            rows.disable_last(!relit);
+            if baked_mode && !v.baked_sun_cache {
+                rows.note("Baked mode needs the baked sun cache for room protection.", Tone::Dim);
+            }
+        }
+        }
+        rows.cvar_choice("Sky gain calibration",
+            "Day/night calibration of map illumination. A: absolute gain. B: daylight approaches authored exposure. C: compares the time of day to the map's authored sunlight (or an assumed daytime reference). Shared by all sky models. In Cached mode, gain calibrates retained original lightmap illumination, not generated direct or local lights; with no retained lightmap contribution, gain has little effect.",
+            "r_skyWorldGainMode", &[("0", "A: Original"), ("1", "B: Daylight"), ("2", "C: Map time")], &v.sky_world_gain_mode.to_string());
+        rows.disable_last(!relit);
+    }
+
+    fn lamp_light_rows(&self, rows: &mut Rows) {
+        let v = &self.video;
+        let d = VideoSettings::default();
+        rows.choice(step(u::VIDEO_ROW_EMISSIVE_AREA_LIGHTS, usize::from(v.emissive_area_lights)), "Shader source: authored surfacelight",
+            "Use mapper-authored q3map_surfacelight fixtures for added direct light and World GI (surfel methods). This is an individual source category, not a master switch.",
+            "r_emissiveAreaLights", &crate::ui::MAP_LIGHT_GAIN_LABELS, usize::from(v.emissive_area_lights));
+        rows.reset_by(crate::ui::MAP_LIGHT_GAIN_LABELS[usize::from(d.emissive_area_lights)], vreset(u::VIDEO_ROW_EMISSIVE_AREA_LIGHTS));
+        rows.choice(step(u::VIDEO_ROW_PROMOTE_SHADER_GLOW, usize::from(v.promote_shader_glow)), "Shader source: glow stages",
+            "Surfaces with the JKA glow marker emit light. Texture colour/energy and actual BSP surface geometry determine the light.",
+            "r_promoteShaderGlow", &crate::ui::MAP_LIGHT_GAIN_LABELS, usize::from(v.promote_shader_glow));
+        rows.reset_by(crate::ui::MAP_LIGHT_GAIN_LABELS[usize::from(d.promote_shader_glow)], vreset(u::VIDEO_ROW_PROMOTE_SHADER_GLOW));
+        rows.choice(step(u::VIDEO_ROW_PROMOTE_SHADER_ADDITIVE, usize::from(v.promote_shader_additive)), "Shader source: additive stages",
+            "Visible additive emission stages emit light. GL_ONE GL_ONE or SRC_ALPHA ONE: broader than glow, useful for legacy emissive materials never tagged for Dynamic Glow.",
+            "r_promoteShaderAdditive", &crate::ui::MAP_LIGHT_GAIN_LABELS, usize::from(v.promote_shader_additive));
+        rows.reset_by(crate::ui::MAP_LIGHT_GAIN_LABELS[usize::from(d.promote_shader_additive)], vreset(u::VIDEO_ROW_PROMOTE_SHADER_ADDITIVE));
+        rows.choice(step(u::VIDEO_ROW_PROMOTE_SHADER_EMISSIVE, usize::from(v.promote_shader_emissive)), "Shader source: emissive maps",
+            "Emissive companion textures emit light. _emissive/_emission/_emit/_glow maps; mostly-black masks are energy/coverage weighted so the surface is not a full-white emitter.",
+            "r_promoteShaderEmissive", &crate::ui::MAP_LIGHT_GAIN_LABELS, usize::from(v.promote_shader_emissive));
+        rows.reset_by(crate::ui::MAP_LIGHT_GAIN_LABELS[usize::from(d.promote_shader_emissive)], vreset(u::VIDEO_ROW_PROMOTE_SHADER_EMISSIVE));
+        const ESTIMATES: [&str; 4] = ["Texture", "Area floor", "Lightgrid fit", "Lightmap fit"];
+        rows.choice(step(u::VIDEO_ROW_GLOW_LIGHT_ESTIMATE, usize::from(v.glow_light_estimate)), "Shader source strength estimate",
+            "How glow, additive and emissive sources get their strength. Texture: brightness x surface area, so tiny bulbs are weak. Area floor: every fixture emits at least like a 32x32 panel. Lightgrid fit / Lightmap fit: measure the authored light around the fixture in the BSP lightgrid or original lightmap; fixtures without a reliable fit keep Texture. Strength steps above multiply the result.",
+            "r_glowLightEstimate", &ESTIMATES, usize::from(v.glow_light_estimate.min(3)));
+        rows.reset_by(ESTIMATES[usize::from(d.glow_light_estimate.min(3))], vreset(u::VIDEO_ROW_GLOW_LIGHT_ESTIMATE));
     }
 
     pub(super) fn sky_lighting_diagnostics(&self, rows: &mut Rows) {

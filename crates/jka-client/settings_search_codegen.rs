@@ -19,6 +19,7 @@ const SOURCES: &[(&str, usize, &str)] = &[
     ("src/app/settings_page/video_physics.rs", 3, "Physics"),
     ("src/app/settings_page/video_sky.rs", 3, "Sun"),
     ("src/app/settings_page/video_relighting.rs", 3, "Sun"),
+    ("src/app/settings_page/video_relighting.rs", 3, "Relighting"),
     ("src/app/settings_page/video_relighting.rs", 3, "Lighting"),
     ("src/app/settings_page/video_looks.rs", 3, "EnvironmentLooks"),
     ("src/app/settings_page/video_environment_quality.rs", 3, "EnvironmentQuality"),
@@ -139,8 +140,13 @@ pub fn generate(manifest: &Path, out: &Path) -> std::io::Result<()> {
             let visibility = text.find("fn egui_visibility(").unwrap();
             if section == "Display" { &text[..visibility] } else { &text[visibility..] }
         } else if path.ends_with("settings_page/video_relighting.rs") {
-            let lighting = text.find("fn world_lighting_rows(").unwrap();
-            if section == "Sun" { &text[..lighting] } else { &text[lighting..] }
+            let relighting = text.find("fn relighting_rows(").unwrap();
+            let quality = text.find("fn sky_lighting_diagnostics(").unwrap();
+            match section {
+                "Sun" => &text[..relighting],
+                "Relighting" => &text[relighting..quality],
+                _ => &text[quality..],
+            }
         } else if path.ends_with("egui_settings/debug.rs") {
             let baked = text.find("fn egui_baked_ao(").unwrap();
             if section == "DebugTools" { &text[..baked] } else { &text[baked..] }

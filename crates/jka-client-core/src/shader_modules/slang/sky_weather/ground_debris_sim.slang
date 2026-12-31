@@ -53,7 +53,7 @@ Motion ground_motion(uint kind) {
     return m;
 }
 
-// Same gust field as the dust specks (wind_visuals.slang).
+// The prevailing wind with broad, advected gusts.
 float2 local_wind(float2 world_xz) {
     let instantaneous = sim.wind.xy;
     let speed = length(instantaneous);

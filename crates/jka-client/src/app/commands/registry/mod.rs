@@ -360,7 +360,7 @@ pub(crate) const SECRET_CVARS: &[&str] = &["rconPassword", "password", "ui_passw
 /// (replaying the alias at startup would override that target).
 const SETA_UNSAVED_CVARS: &[&str] = &[
     "teamoverlay", "cg_displayCameraPosition", "cg_displayNetSettings",
-    "r_splitToning", "r_lakeWake",
+    "r_splitToning", "r_lakeWake", "r_tidewaterPonlaiHaze", "r_tornado",
     "r_rtResolution", "r_inlineGpuTransform",
     "r_saberCorePulse",
 ];

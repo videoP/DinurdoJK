@@ -25,10 +25,11 @@ fn placement(section:VideoSection,label:&str,cvar:&str)->Placement {
     if !visible_section(section) {return Skip}
     let key=cvar.to_ascii_lowercase();
     match section {
-        Sun if label != "Sky mode" => Timeline(Track::Sky),
+        Sun if label != "Skybox" => Timeline(Track::Sky),
         Display if matches!(key.as_str(),"r_backend"|"r_gpuadapter"|"r_fullscreen"|"r_mode"|"r_swapinterval"|"r_maxframelatency")=>Skip,
         EnvironmentQuality if label=="Cloud coverage" || key=="r_ponlaicloudcover"=>Timeline(Track::Sky),
-        Lighting if matches!(key.as_str(),"r_relightambient"|"r_sunlighting"|"r_sunshadowstrength")=>Timeline(Track::Lighting),
+        Lighting if matches!(key.as_str(),"r_sunlighting"|"r_sunshadowstrength")=>Timeline(Track::Lighting),
+        Relighting if matches!(key.as_str(),"r_relightmap"|"r_relightambient")=>Timeline(Track::Lighting),
         Water if matches!(label,"Wave height"|"Swell direction"|"Choppiness"|"Foam gain")=>Timeline(Track::Ocean),
         Color if key.starts_with("r_color") || matches!(key.as_str(),"r_gamma"|"r_tonemap"|"r_autoexposure")=>Timeline(Track::Grade),
         _ if key.ends_with("debug")=>Skip,

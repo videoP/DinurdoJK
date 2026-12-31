@@ -67,7 +67,7 @@ VertexOutput vs_main(uint vertex_index : SV_VulkanVertexID, uint instance_index 
     }
     let seconds = frame.camera_seconds.w;
     let angle = (p.x + p.y) * 0.02 + seconds * 1.5;
-    let idle = height * emitter.wind.y * 0.075;
+    let idle = height * emitter.wind.y * frame.wind.w;
     var tip = p + float3(sprite.skew, 0.0) + float3(cos(angle), sin(angle), 0.0) * idle;
     tip.z = tip.z + ((emitter.flags.x != 0u) ? (-height) : (height));
     let wind_strength = frame.wind.z;

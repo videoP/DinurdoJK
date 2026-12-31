@@ -38,18 +38,13 @@ impl App {
         let s = &v.blue_water_environment;
         let e = Sky::default();
 
-        self.condition_rows(rows);
+        rows.section("Conditions");
+        self.precipitation_row(rows);
+        self.cloud_row(rows);
 
         rows.section("Wind");
         rows.note("One atmospheric wind shared by clouds, rain, grass, ocean chop, spray and foam streaks.", Tone::Faint);
-        rows.choice(act(|app, value| if let Value::Index(k) = value { app.set_weather_wind_custom(k == 1) }),
-            "Wind source",
-            "Map authored follows the wind the map or server sets, and a default breeze where it sets none. Custom uses your own.",
-            "r_weatherWindCustom", &["Map authored", "Custom"], usize::from(v.weather_wind_custom));
-        rows.set_default(Some(Value::Index(usize::from(d.weather_wind_custom))));
-        if v.weather_wind_custom {
-            self.custom_wind_rows(rows, &d);
-        }
+        self.wind_rows(rows, &d);
 
         rows.section("Fog");
         // 0 is the map's own density; unlocked, a multiple of it.
@@ -68,27 +63,13 @@ impl App {
         rows.lock_last(act(|app, value| if let Value::Bool(on) = value { app.set_fog_color(!on, app.video.fog_color) }),
             !v.fog_color_custom);
 
-        rows.section("Precipitation");
-        let authored = match self.condition_weather() {
-            Some(weather) => format!("Match conditions ({})", weather.label()),
-            None => format!("Match conditions (map: {})", self.world_effects.authored_weather_type().label()),
-        };
-        let labels: Vec<&str> = std::iter::once(authored.as_str()).chain(WeatherType::ALL.iter().map(|w| w.label())).collect();
-        let selected = v.weather_type
-            .and_then(|choice| WeatherType::ALL.iter().position(|w| *w == choice))
-            .map_or(0, |index| index + 1);
-        rows.dropdown(act(|app, value| if let Value::Index(k) = value {
-                let choice = k.checked_sub(1).and_then(|index| WeatherType::ALL.get(index).copied());
-                if (k == 0 || choice.is_some()) && choice != app.video.weather_type {
-                    app.environment_selected = u::ENV_ROW_RAIN;
-                    app.set_weather_choice(choice);
-                }
-            }),
-            "Weather type",
-            "Active particle weather. Match conditions brings rain with the Rain and Storm conditions, else what the map or server sets (named in brackets); any other choice overrides both. The settings below follow the weather on screen.",
-            "r_we", &labels, selected);
-        rows.reset_by(&authored, reset_env(u::ENV_ROW_RAIN));
+        self.mist_rows(rows);
+
         let current = self.effective_weather_type();
+        if !matches!(current, WeatherType::Clear | WeatherType::SpaceDust)
+            && (current != WeatherType::Sand || jka_ninja::INCLUDED) {
+            rows.section("Precipitation");
+        }
         if matches!(current, WeatherType::LightRain | WeatherType::Rain | WeatherType::HeavyRain) {
             rows.slider(act(|app, value| if let Value::Number(n) = value {
                     app.set_baked_field(|v| v.rain_fog = n.clamp(0.0, crate::weather::fog::SNOW_FOG_MAX));
@@ -182,13 +163,13 @@ impl App {
             rows.note("Legacy particle-cloud mode. Use the Fog section above for rendered fog.", Tone::Dim);
         }
         self.condition_tuning_rows(rows);
-        ("Weather".to_owned(), "Sky conditions, wind, fog and precipitation.".to_owned())
+        ("Weather".to_owned(), "Precipitation, clouds, wind and fog.".to_owned())
     }
 
     fn tornado_rows(&self, rows: &mut Rows) {
         let (v, d) = (&self.video.tornado_look, VideoSettings::default().tornado_look);
         rows.section("Tornado");
-        if self.video.tornado == 0 { rows.note("Turned off on the Environment quality page.", Tone::Dim); return; }
+        if self.video.tornado_quality == crate::tornado::TornadoQuality::OFF { rows.note("Turned off on the Environment quality page.", Tone::Dim); return; }
         rows.cvar_slider("Width", "Width of the whole column.", "r_tornadoWidth", v.width, 0.25, 3.0, 0.05);
         rows.display_last(&percent(v.width));
         rows.reset_by(&percent(d.width), act(|app, _| app.set_baked_field(|v| v.tornado_look.width = VideoSettings::default().tornado_look.width)));
@@ -230,7 +211,7 @@ impl App {
     fn thunderstorm_rows(&self, rows: &mut Rows, d: &VideoSettings) {
         let v = &self.video;
         rows.section("Thunderstorm");
-        rows.cvar_switch("Thunderstorm", "Lightning in and under the clouds, with thunder that follows at the speed of sound. Picking Storm conditions turns this on; picking another turns it off.",
+        rows.cvar_switch("Thunderstorm", "Lightning in and under the clouds, with thunder that follows at the speed of sound. Picking Storm clouds turns this on; picking another turns it off.",
             "r_thunderstorm", v.thunderstorm);
         rows.reset_by(on_off(d.thunderstorm), act(|app, _| app.set_baked_field(|v| v.thunderstorm = VideoSettings::default().thunderstorm)));
         if !v.thunderstorm { return; }
@@ -251,14 +232,26 @@ impl App {
         rows.reset_by(&percent(d.thunder_volume), act(|app, _| app.set_baked_field(|v| v.thunder_volume = VideoSettings::default().thunder_volume)));
     }
 
-    /// Wind > Custom: the player's own `r_weatherWind`.
-    fn custom_wind_rows(&self, rows: &mut Rows, d: &VideoSettings) {
-        let wind = self.video.weather_wind;
+    /// The shared wind. Padlocked it is the map's or the weather's (`r_weatherWindSource` 0), open it is the
+    /// player's `r_weatherWind`; a jaPRO map's own wind replaces both.
+    fn wind_rows(&self, rows: &mut Rows, d: &VideoSettings) {
+        let forced = self.map_weather_wind().is_some();
+        let locked = self.video.weather_wind_source == u::WindSource::Automatic;
+        let wind = self.effective_weather_wind();
         let speed = (wind.speed / KNOT).clamp(0.0, 250.0);
         rows.slider(act(|app, value| if let Value::Number(n) = value { app.set_weather_wind_speed(n * KNOT) }),
-            "Wind speed", "Base atmospheric wind speed in knots.", "", speed, 0.0, 250.0, 1.0);
+            if forced { "Wind (forced by JAPRO)" } else { "Wind" },
+            "Base wind speed in knots. Locked, it follows the weather (r_we); under the map's own weather, it is the map's wind if it sends one. Unlock to set your own. A jaPRO map with its own wind (misc_dynamic_weather) overrides both.",
+            "", speed, 0.0, 250.0, 1.0);
         rows.display_last(&format!("{speed:.0} kt"));
-        rows.reset_by(&format!("{:.0} kt", (d.weather_wind.speed / KNOT).clamp(0.0, 250.0)), reset_env(u::ENV_ROW_WEATHER_WIND_SPEED));
+        if forced {
+            rows.disable_last(true);
+            return;
+        }
+        rows.lock_last(act(|app, value| if let Value::Bool(on) = value {
+            app.set_weather_wind_source(if on { u::WindSource::Automatic } else { u::WindSource::Custom })
+        }), locked);
+        if locked { return; }
         let direction = wind.direction.rem_euclid(360.0);
         rows.slider(act(|app, value| if let Value::Number(n) = value { app.set_weather_wind_direction(n) }),
             "Wind direction", "Compass heading the wind blows toward. In degrees.", "", direction, 0.0, 360.0, 1.0);

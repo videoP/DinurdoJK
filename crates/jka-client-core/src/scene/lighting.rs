@@ -226,6 +226,43 @@ pub(in crate::scene) fn encode_unit_channel(value: f32) -> u8 {
     ((value.clamp(0.0, 1.0) * 255.0) + 0.5) as u8
 }
 
+/// Light grid probes with no light of their own because they stand in solid, each with the usable probes around
+/// it. The CPU sampler can skip such a probe; a filtered volume can't, and would darken everything near a wall.
+#[derive(Debug, Clone, Default)]
+pub(in crate::scene) struct ProbeFill(Vec<(u32, u32)>);
+
+impl ProbeFill {
+    /// Dead probes without a usable one around them are left out: they share no filter footprint with any light.
+    fn new(dead: &[bool], bounds: [u32; 3]) -> Self {
+        use rayon::prelude::*;
+        let [bx, by, bz] = bounds.map(|v| v as usize);
+        Self((0..dead.len()).into_par_iter().filter(|&cell| dead[cell]).filter_map(|cell| {
+            let at = [cell % bx, cell / bx % by, cell / (bx * by)];
+            let near = (0..27).filter(|bit| {
+                let step = [bit % 3, bit / 3 % 3, bit / 9];
+                // One up, so that the step below the first cell stays unsigned.
+                let near: [usize; 3] = std::array::from_fn(|axis| at[axis] + step[axis]);
+                (0..3).all(|axis| (1..=[bx, by, bz][axis]).contains(&near[axis]))
+                    && !dead[near[0] - 1 + bx * (near[1] - 1 + by * (near[2] - 1))]
+            }).fold(0_u32, |mask, bit| mask | 1 << bit);
+            (near != 0).then_some((cell as u32, near))
+        }).collect())
+    }
+
+    /// Each filled cell with its usable neighbours and their weights (inverse square distance, in cells).
+    pub(in crate::scene) fn cells(&self, bounds: [u32; 3])
+        -> impl Iterator<Item = (usize, impl Iterator<Item = (usize, f32)> + Clone)> + '_ {
+        let [bx, by] = [bounds[0] as i32, bounds[1] as i32];
+        self.0.iter().map(move |&(cell, mask)| {
+            (cell as usize, (0..27_i32).filter(move |bit| mask >> bit & 1 != 0).map(move |bit| {
+                let step = [bit % 3 - 1, bit / 3 % 3 - 1, bit / 9 - 1];
+                let distance: i32 = step.iter().map(|v| v * v).sum();
+                ((cell as i32 + step[0] + bx * (step[1] + by * step[2])) as usize, 1.0 / distance as f32)
+            }))
+        })
+    }
+}
+
 pub(in crate::scene) fn prepare_static_light_grid(
     bsp: &Bsp,
     assets: &mut AssetSearchPath,
@@ -377,9 +414,11 @@ pub(in crate::scene) fn prepare_static_light_grid(
                 map_overbright_bits, output_overbright_bits);
             shifted.map(f32::from)
         };
+        let classic_ambient = convert_classic(classic_ambient);
+        let classic_directed = convert_classic(classic_directed);
         classic_cells.push(ClassicLightGridCell {
-            ambient: convert_classic(classic_ambient),
-            directed: convert_classic(classic_directed),
+            ambient: classic_ambient,
+            directed: classic_directed,
             direction,
             sun_weight: 0.0,
             valid: classic_valid,
@@ -394,6 +433,12 @@ pub(in crate::scene) fn prepare_static_light_grid(
                 converted.map(f32::from)
             };
             (shift(ambient), shift(directed))
+        };
+        // The volume has every light style, as entity lighting does. lightgrid.raw holds one set per probe.
+        let (cube_ambient, cube_directed) = if external_values.is_some() {
+            (ambient, directed)
+        } else {
+            (classic_ambient, classic_directed)
         };
         // Faces are the renderer's world axes (+X -X +Y -Y +Z -Z, Y up), as
         // Bevy's world-aligned ambient cubes: bsp.wgsl and the model shaders
@@ -411,9 +456,9 @@ pub(in crate::scene) fn prepare_static_light_grid(
             let ndotl =
                 (axis[0] * direction[0] + axis[1] * direction[1] + axis[2] * direction[2]).max(0.0);
             let irradiance = [
-                ambient[0] + directed[0] * ndotl,
-                ambient[1] + directed[1] * ndotl,
-                ambient[2] + directed[2] * ndotl,
+                cube_ambient[0] + cube_directed[0] * ndotl,
+                cube_ambient[1] + cube_directed[1] * ndotl,
+                cube_ambient[2] + cube_directed[2] * ndotl,
             ];
             ambient_cube_peak =
                 ambient_cube_peak.max(irradiance.into_iter().fold(0.0_f32, f32::max));
@@ -451,6 +496,33 @@ pub(in crate::scene) fn prepare_static_light_grid(
     let bx = grid.bounds[0] as usize;
     let by = grid.bounds[1] as usize;
     let bz = grid.bounds[2] as usize;
+    let bounds = [bx as u32, by as u32, bz as u32];
+    let open_space = jka_assets::bsp::OpenSpace::new(bsp).map(std::sync::Arc::new);
+    // Raven's compiler marks a probe in solid with no style. q3map2 leaves it black with a style, as it does one
+    // that simply gets no light, so those need the map to tell them apart.
+    let dead: Vec<bool> = {
+        use rayon::prelude::*;
+        (0..cell_count).into_par_iter().map(|cell| {
+            !classic_cells[cell].valid
+                || (ambient_cube_faces[cell].iter().flatten().all(|&value| value <= 0.0)
+                    && open_space.as_ref().is_some_and(|open| {
+                        let at = [cell % bx, cell / bx % by, cell / (bx * by)];
+                        !open.contains(std::array::from_fn(|axis| grid.origin[axis] + grid.size[axis] * at[axis] as f32),
+                            jka_assets::bsp::OpenSpace::AT_PROBE)
+                    }))
+        }).collect()
+    };
+    let probe_fill = ProbeFill::new(&dead, bounds);
+    for (cell, near) in probe_fill.cells(bounds) {
+        // Averaged in log light: a probe inside a wall between daylight and a dark room must not light the room.
+        let (sum, total) = near.fold(([[0.0_f32; 3]; 6], 0.0), |(mut sum, total), (near, weight)| {
+            for (sum, light) in sum.iter_mut().flatten().zip(ambient_cube_faces[near].iter().flatten()) {
+                *sum += weight * light.ln_1p();
+            }
+            (sum, total + weight)
+        });
+        ambient_cube_faces[cell] = sum.map(|face| face.map(|value| (value / total).exp_m1()));
+    }
     let atlas_height = by * 2;
     let atlas_depth = bz * 3;
     let mut irradiance_volume_rgba = vec![0_u8; bx * atlas_height * atlas_depth * 4];
@@ -521,10 +593,14 @@ pub(in crate::scene) fn prepare_static_light_grid(
             external_hdr: external_values.is_some(),
             identity_light: if output_overbright_bits > 0 { 0.5 } else { 1.0 },
             cells: classic_cells.into(),
+            probe_fill: std::sync::Arc::new(probe_fill),
             map_toward_sun: None,
             daylight: None,
-            open_space: jka_assets::bsp::OpenSpace::new(bsp).map(std::sync::Arc::new),
+            open_space,
             relit: None,
+            sun_level: None,
+            sky_gain: None,
+            model_relight: None,
         },
     }))
 }

@@ -1770,6 +1770,7 @@ pub(in crate::scene) fn prepare_internal(
     let water_brush_bounds = crate::ocean::volume::from_bsp(&bsp);
     let ground_debris = super::ground_debris::GroundDebris::collect(&mesh, &surface_materials, &textures, &water_brush_bounds);
     let seabed = super::seabed::bed_shaders(&surface_materials, &groups, &water_brush_bounds);
+    let ground_layers = super::ground_layers::ground_layers(&surface_materials, &groups);
     let pack_stage = Instant::now();
     // Ordering is a pure function of one group's pieces, so every group is
     // ordered at once; the groups stay in key order for the sequential pack below.
@@ -1796,8 +1797,11 @@ pub(in crate::scene) fn prepare_internal(
     let water_volumes = jka_assets::bsp::bathymetry::water_volume_shaders(&bsp);
     for (key, ordered_pieces) in ordered_groups {
         // Flagged before the stages are laid out: which of them fold together depends on it.
-        let bed = seabed[key.shader].then(|| crate::materials::SurfaceMaterial { seabed: true, ..surface_materials[key.shader].clone() });
-        let material = bed.as_ref().unwrap_or(&surface_materials[key.shader]);
+        let ground_layer = ground_layers[key.shader];
+        let flagged = (seabed[key.shader] || ground_layer != Default::default()).then(|| crate::materials::SurfaceMaterial {
+            seabed: seabed[key.shader], ground_layer, ..surface_materials[key.shader].clone()
+        });
+        let material = flagged.as_ref().unwrap_or(&surface_materials[key.shader]);
         let fog_plane = crate::weather::fog::bsp_fog_plane(&bsp, key.fog_num);
         let not_a_water_volume = material.water && !water_volumes.contains(&key.shader);
         let material_debug_index = bsp.shaders.get(key.shader).and_then(|shader| {

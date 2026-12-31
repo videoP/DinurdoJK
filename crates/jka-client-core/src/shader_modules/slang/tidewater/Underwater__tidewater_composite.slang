@@ -158,7 +158,7 @@ float4 underwaterComposite(float2 uv, float2 pixel, float3 skyIrradiance) {
 		}
 
 		let T = exp( - sigT * dist );
-		// r_tidewaterFrozen: everything below lit through the slush (the water's own shader undoes it for the cover)
+		// r_waterFrozen: everything below lit through the slush (the water's own shader undoes it for the cover)
 		result = max( base * T + inSun + inAmb + extra, (float3)(0.0) ) * underwaterParams.iceLight;
 		if ( underwaterParams.tonemap > 0.0 ) { result = lerp( result, twUnderwaterTonemap( result ), underwaterParams.tonemap ); }
 	}

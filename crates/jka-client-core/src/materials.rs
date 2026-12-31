@@ -340,6 +340,8 @@ pub struct SurfaceMaterial {
     pub acid_slime: bool,
     /// Set on the copy the world packs for a shader with ground on the ocean's bed (`scene::seabed`).
     pub seabed: bool,
+    /// Set on the copy the world packs for ground split over two shaders (`scene::ground_layers`).
+    pub ground_layer: crate::scene::ground_layers::GroundLayer,
     /// Thermal evidence, independent from ordinary JKA Dynamic Glow:
     /// 0 = none, 1 = additive/screen stage, 2 = strong authored glow stage,
     /// 3 = explicit q3map_surfacelight. Levels 1/2 are *stage-local* and
@@ -452,6 +454,7 @@ impl Default for SurfaceMaterial {
             thermal_lava: false,
             acid_slime: false,
             seabed: false,
+            ground_layer: Default::default(),
             thermal_emission: 0,
             glass_promotion: false,
             glass_tint: [1.0; 3],
@@ -4024,6 +4027,7 @@ pub fn describe(
         thermal_lava: definition.lava,
         acid_slime: definition.slime,
         seabed: false,
+        ground_layer: Default::default(),
         thermal_emission: if definition.surface_light > 0.0 {
             3 // explicit authored area emitter; unlike glow, affects the whole material
         } else {

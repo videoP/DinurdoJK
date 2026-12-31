@@ -20,6 +20,33 @@ pub const HEIGHT: f32 = 2400.0;
 /// Its metres against the original's at the same authored height.
 pub const SCALE: f32 = 1.3;
 
+/// Discrete stops on the 0..1 tornado quality slider.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TornadoQuality(u8);
+
+impl TornadoQuality {
+    pub const OFF: Self = Self(0);
+    pub const REALTIME: Self = Self(5);
+
+    pub fn from_value(value: f32) -> Self {
+        Self((value.clamp(0.0, 1.0) * 5.0).round() as u8)
+    }
+
+    pub fn value(self) -> f32 { f32::from(self.0) / 5.0 }
+
+    /// Completed storm and cloud bakes per game second.
+    pub fn bake_hz(self) -> Option<u8> {
+        match self.0 {
+            1..=4 => Some(1 << self.0),
+            _ => None,
+        }
+    }
+}
+
+impl Default for TornadoQuality {
+    fn default() -> Self { Self(2) } // 4 Hz
+}
+
 /// How it is shaped, `r_tornadoWidth` and so on: all but `taper` and `fade` against its design.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TornadoLook {
@@ -90,8 +117,7 @@ pub struct TornadoFrame {
     /// Height of the water it stands in or near, in the renderer's frame.
     pub water: Option<f32>,
     pub look: TornadoLook,
-    /// Drawn from bakes made a few times a second instead of worked out in full on every frame.
-    pub fast: bool,
+    pub quality: TornadoQuality,
 }
 
 impl TornadoFrame {
@@ -298,7 +324,7 @@ mod tests {
     fn the_original_size_keeps_the_original_proportions_and_pace() {
         let frame = TornadoFrame { origin: Vec3::ZERO, height: FILM_HEIGHT / SCALE * OCEAN_UNITS_PER_METER,
             core_radius: FILM_WAIST * OCEAN_UNITS_PER_METER, intensity: 1.0, direction: 1.0, seed: 1, color: Vec3::ONE,
-            over_water: 0.0, time: 0.0, ground: None, water: None, look: Default::default(), fast: true };
+            over_water: 0.0, time: 0.0, ground: None, water: None, look: Default::default(), quality: Default::default() };
         assert!((frame.girth() - 1.0).abs() < 1e-4 && (frame.speed() - 1.0).abs() < 1e-4);
         assert_eq!(TornadoFrame { core_radius: 260.0, ..frame.clone() }.girth(), 1.0);
         let small = TornadoFrame { height: 6000.0, core_radius: 260.0, over_water: 1.0, ..frame };

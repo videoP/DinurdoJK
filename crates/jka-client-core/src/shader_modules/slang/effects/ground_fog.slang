@@ -106,6 +106,8 @@ float4 floor_at(int2 cell) {
     for (int i = 0; i < 49; i++) {
         raw[i] = ground.Load(int3((cell + int2(i % 7 - 3, i / 7 - 3)) & int(GRID - 1u), 0)).rg;
     }
+    // A missing floor (including submerged ground) cannot borrow a dry bank.
+    if (raw[24].x <= NO_GROUND) { return float4(NO_GROUND, 0.0, 0.0, 0.0); }
     // The floor each of the nine cells takes: its own, or the lowest within two cells.
     float level[9];
     for (int n = 0; n < 9; n++) {

@@ -75,7 +75,7 @@ pub(in crate::renderer) struct SurfaceSpriteResidentFrame {
     pub(in crate::renderer) camera_seconds: [f32; 4],
     pub(in crate::renderer) right: [f32; 4],
     pub(in crate::renderer) forward: [f32; 4],
-    /// Normalized weather wind direction (xy) and strength (z).
+    /// Normalized wind direction (xy), strength (z) and idle sway scale (w).
     pub(in crate::renderer) wind: [f32; 4],
 }
 
@@ -652,6 +652,11 @@ fn resident_params(emitter: &scene::SurfaceSpriteEffectEmitter) -> SurfaceSprite
     }
 }
 
+// Keep a faint idle motion in still air. Stronger wind supplies its own bend.
+fn idle_sway_scale(strength: f32) -> f32 {
+    0.003 + 0.027 * strength
+}
+
 pub(in crate::renderer) fn resident_frame(
     camera_jka: Vec3,
     right_jka: Vec3,
@@ -661,8 +666,9 @@ pub(in crate::renderer) fn resident_frame(
     let seconds = time_ms * 0.001;
     let forward_jka = right_jka.cross(Vec3::Z).normalize_or_zero();
     let wind = Vec3::from_array({
+        // Renderer (x, z) to JKA (x, y).
         let v = weather_wind.at(seconds);
-        [v[0], v[1], 0.0]
+        [v[0], -v[1], 0.0]
     });
     let strength = (wind.length() / 180.0).clamp(0.0, 1.0);
     let direction = wind.normalize_or_zero();
@@ -670,7 +676,7 @@ pub(in crate::renderer) fn resident_frame(
         camera_seconds: [camera_jka.x, camera_jka.y, camera_jka.z, seconds],
         right: [right_jka.x, right_jka.y, right_jka.z, 0.0],
         forward: [forward_jka.x, forward_jka.y, forward_jka.z, 0.0],
-        wind: [direction.x, direction.y, strength, 0.0],
+        wind: [direction.x, direction.y, strength, idle_sway_scale(strength)],
     }
 }
 
@@ -918,10 +924,12 @@ pub(in crate::renderer) fn append_jka_vegetation_surface_sprites(
     // The game's modern atmospheric wind is shared with Godot grass. It uses
     // different units from Raven's r_windSpeed, so normalize before bending.
     let wind = Vec3::from_array({
+        // Renderer (x, z) to JKA (x, y).
         let v = weather_wind.at(seconds);
-        [v[0], v[1], 0.0]
+        [v[0], -v[1], 0.0]
     });
     let wind_strength = (wind.length() / 180.0).clamp(0.0, 1.0);
+    let idle_scale = idle_sway_scale(wind_strength);
     let wind_direction = wind.normalize_or_zero();
 
     for triangle in &emitter.triangles {
@@ -979,7 +987,7 @@ pub(in crate::renderer) fn append_jka_vegetation_surface_sprites(
                         }
                         let skew = Vec3::new(skew_xy[0], skew_xy[1], 0.0);
                         let angle = (position.x + position.y) * 0.02 + seconds * 1.5;
-                        let idle = height * sprite.wind_idle * 0.075;
+                        let idle = height * sprite.wind_idle * idle_scale;
                         let mut tip = position + skew
                             + Vec3::new(angle.cos(), angle.sin(), 0.0) * idle;
                         tip.z += if hang_down { -height } else { height };
@@ -1155,7 +1163,7 @@ mod native_surface_sprite_tests {
         if emitter.fade[3] != 0.0 && alpha_pos < 1.0 { width *= 1.0 + emitter.fade[3] * (1.0 - alpha_pos); }
         let seconds = frame.camera_seconds[3];
         let angle = (p.x + p.y) * 0.02 + seconds * 1.5;
-        let idle = height * emitter.wind[1] * 0.075;
+        let idle = height * emitter.wind[1] * frame.wind[3];
         let mut tip = p + Vec3::new(sprite.skew[0], sprite.skew[1], 0.0) + Vec3::new(angle.cos(), angle.sin(), 0.0) * idle;
         tip.z += if emitter.flags[0] != 0 { -height } else { height };
         let strength = frame.wind[2];

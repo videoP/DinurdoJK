@@ -24,6 +24,8 @@ pub struct Display {target:Target,pipeline:wgpu::RenderPipeline,cloud_atlas:Opti
     /// Raw layered cube and background, plus the previous complete motion capture.
     display_views:Option<(wgpu::TextureView,wgpu::TextureView)>,
     previous_views:Option<(wgpu::TextureView,wgpu::TextureView)>,
+    /// The installed cube's light from the whole sky on level ground (over pi, raw radiance).
+    irradiance:Option<wgpu::TextureView>,
     lighting_key:Option<super::capture::CaptureKey>,
     blend:f32,
     /// The SDR grade as one lookup, for a cube's grade (a live sky's changes each frame).
@@ -41,7 +43,7 @@ fn cloud_atlas_pipeline(device:&wgpu::Device,display:&wgpu::BindGroupLayout)->Re
         loaded(0,wgpu::TextureViewDimension::D2),output(1,wgpu::TextureFormat::Rgba16Float,wgpu::TextureViewDimension::D2)]});
     let layout=device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor{label:Some("Ponlai clouds over a sky atlas"),bind_group_layouts:&[Some(display),Some(&atlas)],immediate_size:0});
     let source=format!("#define DJK_CLOUD_ATLAS\n{SLANG}");
-    let module=crate::renderer::world::shader_input::prepare_capsule_stage(device,&source,"cloud_atlas",crate::slang_runtime::Stage::Compute,&Default::default(),&[&[0,1,2,3,4,5,6,7,9,10,11],&[0,1]],(8,8,1))?;
+    let module=crate::renderer::world::shader_input::prepare_capsule_stage(device,&source,"cloud_atlas",crate::slang_runtime::Stage::Compute,&Default::default(),&[&[0,1,2,3,4,5,6,7,8,9,10,11],&[0,1]],(8,8,1))?;
     Ok(device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor{label:Some("Ponlai clouds over a sky atlas"),layout:Some(&layout),module:&module,entry_point:Some("cloud_atlas"),compilation_options:Default::default(),cache:crate::pipeline_cache::get().as_ref()}))
 }
 /// The low sun's mirage (bsp_display.slang `mirage_direction`): r_ponlaiSunMirage, the frame's clock
@@ -50,7 +52,8 @@ fn cloud_atlas_pipeline(device:&wgpu::Device,display:&wgpu::BindGroupLayout)->Re
 pub struct Mirage{pub strength:f32,pub time:f32,pub open_sea:bool}
 impl Mirage{
     /// The shader's `mirage_sun` and `mirage` for a sun toward `direction` drawn `size` times upstream's
-    /// 1.1 degrees; zeros (no effect, no cost) for a high sun, one well under the horizon, or strength 0.
+    /// 1.1 degrees. `mirage` is zeros (no effect, no cost) for a high sun, one well under the horizon, or
+    /// strength 0; the sun is always given, for its disc's edge.
     fn uniform(self,(direction,size):([f64;3],f64))->[f32;8]{
         let smooth=|a:f32,b:f32,x:f32|{let t=((x-a)/(b-a)).clamp(0.,1.);t*t*(3.-2.*t)};
         let disc=(1.1*size as f32).max(0.05);
@@ -59,18 +62,26 @@ impl Mirage{
         // Begins at 10 degrees (a large sun: three radii) and is whole once the disc touches the horizon.
         let low=1.-smooth(disc.min(10.),(3.*disc).clamp(10.,30.),elevation);
         let ripple=strength*low;
-        if !ripple.is_finite()||ripple<=0.{return [0.;8];}
+        let [x,y,z]=direction.map(|v|v as f32);
+        if !ripple.is_finite()||ripple<=0.{return [x,y,z,disc.to_radians(),0.,0.,0.,0.];}
         // The mirror line rises as the disc comes down to it. Past strength 1 mostly the edge grows:
         // a higher line or stronger bend would hide the sun long before it sets.
         let bounded=strength.min(1.3);
-        [direction[0] as f32,direction[1] as f32,direction[2] as f32,disc.to_radians(),
+        [x,y,z,disc.to_radians(),
             0.55*bounded*low,0.3*bounded*(1.-smooth(1.,3.5,elevation/disc)),ripple,self.time.rem_euclid(1024.)]
     }
 }
 /// The sun a displayed sky holds: its direction and disc size (r_blueSkySunSize).
 fn drawn_sun(look:&super::display_state::FrozenLook)->([f64;3],f64){(look.sun_dir,look.engine.map_or(1.,|e|e.sun_size.clamp(0.1,30.)))}
 /// The live sky's screen-sized dome, cloud layer and lower background (live.rs `Output`).
-pub struct LiveViews{pub sky:wgpu::TextureView,pub cloud:wgpu::TextureView,pub down:wgpu::TextureView}
+pub struct LiveViews{pub sky:wgpu::TextureView,pub cloud:wgpu::TextureView,pub down:wgpu::TextureView,pub irradiance:wgpu::TextureView}
+/// The one flat colour under the horizon: the ground the map's skybox has painted (linear albedo), lit as the relit
+/// lightmap lights open level ground (`Renderer::ponlai_ground`).
+#[derive(Clone,Copy)]
+pub struct Ground{pub albedo:[f32;3],
+    /// Sun, ambient and night floor in the lightmap's units, the minimum light, how much of the capture's sky
+    /// irradiance is added, and r_ponlaiMapGrade.
+    pub light:[f32;3],pub minlight:[f32;3],pub sky:f32,pub grade:f32}
 impl Display {
     /// Create on pipeline worker; reuse across cube, time and viewport changes.
     pub fn new(device:&wgpu::Device,queue:&wgpu::Queue,target:Target)->Result<Self,String>{
@@ -88,12 +99,14 @@ impl Display {
             wgpu::BindGroupLayoutEntry{binding:6,visibility,ty:wgpu::BindingType::Texture{sample_type:wgpu::TextureSampleType::Float{filterable:true},view_dimension:wgpu::TextureViewDimension::D2,multisampled:false},count:None},
             wgpu::BindGroupLayoutEntry{binding:7,visibility,ty:wgpu::BindingType::Texture{sample_type:wgpu::TextureSampleType::Float{filterable:true},view_dimension:wgpu::TextureViewDimension::D3,multisampled:false},count:None},
             // The live sky (live.rs): its dome and cloud layer, screen-sized and mirrored in x.
+            // The sky's light on level ground, for the ground colour under the horizon.
+            wgpu::BindGroupLayoutEntry{binding:8,visibility,ty:wgpu::BindingType::Texture{sample_type:wgpu::TextureSampleType::Float{filterable:false},view_dimension:wgpu::TextureViewDimension::D2,multisampled:false},count:None},
             wgpu::BindGroupLayoutEntry{binding:9,visibility,ty:wgpu::BindingType::Texture{sample_type:wgpu::TextureSampleType::Float{filterable:true},view_dimension:wgpu::TextureViewDimension::D2,multisampled:false},count:None},
             wgpu::BindGroupLayoutEntry{binding:10,visibility,ty:wgpu::BindingType::Texture{sample_type:wgpu::TextureSampleType::Float{filterable:true},view_dimension:wgpu::TextureViewDimension::D2,multisampled:false},count:None},
             wgpu::BindGroupLayoutEntry{binding:11,visibility,ty:wgpu::BindingType::Texture{sample_type:wgpu::TextureSampleType::Float{filterable:true},view_dimension:wgpu::TextureViewDimension::D3,multisampled:false},count:None},
         ]});
         let pl=device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor{label:Some("Ponlai cached sky"),bind_group_layouts:&[Some(&layout)],immediate_size:0});
-        let module=|stage,entry|crate::renderer::world::shader_input::prepare_capsule_stage(device,SLANG,entry,stage,&Default::default(),&[&[0,1,2,3,4,5,6,7,9,10,11]],(1,1,1));
+        let module=|stage,entry|crate::renderer::world::shader_input::prepare_capsule_stage(device,SLANG,entry,stage,&Default::default(),&[&[0,1,2,3,4,5,6,7,8,9,10,11]],(1,1,1));
         let vs=module(crate::slang_runtime::Stage::Vertex,"sky_mask")?;
         // Choose the display pipeline independently of the expensive capture.
         let entry = if target.clouds_only { "cloud_overlay" } else { "sky_color" };
@@ -103,13 +116,13 @@ impl Display {
         let pipeline=device.create_render_pipeline(&wgpu::RenderPipelineDescriptor{label:Some("Ponlai cached BSP sky"),layout:Some(&pl),vertex:wgpu::VertexState{module:&vs,entry_point:Some("sky_mask"),compilation_options:Default::default(),buffers:&[Some(wgpu::VertexBufferLayout{array_stride:std::mem::size_of::<crate::scene::GpuVertex>() as u64,step_mode:wgpu::VertexStepMode::Vertex,attributes:&wgpu::vertex_attr_array![0=>Float32x3]})]},fragment:Some(wgpu::FragmentState{module:&fs,entry_point:Some(entry),compilation_options:Default::default(),targets:&[Some(wgpu::ColorTargetState{format:target.format,blend,write_mask:if target.clouds_only { wgpu::ColorWrites::COLOR } else { wgpu::ColorWrites::ALL }})]}),primitive:wgpu::PrimitiveState{cull_mode:None,..Default::default()},depth_stencil:Some(wgpu::DepthStencilState{format:crate::renderer::depth_format(),depth_write_enabled:Some(false),depth_compare:Some(wgpu::CompareFunction::GreaterEqual),stencil:Default::default(),bias:Default::default()}),multisample:wgpu::MultisampleState{count:target.samples,..Default::default()},multiview_mask:None,cache:crate::pipeline_cache::get().as_ref()});
         let cloud_atlas=if target.clouds_only{Some(cloud_atlas_pipeline(device,&layout)?)}else{None};
         if let Some(e)=futures_lite::future::block_on(scope.pop()){return Err(format!("Ponlai cached BSP pipeline: {e}"));}
-        let camera=|label|device.create_buffer_init(&wgpu::util::BufferInitDescriptor{label:Some(label),contents:&[0;464],usage:wgpu::BufferUsages::UNIFORM|wgpu::BufferUsages::COPY_DST});
+        let camera=|label|device.create_buffer_init(&wgpu::util::BufferInitDescriptor{label:Some(label),contents:&[0;512],usage:wgpu::BufferUsages::UNIFORM|wgpu::BufferUsages::COPY_DST});
         let sampler=device.create_sampler(&wgpu::SamplerDescriptor{label:Some("Ponlai cube sampler"),min_filter:wgpu::FilterMode::Linear,mag_filter:wgpu::FilterMode::Linear,..Default::default()});
         let size=wgpu::Extent3d{width:64,height:64,depth_or_array_layers:1};
         let noise=device.create_texture(&wgpu::TextureDescriptor{label:Some("Ponlai cached sky original blue noise"),size,mip_level_count:1,sample_count:1,dimension:wgpu::TextureDimension::D2,format:wgpu::TextureFormat::R32Float,usage:wgpu::TextureUsages::TEXTURE_BINDING|wgpu::TextureUsages::COPY_DST,view_formats:&[]});
         queue.write_texture(noise.as_image_copy(),include_bytes!("../../../../../../vendor/ponlai/blue-noise.r32f"),wgpu::TexelCopyBufferLayout{offset:0,bytes_per_row:Some(256),rows_per_image:Some(64)},size);
         let table=target.sdr.then(||super::grade_table::GradeTable::new(device,&lut));
-        Ok(Self{target,pipeline,cloud_atlas,layout,sampler,screen:camera("Ponlai screen camera"),portal:camera("Ponlai portal camera"),groups:None,cube:None,lut,noise:noise.create_view(&Default::default()),has_clouds:false,sky_exposure:1.,hdr_grade:[0.;16],night_tint:[0.;4],sdr_grade:[0.;40],wind:[0.;2],current_wind:([0.;2],1.),previous_wind:([0.;2],1.),sun:([0.,1.,0.],1.),live_sun:([0.,1.,0.],1.),display_views:None,previous_views:None,lighting_key:None,blend:1.,table,cube_clouds:false,previous_read:1.,live:None})
+        Ok(Self{target,pipeline,cloud_atlas,layout,sampler,screen:camera("Ponlai screen camera"),portal:camera("Ponlai portal camera"),groups:None,cube:None,lut,noise:noise.create_view(&Default::default()),has_clouds:false,sky_exposure:1.,hdr_grade:[0.;16],night_tint:[0.;4],sdr_grade:[0.;40],wind:[0.;2],current_wind:([0.;2],1.),previous_wind:([0.;2],1.),sun:([0.,1.,0.],1.),live_sun:([0.,1.,0.],1.),display_views:None,previous_views:None,irradiance:None,lighting_key:None,blend:1.,table,cube_clouds:false,previous_read:1.,live:None})
     }
     /// Called only for a GPU-completed capture or a validated cache upload.
     pub fn install(&mut self,device:&wgpu::Device,queue:&wgpu::Queue,cube:Cube,look:&super::display_state::FrozenLook,tint:[f32;4],animated:bool)->Result<(),String>{
@@ -124,6 +137,7 @@ impl Display {
         self.previous_read=self.cube.as_ref().unwrap_or(&cube).inverse_pre_exposure();
         self.current_wind=(cube.wind_origin,cube.cloud_height);
         self.display_views=Some((view,down));
+        self.irradiance=Some(cube.irradiance.clone());
         self.blend=if self.previous_views.is_some(){0.}else{1.};
         if !animated{self.lighting_key=Some(cube.key.clone());}
         self.rebind(device);
@@ -132,7 +146,7 @@ impl Display {
         Ok(())
     }
     fn rebind(&mut self,device:&wgpu::Device){
-        let Some((view,down))=self.display_views.as_ref()else{return;};
+        let (Some((view,down)),Some(irradiance))=(self.display_views.as_ref(),self.irradiance.as_ref())else{return;};
         let (old_view,old_down)=self.previous_views.as_ref().map_or((view,down),|(v,d)|(v,d));
         
         let live=self.live.as_ref().map(|(l,_)|l);
@@ -140,7 +154,8 @@ impl Display {
         // elsewhere (same rotation and projection), so the live dome fits its pixels too.
         let make=|camera:&wgpu::Buffer|{
             let (down,sky,cloud)=live.map_or((down,down,down),|l|(&l.down,&l.sky,&l.cloud));
-            device.create_bind_group(&wgpu::BindGroupDescriptor{label:Some("Ponlai cached cube camera"),layout:&self.layout,entries:&[wgpu::BindGroupEntry{binding:0,resource:camera.as_entire_binding()},wgpu::BindGroupEntry{binding:1,resource:wgpu::BindingResource::TextureView(view)},wgpu::BindGroupEntry{binding:2,resource:wgpu::BindingResource::Sampler(&self.sampler)},wgpu::BindGroupEntry{binding:3,resource:wgpu::BindingResource::TextureView(&self.noise)},wgpu::BindGroupEntry{binding:4,resource:wgpu::BindingResource::TextureView(down)},wgpu::BindGroupEntry{binding:5,resource:wgpu::BindingResource::TextureView(old_view)},wgpu::BindGroupEntry{binding:6,resource:wgpu::BindingResource::TextureView(old_down)},wgpu::BindGroupEntry{binding:7,resource:wgpu::BindingResource::TextureView(&self.lut)},wgpu::BindGroupEntry{binding:9,resource:wgpu::BindingResource::TextureView(sky)},wgpu::BindGroupEntry{binding:10,resource:wgpu::BindingResource::TextureView(cloud)},wgpu::BindGroupEntry{binding:11,resource:wgpu::BindingResource::TextureView(self.table.as_ref().map_or(&self.lut,|t|t.view()))}]})
+            let irradiance=live.map_or(irradiance,|l|&l.irradiance);
+            device.create_bind_group(&wgpu::BindGroupDescriptor{label:Some("Ponlai cached cube camera"),layout:&self.layout,entries:&[wgpu::BindGroupEntry{binding:0,resource:camera.as_entire_binding()},wgpu::BindGroupEntry{binding:1,resource:wgpu::BindingResource::TextureView(view)},wgpu::BindGroupEntry{binding:2,resource:wgpu::BindingResource::Sampler(&self.sampler)},wgpu::BindGroupEntry{binding:3,resource:wgpu::BindingResource::TextureView(&self.noise)},wgpu::BindGroupEntry{binding:4,resource:wgpu::BindingResource::TextureView(down)},wgpu::BindGroupEntry{binding:5,resource:wgpu::BindingResource::TextureView(old_view)},wgpu::BindGroupEntry{binding:6,resource:wgpu::BindingResource::TextureView(old_down)},wgpu::BindGroupEntry{binding:7,resource:wgpu::BindingResource::TextureView(&self.lut)},wgpu::BindGroupEntry{binding:8,resource:wgpu::BindingResource::TextureView(irradiance)},wgpu::BindGroupEntry{binding:9,resource:wgpu::BindingResource::TextureView(sky)},wgpu::BindGroupEntry{binding:10,resource:wgpu::BindingResource::TextureView(cloud)},wgpu::BindGroupEntry{binding:11,resource:wgpu::BindingResource::TextureView(self.table.as_ref().map_or(&self.lut,|t|t.view()))}]})
         };
         self.groups=Some([make(&self.screen),make(&self.portal)]);
     }
@@ -213,9 +228,12 @@ impl Display {
     /// The installed cube (its environment source feeds map relighting).
     pub fn cube(&self)->Option<&Cube>{self.cube.as_ref()}
     pub fn ready(&self,target:Target)->bool{self.groups.is_some()&&self.target==target&&(!target.clouds_only||self.has_clouds)}
-    pub fn update_camera(&self,queue:&wgpu::Queue,vp:glam::Mat4,size:[u32;2],portal:bool,mirage:Mirage){
-        let Some(cube)=self.cube.as_ref()else{return;};let mut a=[0f32;116];a[..16].copy_from_slice(&vp.to_cols_array());a[16..32].copy_from_slice(&super::super::sky_ray_matrix(vp).to_cols_array());a[32]=size[0].max(1) as f32;a[33]=size[1].max(1) as f32;// The exposed image the display chain starts from, raw x 2^EV / 2^P (display-grade).
-        let live=self.live.as_ref();let inverse_pre=live.map_or(cube.inverse_pre_exposure(),|(_,i)|*i);a[34]=self.sky_exposure*inverse_pre;a[54]=if live.is_some(){1.}else{0.};a[35]=self.target.output_mode();if self.table.as_ref().is_some_and(|t|t.holds(&self.columns())){a[55]=super::grade_table::GradeTable::SIZE as f32;}a[36..52].copy_from_slice(&self.hdr_grade);a[52]=self.blend;a[53]=if self.has_clouds&&(live.is_none()||self.cube_clouds){1.}else{0.};a[113]=cube.inverse_pre_exposure()/inverse_pre;a[114]=self.previous_read/inverse_pre;a[56..60].copy_from_slice(&self.wind_uniform(self.current_wind));a[60..64].copy_from_slice(&self.wind_uniform(self.previous_wind));a[64..104].copy_from_slice(&self.sdr_grade);a[104..112].copy_from_slice(&mirage.uniform(if live.is_some(){self.live_sun}else{self.sun}));a[112]=if mirage.open_sea{-1f32.to_radians().sin()}else{0.};queue.write_buffer(if portal{&self.portal}else{&self.screen},0,bytemuck::cast_slice(&a));
+    pub fn update_camera(&self,queue:&wgpu::Queue,vp:glam::Mat4,size:[u32;2],portal:bool,mirage:Mirage,ground:Option<Ground>){
+        let Some(cube)=self.cube.as_ref()else{return;};let mut a=[0f32;128];a[..16].copy_from_slice(&vp.to_cols_array());a[16..32].copy_from_slice(&super::super::sky_ray_matrix(vp).to_cols_array());a[32]=size[0].max(1) as f32;a[33]=size[1].max(1) as f32;// The exposed image the display chain starts from, raw x 2^EV / 2^P (display-grade).
+        let live=self.live.as_ref();let inverse_pre=live.map_or(cube.inverse_pre_exposure(),|(_,i)|*i);a[34]=self.sky_exposure*inverse_pre;a[54]=if live.is_some(){1.}else{0.};a[35]=self.target.output_mode();if self.table.as_ref().is_some_and(|t|t.holds(&self.columns())){a[55]=super::grade_table::GradeTable::SIZE as f32;}a[36..52].copy_from_slice(&self.hdr_grade);a[52]=self.blend;a[53]=if self.has_clouds&&(live.is_none()||self.cube_clouds){1.}else{0.};a[113]=cube.inverse_pre_exposure()/inverse_pre;a[114]=self.previous_read/inverse_pre;a[56..60].copy_from_slice(&self.wind_uniform(self.current_wind));a[60..64].copy_from_slice(&self.wind_uniform(self.previous_wind));a[64..104].copy_from_slice(&self.sdr_grade);a[104..112].copy_from_slice(&mirage.uniform(if live.is_some(){self.live_sun}else{self.sun}));a[112]=-1f32.to_radians().sin();a[115]=if mirage.open_sea{1.}else{0.};
+        // Over an open sea the background is the sea's own.
+        if let Some(ground)=ground.filter(|_|!mirage.open_sea){a[116..119].copy_from_slice(&ground.albedo);a[119]=1.;a[120..123].copy_from_slice(&ground.light);a[123]=ground.sky*self.sky_exposure;a[124..127].copy_from_slice(&ground.minlight);a[127]=ground.grade;}
+        queue.write_buffer(if portal{&self.portal}else{&self.screen},0,bytemuck::cast_slice(&a));
     }
     /// Lay the shown clouds over another sky's reflection atlas: reads that sky from `source`, writes
     /// `MapEnvironment` level 0 to `target`. After `update_camera`, whose uniforms it reads.

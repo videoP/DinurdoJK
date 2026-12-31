@@ -38,9 +38,30 @@ pub struct SkyExtension {
     /// The bed the continuation carries on: linear RGB and depth below the
     /// plane in metres (w; 0 = unknown). See `estimate_shelf`.
     pub shelf: [f32; 4],
+    /// Fill the holes inside the pool's own water outline too (`filled`).
+    pub open: bool,
 }
 
 impl SkyExtension {
+    /// `r_oceanSkyFill 1`: the sea in every direction, whichever edges touch sky.
+    /// All four edges count as full contacts, so every reader of `segments`
+    /// (mesh, optics, submerged, weather) agrees without knowing the rule. The
+    /// holes inside the pool's outline are filled only on screen (`open`); the
+    /// camera in one stays dry.
+    pub fn filled(mut self) -> Self {
+        let [min_x, min_z, max_x, max_z] = self.bounds;
+        self.segments = [[0.0; 4]; SEGMENTS_PER_POOL];
+        self.segments[..4].copy_from_slice(&[
+            [min_x, min_z, max_z, 1.0],
+            [max_x, min_z, max_z, 2.0],
+            [min_z, min_x, max_x, 3.0],
+            [max_z, min_x, max_x, 4.0],
+        ]);
+        self.count = 4;
+        self.open = true;
+        self
+    }
+
     pub fn contains(&self, p: [f32; 2]) -> bool {
         let [min_x, min_z, max_x, max_z] = self.bounds;
         for segment in self.segments.iter().take(self.count) {
@@ -72,6 +93,7 @@ impl SkyExtension {
     /// Conservative CPU test used only to prune provably dry clipmap cells.
     /// The GPU does the precise water outline and sky contact test.
     pub fn rect_may_contain(&self, lo: [f32; 2], hi: [f32; 2]) -> bool {
+        if self.open { return true; }
         for segment in self.segments.iter().take(self.count) {
             let [wall, a, b, side] = *segment;
             let possible = match side as usize {
@@ -279,7 +301,7 @@ pub fn detect(original: &WaterFootprint, sky_triangles: &[SkyTriangle], blockers
     if original.triangles.is_empty() || !original.plane.is_finite() { return None; }
     let mut result = SkyExtension {
         bounds: [original.minimum[0], original.minimum[1], original.maximum[0], original.maximum[1]],
-        segments: [[0.0; 4]; SEGMENTS_PER_POOL], count: 0, shelf: [0.0; 4],
+        segments: [[0.0; 4]; SEGMENTS_PER_POOL], count: 0, shelf: [0.0; 4], open: false,
     };
     for side in 0..4 {
         let axis = side / 2;

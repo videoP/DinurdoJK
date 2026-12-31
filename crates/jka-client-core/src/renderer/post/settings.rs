@@ -321,13 +321,6 @@ impl Renderer {
             ocean_settings.wind = atmospheric_wind;
             self.set_ocean_settings(ocean_settings);
         }
-        // Snow, sand and acid rain keep to their smoke puffs and fog.
-        let puffs_only = snow_enabled || (effects.rain && effects.legacy_acid_rain > 0.0);
-        self.weather.wind_visuals.strength = if !puffs_only && effects.wind_visuals.is_finite() {
-            effects.wind_visuals.clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
         self.grass_renderer.set_debris(effects.wind_debris);
         // Wet or snowed-over ground stays where it is.
         let dry = !effects.rain && !effects.snow;

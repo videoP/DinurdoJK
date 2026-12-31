@@ -885,13 +885,13 @@ impl CapsuleShadows {
                     sun_dir = sun.unwrap_or(Vec3::ZERO);
                     if sun.is_none() { sun_l = 0.0; }
                 }
-                // A detected sun has no share in the lightgrid estimate. Where the
-                // receiver map admits it, it stands for the probe's directed light;
+                // Where the receiver map admits a detected sun, it stands for all the
+                // probe's directed light, split (`sync_detected_entity_sun`) or not;
                 // elsewhere the lightgrid direction keeps that same light.
                 let detected = detected_sun && !relit_world;
                 let direct_l = if detected {
                     if let Some(dir) = sun { sun_dir = dir; }
-                    sun_l = sun_l.max(grid_l);
+                    sun_l += grid_l;
                     sun_l
                 } else { sun_l + grid_l };
                 let total = (direct_l + ambient_l).max(1e-6);

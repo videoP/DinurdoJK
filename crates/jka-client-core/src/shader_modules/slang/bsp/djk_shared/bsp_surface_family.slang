@@ -562,7 +562,9 @@ float4 shade_surface(VertexOut vertex) {
     }
     // Water, slime and lava carry MATERIAL_FLAG_NO_WEATHER_GROUND in header.w.
     let rain_glass = (material_flags_w() & MATERIAL_FLAG_RAIN_GLASS) != 0u;
-    let rain_wall = !rain_glass && (material_flags() & MATERIAL_FLAG_DYNAMIC_RECEIVER) != 0u
+    // MATERIAL_FLAG_UNDER_LIGHTMAP: a separate $lightmap stage multiplies this one later.
+    let under_lightmap = (material_flags_w() & 0x40000000u) != 0u;
+    let rain_wall = !rain_glass && ((material_flags() & MATERIAL_FLAG_DYNAMIC_RECEIVER) != 0u || under_lightmap)
         && (material.header.w & 0x00000010u) == 0u;
     if (ENABLE_WEATHER_SURFACE && !ENABLE_COMPACT_RAIN && rain_wall && (weather_surface.occlusion_size.z & 16u) != 0u) {
         let slope = tiled_wall_rain(vertex.world_position, vertex.world_normal, wetness);
@@ -849,7 +851,23 @@ float4 shade_surface(VertexOut vertex) {
         base = float4(max(base.rgb, albedo), base.a);
     }
     if (((ENABLE_WEATHER_SURFACE || ENABLE_SURFACE_DEFORMATION) && (wetness > 0.001 || puddle > 0.001))) {
-        base = float4(base.rgb + weather_surface_coat(input, weather) + weather_sun_glint(input, weather), base.a);
+        var shine = weather_surface_coat(input, weather) + weather_sun_glint(input, weather);
+        // The water shines on top of the lit ground: take out the light the $lightmap stage
+        // still multiplies, so ground with and without that stage looks the same.
+        if (ENABLE_WEATHER_SURFACE && under_lightmap && classic_flags == 0u && input.lightmap_uv.x >= 0.0
+            && any(shine > float3(0.0))) {
+            let light_sample = lightmap_texture.SampleLevel(lightmap_sampler, input.lightmap_uv, 0.0);
+            var later_light = light_sample.rgb;
+            if (ENABLE_BAKED_SUN_RELIGHT) {
+                later_light = light_bsp_surface(later_light, light_sample.a, input);
+            }
+            if (surface_weather_light_active() && !surface_weather_light_in_lightmap(input)) {
+                later_light = surface_weather_light(input, vertex.world_normal, later_light);
+            }
+            if (snow_before_lightmap) { later_light = lerp(later_light, float3(1.0), snow.cover); }
+            shine /= max(later_light, float3(0.02));
+        }
+        base = float4(base.rgb + shine, base.a);
     }
     if (ENABLE_WEATHER_SURFACE && (rain_glass || (!ENABLE_COMPACT_RAIN && rain_wall && (weather_surface.occlusion_size.z & 8u) != 0u))) {
         let water = pane_rain(vertex.world_position, vertex.world_normal, rain_glass);

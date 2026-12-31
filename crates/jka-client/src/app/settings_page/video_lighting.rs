@@ -1,4 +1,4 @@
-//! Setup > Video > Lighting, natively: entity/world/dynamic lights, ambient
+//! Setup > Video > Light quality, natively: entity/world/dynamic lights, ambient
 //! occlusion (with the baked-AO bake settings), sun & entity shadows, lamp
 //! shadows and the .map light preview (egui `egui_lighting`,
 //! `egui_shadows`, `egui_baked_ao`).
@@ -99,7 +99,7 @@ impl App {
             | "RC base ray dimension" | "RC cascades" | "Split RC probe spacing"
             | "Split RC probe budget (log2)" | "RNM bake density" | "Surfel placement scale"
             | "World GI bake FPS"
-                => if crate::renderer::rc_world_bounce_mode(self.video.active_relighting_mode()) != 0 { "GI method" } else { "World GI strength" },
+                => if crate::renderer::rc_world_bounce_mode(self.video.active_relighting_mode()) != 0 { "GI method" } else { "Lighting mode" },
             "RT ray budget" | "RT regional TAA" | "RT samples" | "Dynamic light falloff"
             | "Promote emissive FX to lights" | "Dynamic light debug view" => "Dynamic lights",
             "Realtime nearby world shadows" | "Local light shadows"
@@ -115,18 +115,17 @@ impl App {
         parent
     }
 
-    /// Shared by Lighting and Sky.
+    /// Shared by Relighting, Light quality and Sky.
     pub(super) fn lighting_developer_switch(&self, rows: &mut Rows) {
         rows.switch(act(|app, value| if let Value::Bool(on) = value {
                 app.set_lighting_developer_visible(on);
-            }), "Show lighting developer settings", "UI-only, session-local. Shows tuning, diagnostics and experiments on the Lighting and Sky pages. Hidden settings keep their values; this changes no renderer setting.", "", self.lighting_developer_visible());
+            }), "Show lighting developer settings", "UI-only, session-local. Shows tuning, diagnostics and experiments on the Relighting, Light quality and Sky pages. Hidden settings keep their values; this changes no renderer setting.", "", self.lighting_developer_visible());
     }
 
     pub(super) fn lighting_rows(&self, rows: &mut Rows) -> (String, String) {
         let v = &self.video;
         let d = VideoSettings::default();
         let developer = self.lighting_developer_visible();
-        let relit = v.sun_override;
         let mode = v.active_relighting_mode();
 
         if self.studio_graphics_native() {
@@ -134,35 +133,27 @@ impl App {
         } else {
             rows.buttons("Related settings.", &[
                 (act(|app, _| app.video_section = VideoSection::Sun).into(), "Sky / time & sun", false),
+                (act(|app, _| app.video_section = VideoSection::Relighting).into(), "Relighting", false),
             ]);
             self.lighting_developer_switch(rows);
-            self.world_lighting_rows(rows, developer);
-        }
-        if !relit && !self.studio_graphics_native() {
-            rows.note("Sky is set to Vanilla. Choose Authored or another source in Sky to enable relit lamps and world GI.", Tone::Faint);
+            rows.section("World lighting");
+            rows.choice(act(|app, value| if let Value::Index(k) = value {
+                    // Relit: the whole relighting switch path; else only the sky's choice.
+                    if app.video.sun_override { app.set_relighting_mode(k as u8 + 1); }
+                    else { app.set_environment_mode(k as u8); }
+                }),
+                "Lighting mode",
+                "Baked caches lighting and the sky, and rebakes after slider release. Live uses real-time sun and moon shadows with flat ambient, and can play the time of day. With World lighting Original (Relighting page), only the sky is affected.",
+                "r_environmentMode", &["Baked", "Live"], usize::from(v.environment_mode.min(1)));
+            rows.set_default(Some(Value::Index(usize::from(d.environment_mode))));
         }
 
         let gi_sources = crate::renderer::effective_gi_sources(mode);
         let world_gi = gi_sources & crate::renderer::GI_WORLD != 0;
-        // World bounce and added lamps belong to the relit world; Off keeps the
-        // authored lighting, so these rows are absent. Saved choices are retained.
-        if mode != 0 {
+        if world_gi && mode == 1 {
             rows.section("World GI");
-            rows.cvar_slider("World GI strength",
-                "Environmental bounce light from sun/moon, sky and selected map lamps. 0 = off, 1 = unscaled. Baked: multiplies the path-traced bake instantly, no rebake. Live: scales the sun, sky and lamp light feeding the realtime surfels; changes settle over a moment. Dynamic GI is not scaled.",
-                "r_worldGI", self.cv_f("r_worldGI"), 0.0, 10.0, 0.05);
-            rows.segmented_last(1.0);
-            rows.pending_key("world_gi");
-            if world_gi && mode == 1 {
-                rows.cvar_slider("World GI bake FPS", "0 = monitor refresh, -1 = maximum work, positive = target FPS. Below target, baking backs off. No rebake.", "r_worldGIBakeFPS", self.cv_f("r_worldGIBakeFPS"), -1.0, 1000.0, 1.0);
-                if self.rc_hit_table_restart_pending() {
-                    rows.note("WORLD GI: RELOAD MAP to prepare this map", Tone::Warning);
-                } else if let Some((progress, status)) = self.world_gi_progress {
-                    let text = if progress < 1000 { format!("{status} — {:.1}%", progress as f32 / 10.0) } else { status.to_owned() };
-                    rows.note(&text, Tone::Faint);
-                } else { rows.note("WORLD GI: WAITING FOR PREPARATION", Tone::Faint); }
-            }
-            if world_gi && mode == 1 && developer {
+            rows.cvar_slider("World GI bake FPS", "0 = monitor refresh, -1 = maximum work, positive = target FPS. Below target, baking backs off. No rebake.", "r_worldGIBakeFPS", self.cv_f("r_worldGIBakeFPS"), -1.0, 1000.0, 1.0);
+            if developer {
                 rows.subsettings(|rows| {
                     rows.cvar_dropdown("World GI debug", "Cached BSP receivers only. Coverage: green = valid, red = unfilled, magenta = invalid chart, yellow = no atlas.", "r_worldGIDebug", &[("0", "Off"), ("1", "GI contribution"), ("2", "Raw irradiance"), ("3", "Receiver coverage")], &crate::renderer::world_gi_debug().to_string());
                     rows.cvar_slider("GI texel size", "Default 24; 0 inherits cached world texel size. Larger values reduce GI gathering cost, not direct shadow resolution.", "r_worldGITexel", self.cv_f("r_worldGITexel"), 0.0, 64.0, 1.0);
@@ -173,8 +164,6 @@ impl App {
                     rows.cvar_slider("World GI bounces", "Maximum diffuse bounces per path; rebakes.", "r_worldGIBounces", self.cv_f("r_worldGIBounces"), 1.0, 16.0, 1.0);
                 });
             }
-            rows.section("Lamps that add light");
-            rows.subsettings(|rows| self.lamp_light_rows(rows, &d, relit));
         }
 
         rows.section("Dynamic lights");
@@ -196,13 +185,6 @@ impl App {
             });
         }
         let dynamic_gi = gi_sources & crate::renderer::GI_DYNAMIC != 0;
-        if mode != 0 {
-            rows.cvar_slider("Dynamic GI strength",
-                "Bounce light from transient gameplay lights only: sabers, blaster bolts, explosions. 0 = off, 1 = unscaled. Changes settle over a moment. World GI is not scaled.",
-                "r_dynamicGI", self.cv_f("r_dynamicGI"), 0.0, 10.0, 0.05);
-            rows.segmented_last(1.0);
-            rows.pending_key("dynamic_gi");
-        }
         if developer && v.dynamic_lights != DynamicLightsMode::Off {
             rows.subsettings(|rows| {
                 if matches!(v.dynamic_lights, DynamicLightsMode::PerPixelForwardPlus | DynamicLightsMode::RayTracedHardware) {
@@ -276,37 +258,7 @@ impl App {
 
         }
 
-        ("Lighting".to_owned(), "Light sources, indirect light, ambient occlusion and shadows.".to_owned())
-    }
-
-    fn lamp_light_rows(&self, rows: &mut Rows, d: &VideoSettings, relit: bool) {
-        let v = &self.video;
-        rows.choice(step(u::VIDEO_ROW_EMISSIVE_AREA_LIGHTS, usize::from(v.emissive_area_lights)), "Shader source: authored surfacelight",
-            "Use mapper-authored q3map_surfacelight fixtures for added direct light and World GI (surfel methods). This is an individual source category, not a master switch.",
-            "r_emissiveAreaLights", &crate::ui::MAP_LIGHT_GAIN_LABELS, usize::from(v.emissive_area_lights));
-        rows.reset_by(crate::ui::MAP_LIGHT_GAIN_LABELS[usize::from(d.emissive_area_lights)], vreset(u::VIDEO_ROW_EMISSIVE_AREA_LIGHTS));
-        rows.disable_last(!relit);
-        rows.choice(step(u::VIDEO_ROW_PROMOTE_SHADER_GLOW, usize::from(v.promote_shader_glow)), "Shader source: glow stages",
-            "Surfaces with the JKA glow marker emit light. Texture colour/energy and actual BSP surface geometry determine the light.",
-            "r_promoteShaderGlow", &crate::ui::MAP_LIGHT_GAIN_LABELS, usize::from(v.promote_shader_glow));
-        rows.reset_by(crate::ui::MAP_LIGHT_GAIN_LABELS[usize::from(d.promote_shader_glow)], vreset(u::VIDEO_ROW_PROMOTE_SHADER_GLOW));
-        rows.disable_last(!relit);
-        rows.choice(step(u::VIDEO_ROW_PROMOTE_SHADER_ADDITIVE, usize::from(v.promote_shader_additive)), "Shader source: additive stages",
-            "Visible additive emission stages emit light. GL_ONE GL_ONE or SRC_ALPHA ONE: broader than glow, useful for legacy emissive materials never tagged for Dynamic Glow.",
-            "r_promoteShaderAdditive", &crate::ui::MAP_LIGHT_GAIN_LABELS, usize::from(v.promote_shader_additive));
-        rows.reset_by(crate::ui::MAP_LIGHT_GAIN_LABELS[usize::from(d.promote_shader_additive)], vreset(u::VIDEO_ROW_PROMOTE_SHADER_ADDITIVE));
-        rows.disable_last(!relit);
-        rows.choice(step(u::VIDEO_ROW_PROMOTE_SHADER_EMISSIVE, usize::from(v.promote_shader_emissive)), "Shader source: emissive maps",
-            "Emissive companion textures emit light. _emissive/_emission/_emit/_glow maps; mostly-black masks are energy/coverage weighted so the surface is not a full-white emitter.",
-            "r_promoteShaderEmissive", &crate::ui::MAP_LIGHT_GAIN_LABELS, usize::from(v.promote_shader_emissive));
-        rows.reset_by(crate::ui::MAP_LIGHT_GAIN_LABELS[usize::from(d.promote_shader_emissive)], vreset(u::VIDEO_ROW_PROMOTE_SHADER_EMISSIVE));
-        rows.disable_last(!relit);
-        const ESTIMATES: [&str; 4] = ["Texture", "Area floor", "Lightgrid fit", "Lightmap fit"];
-        rows.choice(step(u::VIDEO_ROW_GLOW_LIGHT_ESTIMATE, usize::from(v.glow_light_estimate)), "Shader source strength estimate",
-            "How glow, additive and emissive sources get their strength. Texture: brightness x surface area, so tiny bulbs are weak. Area floor: every fixture emits at least like a 32x32 panel. Lightgrid fit / Lightmap fit: measure the authored light around the fixture in the BSP lightgrid or original lightmap; fixtures without a reliable fit keep Texture. Strength steps above multiply the result.",
-            "r_glowLightEstimate", &ESTIMATES, usize::from(v.glow_light_estimate.min(3)));
-        rows.reset_by(ESTIMATES[usize::from(d.glow_light_estimate.min(3))], vreset(u::VIDEO_ROW_GLOW_LIGHT_ESTIMATE));
-        rows.disable_last(!relit);
+        ("Light quality".to_owned(), "How lighting, dynamic lights, shadows and ambient occlusion are drawn.".to_owned())
     }
 
     fn baked_ao_rows(&self, rows: &mut Rows, d: &VideoSettings) {

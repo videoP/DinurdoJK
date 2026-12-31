@@ -82,6 +82,8 @@ pub(in crate::renderer) struct MapGrade {
 
 impl MapGrade {
     pub(in crate::renderer) fn vertices_active(&self) -> bool { self.vertices.is_some() }
+    /// Forget the graded light volume; true if the models were reading one.
+    pub(in crate::renderer) fn drop_volume(&mut self) -> bool { self.volume.take().is_some() }
 }
 
 fn grade(renderer: &Renderer, values: &Values) -> WaterGrade {
@@ -212,6 +214,8 @@ impl Renderer {
     }
 
     fn sync_graded_light_volume(&mut self, values: Option<Values>) {
+        // The relit volume holds the grade itself (model_light_probes.rs).
+        if self.model_light_volume_live() { return; }
         let values = values.filter(|_| self.dynamic_model_renderer.entity_ambient_lighting == EntityAmbientLightingMode::BevyIrradianceVolume);
         let Some(world) = self.world.as_ref() else { return; };
         let (state, source) = (&world.static_sun.weather_light.map_grade, &world._static_light_grid);

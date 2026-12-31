@@ -2,6 +2,10 @@
 // Drawn by blue-water-gpu/src/lakes.rs, which appends the Fluid Ninja wake (`ninja_lake_wake`) or its inert stand-in.
 // DJK_ROW_MAJOR
 #include "full_compat.slang"
+// LAKE_FROZEN 1: r_waterFrozen's cover (tw_ice.slang, lake_frozen.slang), compiled out otherwise.
+#ifndef LAKE_FROZEN
+#define LAKE_FROZEN 0
+#endif
 float4 textureGatherCompare(Texture2D<float> tex, SamplerComparisonState samp, float2 uv, float z, int2 offset) { return tex.GatherCmp(samp, uv, z, offset); }
 float4 textureGatherCompare(Texture2DArray<float> tex, SamplerComparisonState samp, float2 uv, int layer, float z, int2 offset) { return tex.GatherCmp(samp, float3(uv, float(layer)), z, offset); }
 float4 textureGatherCompare(Texture2D<float> tex, SamplerComparisonState samp, float2 uv, float z) { return tex.GatherCmp(samp, uv, z); }
@@ -84,8 +88,8 @@ struct Lake {
     float4 sea;
     float4 fresh_absorption;
     float4 fresh_backscatter;
-    float4 salt_absorption;
-    float4 salt_backscatter;
+    float4 light_direction_intensity;
+    float4 light_color;
     float4 photo;
     float4 photo_haze;
     float4 frames[10];
@@ -102,6 +106,7 @@ struct Lake {
     float4 underwater;
     float4 room;
     float4 cube_boxes[3 * CUBE_PROBES]; // probe, minimum and maximum of each; the first w is their number
+    float4 ice; // r_waterFrozen: floe coverage (0 open water), floe size, drift x and z (metres)
 };
 struct VertexIn {
     [[vk::location(0)]] float3 position : TEXCOORD0;
@@ -195,6 +200,8 @@ static const float CUBEUV_MIN_TILE_SIZE = 16.0;
 // tw_water_grade.slang
 [[vk::binding(3, 2)]] ConstantBuffer<DjkWaterGrade> water_grade : register(b3, space2);
 [[vk::binding(4, 2)]] Texture3D<float4> water_grade_lut : register(t4, space2);
+[[vk::binding(5, 2)]] Texture3D<float4> twPonlaiHaze : register(t5, space2);
+[[vk::binding(6, 2)]] ConstantBuffer<PonlaiSeaHaze> twPonlaiHazeParams : register(b6, space2);
 static const float PI = 3.141592653589793;
 static const float COARSE_RISE = 10.0;
 static const float COARSE_SHARE = 0.03;
@@ -992,6 +999,10 @@ let path = below * length(ray) / max(abs(ray.y), 1e-3);
 }
 // The water is Tidewater's (WaterMaterial__depthFull): absorption and scattering per metre in
 // lake.fresh_absorption / fresh_backscatter, lit by the sun and the sky (E / PI).
+// The atlas carries the map's key. The lake gets the same weather-adjusted key as Tidewater.
+float3 jka_lake_sun() {
+    return lake.light_color.rgb * lake.light_direction_intensity.w;
+}
 void jka_lake_light(float2 xz, out float3 sun, out float3 sky) {
     if (lake.room.z > 0.0) {
         sun = float3(0.0);
@@ -999,7 +1010,7 @@ void jka_lake_light(float2 xz, out float3 sun, out float3 sky) {
         return;
     }
     let admission = jka_water_sky_admission(xz);
-    sun = sky_env.light_color * sky_env.light_intensity * admission;
+    sun = jka_lake_sun() * admission;
     sky = lerp(float3(0.3), env_irradiance(sky_atlas, sky_sampler, sky_env, float3(0.0, 1.0, 0.0)) / PI, admission);
 }
 // Single scattering toward the eye along `path` metres of the refracted view `down`.
@@ -1007,7 +1018,7 @@ float3 jka_lake_scatter(float3 down, float path, float3 sun, float3 sky) {
     let sigA = lake.fresh_absorption.rgb;
     let sigS = lake.fresh_backscatter.rgb;
     let sigT = max(sigA + sigS, float3(1e-4));
-    let toward = sky_env.light_direction;
+    let toward = lake.light_direction_intensity.xyz;
     let under = -refract(-toward, float3(0.0, 1.0, 0.0), 1.0 / 1.333); // toward the sun from underwater
     let muS = max(under.y, 0.1);
     let muV = max(-down.y, 0.15);
@@ -1203,6 +1214,9 @@ if (!jka_water_contains(input.world.xz)) { discard; }
     let wake = lake_wake(input.world.xz);
     let rain_slope = wake.ba;
     let n = source_water_normal(input.world.xz, source_beneath, ninja.xy + wake.rg + rain_slope);
+#if LAKE_FROZEN
+    if (lake.ice.x > 0.0) { return jka_lake_frozen(input, n, below); }
+#endif
     if (source_beneath) {
         return source_water_beneath(input, n);
     }
@@ -1257,6 +1271,7 @@ if (!jka_water_contains(input.world.xz)) { discard; }
     
     
     let in_room = lake.room.z > 0.0;
+    let admission = jka_water_sky_admission(input.world.xz);
     var room_light = float4(0.0);
     if (in_room) { room_light = jka_room_light.SampleLevel(mask_sampler, (input.world.xz - lake.room.xy) * lake.room.zw, 0.0); }
     var water_body_light = float3(1.0);
@@ -1264,8 +1279,8 @@ if (!jka_water_contains(input.world.xz)) { discard; }
         water_body_light = room_light.rgb;
     } else if (lake.underwater.w > 0.5) {
         let sky_diffuse = env_irradiance(sky_atlas, sky_sampler, sky_env, float3(0.0, 1.0, 0.0));
-        let incident = sky_diffuse + sky_env.light_color * sky_env.light_intensity * max(sky_env.light_direction.y, 0.0);
-        water_body_light = lerp(float3(1.0), min(incident / PI, float3(1.0)), jka_water_sky_admission(input.world.xz));
+        let incident = sky_diffuse + jka_lake_sun() * max(lake.light_direction_intensity.y, 0.0);
+        water_body_light = lerp(float3(1.0), min(incident / PI, float3(1.0)), admission);
     }
     var refraction = lerp(textureLoad(scene_color, refract_pixel, 0).rgb, jka_boundary.shelf.rgb * water_body_light, shelf);
     let through = exp(-(lake.fresh_absorption.rgb + lake.fresh_backscatter.rgb) * path);
@@ -1277,7 +1292,7 @@ if (!jka_water_contains(input.world.xz)) { discard; }
     let sky_dir = reflect(-view, up);
     var sky = env_radiance(sky_atlas, sky_sampler, sky_env,
         normalize(float3(sky_dir.x, max(sky_dir.y, 0.0), sky_dir.z)),
-        clamp(lake.appearance.x, 0.08, 1.0)) * jka_water_sky_admission(input.world.xz);
+        clamp(lake.appearance.x, 0.08, 1.0)) * admission;
     if (room_light.a > 0.5) { sky = room_light.rgb; }
     let reflection = source_water_reflection(input.world, up,
         float2(n.x, -n.y) * amounts.y, sky);
@@ -1293,7 +1308,7 @@ if (!jka_water_contains(input.world.xz)) { discard; }
     let fresnel = lerp(grazing * saturate((fog - 0.05) * 20.0), 1.0, 0.14 * crest)
         * step(-0.5, lake.reflection.y);
     var water = lerp(refraction, reflection, fresnel);
-    let towards_light = sky_env.light_direction.xz;
+    let towards_light = lake.light_direction_intensity.xz;
     let relief = dot(rain_slope, towards_light) / max(0.3, length(towards_light));
     water *= 1.0 + clamp(1.4 * relief, -0.32, 0.32);
     
@@ -1301,13 +1316,12 @@ if (!jka_water_contains(input.world.xz)) { discard; }
     
     
     if (ninja.z > 0.0) {
-        let sun_direction = sky_env.light_direction;
-        let sun_intensity = sky_env.light_intensity;
-        let sun_radiance = sky_env.light_color * sun_intensity;
+        let sun_direction = lake.light_direction_intensity.xyz;
+        let sun_intensity = lake.light_direction_intensity.w;
+        let sun_radiance = jka_lake_sun();
         let shadow = water_sun_shadow(input.world, min(uint(lake.wind.w), SHADOW_QUALITY))
             * cloud_shadow(cloud_map, cloud_sampler, cloud_params, input.world);
         let lit = lerp(1.0, shadow, clamp(sun_intensity / 2.0, 0.0, 1.0));
-        let admission = jka_water_sky_admission(input.world.xz);
         var daylight = env_irradiance(sky_atlas, sky_sampler, sky_env, float3(0.0, 1.0, 0.0)) * admission;
         if (in_room) { daylight = room_light.rgb * PI; }
         let foam_light = (daylight + sun_radiance * max(dot(up, sun_direction), 0.0) * lit) * (1.0 / PI);
@@ -1317,6 +1331,9 @@ if (!jka_water_contains(input.world.xz)) { discard; }
         water = lerp(water, lerp(foam_light, float3(foam_grey), 0.75), saturate(ninja.z));
     }
     if (lake.offset.z > 0.5) { water = aerial_apply(water, input.world); }
+    if (twPonlaiHazeParams.flags.x > 0.5 && !in_room && !below && admission > 0.0) {
+        water = ponlaiSeaHaze(water, -view, length(camera.position - input.world), camera.position.y, 1.0, sky_sampler);
+    }
     // The ungraded map shows through what the fog, the mirror and the foam leave of the refraction.
     let seen = dot(through, float3(1.0 / 3.0)) * (1.0 - fresnel) * (1.0 - saturate(ninja.z)) * (1.0 - shelf);
     return float4(djkWaterGrade(water, float3(0.0), 1.0 - seen, sky_sampler), 1.0);

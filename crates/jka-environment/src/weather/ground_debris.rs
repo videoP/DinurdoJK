@@ -48,6 +48,7 @@ struct SimUniform {
 struct DrawUniform {
     open_light: [f32; 4],
     grid: [f32; 4],
+    sky: [[f32; 4]; 8],
 }
 
 /// The map's light grid: ambient cube atlas, cell validity, sampler, transform.
@@ -63,6 +64,10 @@ pub struct GroundDebrisFrame {
     pub sun_intensity: f32,
     /// The light grid holds encoded values (JK2 legacy color).
     pub encoded_light: bool,
+    /// The relit sky as models take it (`relit_weather_sky`); zeros while the map is not relit.
+    pub sky: [[f32; 4]; 8],
+    /// Light in the open without the sun, where the light grid already holds the relit sky.
+    pub open_sky: Option<[f32; 3]>,
 }
 
 pub struct GroundDebrisSystem {
@@ -275,10 +280,13 @@ impl GroundDebrisSystem {
             counts: [open_slots, self.root_count, size[0], size[1]],
             step: [self.tick, self.slots, 0, 0],
         }));
-        let open = (frame.sun_intensity / 250.0).max(0.0).sqrt().clamp(0.28, 1.0);
+        let open = frame.open_sky.unwrap_or([(frame.sun_intensity / 250.0).max(0.0).sqrt().clamp(0.28, 1.0); 3]);
         queue.write_buffer(&self.draw_uniform, 0, bytemuck::bytes_of(&DrawUniform {
-            open_light: [open, open, open, frame.viewport_height.max(1) as f32],
-            grid: [f32::from(self.has_grid), f32::from(frame.encoded_light), RADIUS, RADIUS * 1.4],
+            open_light: [open[0], open[1], open[2], frame.viewport_height.max(1) as f32],
+            // 2: a relit grid, with `open_light` to go with it.
+            grid: [if frame.open_sky.is_some() && self.has_grid { 2.0 } else { f32::from(self.has_grid) },
+                f32::from(frame.encoded_light), RADIUS, RADIUS * 1.4],
+            sky: frame.sky,
         }));
         self.step_queued = true;
     }

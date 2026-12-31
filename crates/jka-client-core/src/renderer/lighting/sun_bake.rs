@@ -694,10 +694,10 @@ impl Renderer {
         // The Ponlai sky and clouds draw a sun, so they need one too.
         let sky_wants = !self.sun_override && !self.sky_sun_custom && self.ponlai_capture_requested()
             && self.world.as_ref().is_some_and(|world| world.has_sky);
-        // Relit with the Sky padlocks closed on a map without a sun.
-        let locked_wants = self.sun_override && !self.sky_sun_custom
+        // Relit on a map without a sun: the models' light needs it, and the closed Sky padlocks show it.
+        let relit_wants = self.sun_override
             && self.world.as_ref().is_some_and(|world| world.sun.is_none());
-        let auto_find = (world_wants || shadows_want || sky_wants || locked_wants)
+        let auto_find = (world_wants || shadows_want || sky_wants || relit_wants)
             && self.world.as_ref().is_some_and(|world| {
                 let state = &world.sun_bake;
                 !world.source_map && state.source.is_some() && state.selected_sun.is_none()

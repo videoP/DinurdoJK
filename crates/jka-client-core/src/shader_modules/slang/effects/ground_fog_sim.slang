@@ -9,7 +9,7 @@ struct FogSim {
     float4 scroll; // window movement (xy) and wind drift (zw) since the last step, uv
     uint4 counts;  // brushes, bursts, z fog height in metres (float bits)
     float4 brushes_from[64]; // xy previous uv, z radius (uv), w strength
-    float4 brushes_to[64];   // xy uv, zw velocity (uv/s)
+    float4 brushes_to[64];   // xy uv, zw velocity through the fog (uv/s)
     float4 bursts[8];        // xy uv, z ring radius (uv), w strength
 };
 
@@ -98,6 +98,11 @@ static const float WAKE_RATE = 12.0;
 static const float WALK_SPEED = 3.0 / SIZE_M;
 static const float BURST_SPEED = 1.2 / SIZE_M; // upstream 3: too wide a hole for jumps this frequent
 static const float BURST_WIDTH = 0.4 / SIZE_M;
+// Host: wind carries fresh fog into a body sooner than these rates clear it, so they rise
+// with the fog's speed: it doubles them at WIND_DOUBLES, and adds WIND_PUSH of itself to
+// the shove aside. Still air is as above.
+static const float WIND_DOUBLES = 6.0 / SIZE_M;
+static const float WIND_PUSH = 0.25;
 
 struct SimOut {
     float4 position : SV_Position;
@@ -188,9 +193,12 @@ float4 gf_sim_fs(SimOut input) : SV_Target0 {
     // Pressure: the fog runs from high to low.
     float2 v = (s.gb + (WAVE_SPEED * WAVE_SPEED * grad_carved + confinement) * dt) * exp(-VELOCITY_DAMPING * dt);
 
-    float carve_k = 1.0 - exp(-CARVE_SPEED * dt);
-    float inject_k = 1.0 - exp(-INJECT_RATE * dt);
-    float wake_k = 1.0 - exp(-WAKE_RATE * dt);
+    float flow = length(gf.scroll.zw) / max(dt, 1e-4); // uv/s
+    float hurry = 1.0 + flow / WIND_DOUBLES;
+    float push = PUSH_SPEED + WIND_PUSH * flow;
+    float carve_k = 1.0 - exp(-CARVE_SPEED * hurry * dt);
+    float inject_k = 1.0 - exp(-INJECT_RATE * hurry * dt);
+    float wake_k = 1.0 - exp(-WAKE_RATE * hurry * dt);
 
     // The deepest dip in a small ring gives the footprint a soft margin.
     float dip = dip_at(uv);
@@ -215,7 +223,7 @@ float4 gf_sim_fs(SimOut input) : SV_Target0 {
         float wake = (1.0 - smoothstep(f.z, f.z + WAKE_REACH, length(offset))) * f.w * smoothstep(0.0, WALK_SPEED, body_speed);
         carved = lerp(carved, 1.0, wake * wake_k);
         float2 outward = offset / max(length(offset), 1e-5);
-        v = lerp(v, to.zw * DRAG + outward * min(body_speed, PUSH_SPEED), m * inject_k);
+        v = lerp(v, to.zw * DRAG + outward * min(body_speed, push), m * inject_k);
     }
 
     float burst_k = 1.0 - exp(-12.0 * dt);

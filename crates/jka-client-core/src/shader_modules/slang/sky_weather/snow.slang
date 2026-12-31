@@ -81,13 +81,6 @@ SnowOut vs_main(uint vertex_index : SV_VulkanVertexID, uint instance_index : SV_
     let size = min(max(authored_size, pixel_world * 1.05), authored_size * 2.0);
     let world = position + (right * rotated.x + up * rotated.y) * size;
     let clip = mul(camera.view_proj, float4(world, 1.0));
-    if (clip.w <= 0.01) {
-        result_out.position = float4(2.5, 2.5, 0.0, 1.0);
-        result_out.local = float2(0.0);
-        result_out.opacity = 0.0;
-        result_out.sparkle = 0.0;
-        return result_out;
-    }
 
     let near_fade = smoothstep(18.0, snow.motion.y, distance);
     let far_fade = 1.0 - smoothstep(snow.motion.z, snow.motion.w, distance);

@@ -197,6 +197,11 @@ struct LightKey {
     /// Relighting only: coarse sun direction, sky and sky strength.
     sky: [i32; 5],
     bakes: u32,
+    /// Coarse colour of the light on the map: the sun's, then the ambient.
+    colors: [i32; 6],
+    /// Rewrites of the relit and the weather light lightmaps. They land after the colour that
+    /// asked for them, so the colour alone would capture the old pages.
+    pages: [u64; 2],
 }
 
 struct Pipelines {
@@ -221,6 +226,8 @@ pub(in crate::renderer) struct ProbeRefresh {
     pipelines: Option<Pipelines>,
     job: Option<(WorldShaderVariantKey, PipelineJobKey)>,
     captured: Option<LightKey>,
+    /// Drawn once: the second pass bounces this light between the probes, not the one before it.
+    bounced: Option<LightKey>,
     running: Option<Running>,
     started: Option<std::time::Instant>,
     bakes: u32,
@@ -268,7 +275,19 @@ impl Renderer {
             let [x, y, z] = self.active_sun().direction.map(|v| (v * 12.0).round() as i32);
             [x, y, z, i32::from(self.sky_backend), (self.sky_world_lighting_strength * 8.0).round() as i32]
         } else { [0; 5] };
-        LightKey { variant: self.probe_variant(world), sky, bakes }
+        let colors = if self.sun_override {
+            let sun = self.relit_celestial();
+            let ambient = self.relight_ambient_target();
+            std::array::from_fn(|i| {
+                let light = if i < 3 { sun.color[i] * sun.intensity.max(0.0) / 255.0 } else { ambient[i - 3] / 255.0 };
+                (light * 32.0).round() as i32
+            })
+        } else { [0; 6] };
+        let pages = [
+            world.baked_sun_cache.as_ref().and_then(|cache| cache.grass_revision()).unwrap_or(0),
+            world.static_sun.weather_light.lightmap_revision(),
+        ];
+        LightKey { variant: self.probe_variant(world), sky, bakes, colors, pages }
     }
 
     fn probe_camera(&self, position: Vec3, face: usize, time: f32) -> (Mat4, wgpu::BindGroup) {
@@ -537,7 +556,11 @@ impl Renderer {
         let probes = &world.reflection_probes.probes;
         while probes.get(running.probe).is_some_and(|probe| probe.capture_position.is_none()) { running.probe += 1; }
         let Some(position) = probes.get(running.probe).and_then(|probe| probe.capture_position) else {
-            state.captured = Some(running.key);
+            (state.captured, state.bounced) = if state.bounced == Some(running.key) {
+                (Some(running.key), None)
+            } else {
+                (None, Some(running.key))
+            };
             state.running = None;
             rverbose!(1, "[PBR CUBEMAPS] refreshed the local probes for the current light");
             return;

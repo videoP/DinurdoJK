@@ -195,6 +195,11 @@ fn expand_slang(
                     directory.parent().and_then(Path::parent)
                         .ok_or_else(|| bad("missing Slang family root"))?
                         .join("tidewater/djk_shared").join(name)
+                } else if name == "interface__vanilla_sky_gain_b67afca62c8f.slang" {
+                    // The models take the lightmaps' sky gain.
+                    directory.parent().and_then(Path::parent)
+                        .ok_or_else(|| bad("missing Slang family root"))?
+                        .join("passes/djk_shared").join(name)
                 } else {
                     directory.join(name)
                 };
@@ -253,6 +258,25 @@ pub fn expand_ninja_helpers(source: &str, template: &Path, public: &Path, privat
     Ok(out)
 }
 
+/// A preprocessor line inside a function of a world template. The runtime then cannot index the
+/// template (slang_entry_cache.rs, slang_reduce.rs): every setting and every material flag gets
+/// a compile of its own, with nothing but slow loads to show for it.
+fn directive_in_function(source: &str) -> Option<&str> {
+    let (mut depth, mut namespace) = (0i32, false);
+    for line in source.lines().map(str::trim_start) {
+        if line.starts_with('#') {
+            // `without_conditionals` (slang_world.rs) resolves the DJK_WP03 ones first.
+            let closes = line.starts_with("#else") || line.starts_with("#endif");
+            if depth > 0 && !namespace && !closes && !line.contains("DJK_WP03_") { return Some(line); }
+            continue;
+        }
+        let code = line.split("//").next().unwrap_or_default();
+        if depth == 0 { namespace = code.starts_with("namespace "); }
+        depth += code.matches('{').count() as i32 - code.matches('}').count() as i32;
+    }
+    None
+}
+
 /// Emit only runtime-facing families; composed offline water/sky candidates
 /// do not enter the game binary or normal build. No compiler is invoked here.
 pub fn generate_slang(crate_root: &Path, output: &Path) -> io::Result<()> {
@@ -271,6 +295,12 @@ pub fn generate_slang(crate_root: &Path, output: &Path) -> io::Result<()> {
             let source = fs::read_to_string(&template)?;
             let source = bsp_surface_codegen::expand(&source, &template, &directory.join("bsp_surface_family.slang"), None)?;
             let expanded = expand_slang(&source, &template, &directory, false, &mut fragments, &mut BTreeSet::new())?;
+            if *family == "bsp" {
+                if let Some(line) = directive_in_function(&expanded) {
+                    return Err(invalid(&format!("{}: `{line}` is inside a function; put it around the whole \
+                        function, or no world shader can be shared between settings", template.display())));
+                }
+            }
             let path = destination.join(template.file_name().expect("shader filename"));
             if fs::read(&path).ok().as_deref() != Some(expanded.as_bytes()) {
                 fs::write(path, expanded.as_bytes())?;

@@ -434,7 +434,7 @@ pub(in crate::renderer) fn create_sky_admission_pipeline(
 ) -> wgpu::RenderPipeline {
     create_shadow_caster_pipeline(
         device, layout, shader,
-        "JKA shader-sun sky admission pipeline", "vs_sky", None,
+        "JKA shader-sun sky admission pipeline", "vs_sky", Some("fs_sky"),
         bevy_reverse_z, None, false, wgpu::DepthBiasState::default(),
     )
 }

@@ -120,7 +120,12 @@ fn dynamic_lighting_live(v: WorldShaderVariantKey, m: MaterialFragmentKey) -> bo
 /// Transparent panes take rain independently of opaque dynamic lighting.
 fn weather_live(v: WorldShaderVariantKey, m: MaterialFragmentKey) -> bool {
     v.weather_surface && (v.weather_debug || m.flags & MATERIAL_FLAG_DYNAMIC_RECEIVER != 0
-        || m.flags_w & MATERIAL_FLAG_RAIN_GLASS != 0)
+        || m.flags_w & (MATERIAL_FLAG_RAIN_GLASS | crate::material_flags::MATERIAL_FLAG_UNDER_LIGHTMAP) != 0)
+}
+
+/// Wet ground under a separate `$lightmap` stage divides its water shine by the light of that stage.
+fn wet_under_lightmap(v: WorldShaderVariantKey, m: MaterialFragmentKey) -> bool {
+    v.weather_surface && m.flags_w & crate::material_flags::MATERIAL_FLAG_UNDER_LIGHTMAP != 0
 }
 
 fn live_receiver(m: MaterialFragmentKey) -> bool {
@@ -234,7 +239,7 @@ pub(in crate::renderer) fn effective_stage_variant(
     let (seabed, over_seabed) = (seabed_receiver(v, m), seabed_overlay(v, m));
     v.seabed = seabed || over_seabed;
     // An opaque base with the overlay flag lights its own snow or seabed from the lightmap.
-    if !baked_relight_live(m) && !(ground && overlay) && !(seabed && over_seabed) {
+    if !baked_relight_live(m) && !(ground && overlay) && !(seabed && over_seabed) && !wet_under_lightmap(v, m) {
         v.baked_sun_relight = false;
     }
     v.cached_world_gi &= cached_receiver(m);
@@ -372,7 +377,7 @@ fn ordinary_specialized_features(
     // The composite entry shades its base with the same shade_surface, but a
     // stage folded into it can carry its own sky gain (not in this key).
     if !baked_relight_live(m) && !(snow_ground_receiver(v, m) && snow_ground_overlay(v, m))
-        && !(seabed && over_seabed)
+        && !(seabed && over_seabed) && !wet_under_lightmap(v, m)
         && m.flags & MATERIAL_FLAG_EXTRA_STATIC_LIGHTSTYLE == 0
         && !p.legacy_srgb_three_stage
     {

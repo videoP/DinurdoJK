@@ -1,7 +1,9 @@
 //! Lighting-only sky adapter. Native sky display resources never get recolored.
-//! Vanilla supplies a small, authored upper-hemisphere atlas with the same
-//! ABI as the atmospheric readers. Its geometry visibility remains in the
-//! existing independent sky-openness bake.
+//! A relit map is lit by Ponlai's atmosphere whichever skybox is drawn
+//! (`Renderer::atmosphere_lights_world`). Where that cannot be captured, the
+//! map's own sky colour fills a small upper-hemisphere atlas with the same
+//! ABI. Its geometry visibility remains in the existing independent
+//! sky-openness bake.
 use blue_water_gpu::sky_environment::{CelestialLight, CubeUvLayout, EnvironmentMap, EnvironmentUniforms};
 use glam::Vec3;
 use crate::{pipeline_jobs::hash_config, renderer::Renderer};
@@ -10,7 +12,8 @@ use crate::{pipeline_jobs::hash_config, renderer::Renderer};
 pub(in crate::renderer) struct Slot {
     map: Option<EnvironmentMap>,
     key: u64,
-    backend: u8,
+    /// The slot holds a changed atmosphere, not the map's own sky colour.
+    atmosphere: bool,
     light: Option<CelestialLight>,
     direct_key: Option<[u32; 6]>,
     tint_pipeline: Option<wgpu::ComputePipeline>,
@@ -71,7 +74,7 @@ fn authored_atlas(layout: CubeUvLayout, rgb: [f32; 3]) -> Vec<u16> {
 
 impl Renderer {
     pub(in crate::renderer) fn uses_resolved_sky_slot(&self) -> bool {
-        self.sky_backend == 0 || self.relight_sky_color_mode != 0 || self.relight_sun_color_mode != 0
+        !self.atmosphere_lights_world() || self.relight_sky_color_mode != 0 || self.relight_sun_color_mode != 0
             || (self.sun_override && (self.snow_light_weight() > 0.0 || self.weather_sun_cut() > 0.0))
     }
 
@@ -116,7 +119,7 @@ impl Renderer {
 
     pub(in crate::renderer) fn cached_relight_environment_key(&self) -> Option<u64> {
         if !self.sun_override || !matches!(self.relighting_mode, 1 | 2) || self.sky_world_lighting_strength <= 0.0 { return None; }
-        if self.sky_backend == 0 {
+        if !self.atmosphere_lights_world() {
             let rgb = self.snow_sky_rgb()?;
             let sun = self.relit_celestial();
             let world = self.world.as_ref()?;
@@ -127,7 +130,7 @@ impl Renderer {
         if base == 0 || !self.uses_resolved_sky_slot() { return Some(base); }
         let color = self.relit_native_sky_tint().map(|c| c.map(f32::to_bits));
         let solar = (self.relight_sun_color_mode != 0).then(|| self.relit_sun().color.map(f32::to_bits));
-        Some(hash_config(&(0x52454c4954474854u64, self.sky_backend, base, color, solar, self.relight_sun_color_mode,
+        Some(hash_config(&(0x52454c4954474854u64, 2u8, base, color, solar, self.relight_sun_color_mode,
             (self.snow_light_key(), self.weather_sun_cut().to_bits()))).max(1))
     }
 
@@ -146,9 +149,10 @@ impl Renderer {
                 self.update_grass_environment();
             }
         } else { self.relight_sky.direct_key = None; }
-        if self.relight_sky.backend != self.sky_backend {
+        let atmosphere = self.atmosphere_lights_world();
+        if self.relight_sky.atmosphere != atmosphere {
             self.relight_sky.clear();
-            self.relight_sky.backend = self.sky_backend;
+            self.relight_sky.atmosphere = atmosphere;
         }
         if !self.uses_resolved_sky_slot() || !self.sun_override || self.sky_world_lighting_strength <= 0.0 {
             self.relight_sky.clear(); return;
@@ -157,7 +161,7 @@ impl Renderer {
         if self.relight_sky.current(key) { return; }
         let sun = self.relit_celestial();
         let toward = -Vec3::from_array(sun.direction);
-        if self.sky_backend == 0 {
+        if !atmosphere {
             let Some(rgb) = self.snow_sky_rgb() else { return; };
             let light = CelestialLight { direction: toward, color: Vec3::from_array(sun.color),
                 intensity: sun.intensity / 255.0 * crate::blue_water_environment::Settings::SUN_REFERENCE_INTENSITY,

@@ -26,6 +26,7 @@ pub mod hmm;
 pub mod lighting;
 pub mod glow_estimate;
 pub mod ground_debris;
+pub mod ground_layers;
 pub mod memory;
 pub mod lightmaps;
 use lightmaps::{overbright_rgb, shift_lightmap_rgba};
@@ -76,7 +77,7 @@ use geometry::{
 use lighting::append_surface_light_triangle;
 use lighting::{
     append_world_flare_shadow_sources, bsp_surface_lights, prepare_static_light_grid,
-    smoothstep_range, STATIC_BSP_AO_CACHE_VERSION,
+    smoothstep_range, ProbeFill, STATIC_BSP_AO_CACHE_VERSION,
 };
 use lightmaps::{
     embedded_deluxe_mapping, embedded_deluxemap_texture, embedded_lightmap_texture,
@@ -448,6 +449,8 @@ pub struct DrawBatch {
     /// Alpha or `$lightmap` stage over an opaque base that takes weather snow: it fades
     /// where snow lies. On the opaque base itself: a `$lightmap` stage follows.
     pub weather_ground_overlay: bool,
+    /// Ground color (the opaque base or an alpha stage over it) that a later `$lightmap` stage lights.
+    pub under_lightmap: bool,
     /// Some of this shader's ground lies on the bed of the map's ocean (`scene::seabed`): r_seabed can paint it.
     pub seabed: bool,
     /// First and only pass of an explicitly authored Glass material.
@@ -1445,15 +1448,113 @@ pub struct ClassicEntityLightGrid {
     /// add and the ambient clamp exactly as R_SetupEntityLighting does.
     identity_light: f32,
     cells: Arc<Vec<ClassicLightGridCell>>,
+    /// The volume's cells that take their neighbours' light.
+    probe_fill: Arc<ProbeFill>,
     /// Unit direction toward the map's baked sun once `estimate_sun_weights`
     /// has run; `None` means no sun share is known for this grid.
     map_toward_sun: Option<[f32; 3]>,
+    /// Mean light (0..255 units) that sun gives the probes standing in it, with `map_toward_sun`.
+    sun_level: Option<[f32; 3]>,
+    /// The relit sky's gain on the models' light, as the map's own light takes it (model_sky_light.rs).
+    pub sky_gain: Option<ModelSkyGain>,
+    /// The relit map's light in place of the grid's own, once traced.
+    pub model_relight: Option<ModelRelight>,
     /// One change-triggered model-lighting cache. Original cells remain intact.
     relit: Option<RelitEntityLightGrid>,
     /// How much of each cell's light is daylight, once traced (weather_light_sky.rs).
     daylight: Option<Arc<Vec<u8>>>,
     /// Where q3map2 could light a probe, for that trace.
     pub open_space: Option<Arc<jka_assets::bsp::OpenSpace>>,
+}
+
+/// What a relit sky does to classic entity light (`ClassicEntityLight::apply_sky_gain`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ModelSkyGain {
+    /// Gain of the light without the sun.
+    pub ambient: [f32; 3],
+    /// What is added to that gain on a side that faces the relit sun.
+    pub sun: [f32; 3],
+    /// Only light that came from the map's sky takes it (r_skyWorldLightIsolation).
+    pub isolate: bool,
+}
+
+/// What a relit map gives the models beside its own light, as its lightmaps have it (model_light_probes.rs). Light is in
+/// lightmap units, 1 where the grid's own has 255.
+#[derive(Debug, Clone)]
+pub struct ModelRelight {
+    /// Laid out as the irradiance volume, half floats: rgb the map's lamps, a the part of the sky a side sees.
+    pub probes: Arc<Vec<[u16; 4]>>,
+    /// The whole sky's light on +X -X +Y -Y +Z -Z (render space).
+    pub sky: [[f32; 3]; 6],
+    /// What is kept of the map's own light: scale, saturation, power, highlight.
+    pub tone: [f32; 4],
+    pub ambient: [f32; 3],
+    pub minlight: [f32; 3],
+    /// Radiance and unit direction toward the relit sun where the map's own is unknown: it reaches what sees the sky.
+    pub open_sun: Option<([f32; 3], [f32; 3])>,
+    /// The lamps belong to this light; false where the models take them per pixel.
+    pub lamps: bool,
+}
+
+impl PartialEq for ModelRelight {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.probes, &other.probes) && self.sky == other.sky && self.tone == other.tone
+            && self.ambient == other.ambient && self.minlight == other.minlight && self.open_sun == other.open_sun
+            && self.lamps == other.lamps
+    }
+}
+
+/// `ModelRelight::probes` at one place.
+pub type RelitSides = [[f32; 4]; 6];
+
+/// Adds light known on six sides (lightmap units), as the ambient and directed light that shows the same on them.
+fn add_side_light(light: &mut ClassicEntityLight, sides: [Vec3; 6]) {
+    let luminance = |rgb: Vec3| jka_render_core::light::light_luminance(rgb.to_array());
+    let mean = sides.iter().sum::<Vec3>() / 6.0;
+    let across: [Vec3; 3] = std::array::from_fn(|axis| sides[axis * 2] - sides[axis * 2 + 1]);
+    let toward = Vec3::from_array(across.map(luminance)).normalize_or_zero();
+    let directed = (across[0] * toward.x + across[1] * toward.y + across[2] * toward.z).max(Vec3::ZERO) * 255.0;
+    let ambient = (mean * 255.0 - directed * (toward.abs().element_sum() / 6.0)).max(Vec3::ZERO);
+    let direction = Vec3::from_array(light.direction) * jka_render_core::light::light_luminance(light.directed)
+        + toward * luminance(directed);
+    if direction.length_squared() > 1e-12 { light.direction = direction.normalize().to_array(); }
+    light.ambient = (Vec3::from_array(light.ambient) + ambient).to_array();
+    light.directed = (Vec3::from_array(light.directed) + directed).to_array();
+}
+
+impl ModelRelight {
+    /// Keeps of the map's own light what its relit lightmaps keep (`baked_indirect_tone`). The relit sun is apart.
+    pub fn retain(&self, light: &mut ClassicEntityLight) {
+        let [scale, saturation, power, highlight] = self.tone;
+        let luminance = jka_render_core::light::light_luminance;
+        let level = (luminance(light.ambient) + luminance(light.directed)) / 255.0;
+        let curve = if power > 1.0001 {
+            let low = level.clamp(0.0, 1.0).powf(power - 1.0);
+            low + (1.0 - low) * smoothstep_range(0.35, 0.85, level) * highlight
+        } else { 1.0 };
+        for term in [&mut light.ambient, &mut light.directed, &mut light.baked_sun] {
+            let grey = luminance(*term);
+            *term = term.map(|c| ((grey + (c - grey) * saturation) * scale * curve).max(0.0));
+        }
+    }
+
+    pub fn add_sky(&self, light: &mut ClassicEntityLight, sides: &RelitSides) {
+        add_side_light(light, std::array::from_fn(|side| Vec3::from_array(self.sky[side]) * sides[side][3]));
+        for c in 0..3 { light.ambient[c] += self.ambient[c] * 255.0; }
+        if let Some((radiance, toward)) = self.open_sun {
+            let open = (sides[2][3] * 2.0).clamp(0.0, 1.0);
+            light.sun_directed = radiance.map(|c| c * 255.0 * open);
+            light.sun_direction = toward;
+        }
+    }
+
+    /// Last: the floor is under all of it.
+    pub fn add_lamps(&self, light: &mut ClassicEntityLight, sides: &RelitSides) {
+        if self.lamps {
+            add_side_light(light, std::array::from_fn(|side| Vec3::new(sides[side][0], sides[side][1], sides[side][2])));
+        }
+        for c in 0..3 { light.ambient[c] = light.ambient[c].max(self.minlight[c] * 255.0); }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1468,26 +1569,7 @@ impl StaticLightGrid {
     /// estimated original sun fraction for model-only sun removal; BSP ignores it.
     pub fn estimate_entity_sun(&mut self, direction: [f32; 3], color: [f32; 3]) {
         self.classic_entity_grid.estimate_sun_weights(direction, color);
-        let [bx, by, bz] = self.bounds.map(|v| v as usize);
-        if bx == 0 || by == 0 || bz == 0 { return; }
-        use rayon::prelude::*;
-        let cells = &self.classic_entity_grid.cells;
-        let intensity = self.irradiance_intensity;
-        // Atlas rows: +/- halves along y, the three axes along z.
-        self.irradiance_volume_rgba.par_chunks_exact_mut(4 * bx).take(6 * by * bz).enumerate().for_each(|(row, texels)| {
-            let (tile_y, tile_z) = (row % (2 * by), row / (2 * by));
-            let (y, negative) = (tile_y % by, tile_y / by);
-            let (z, axis) = (tile_z % bz, tile_z / bz);
-            for (x, texel) in texels.chunks_exact_mut(4).enumerate() {
-                let cell = cells[x + bx * (y + by * z)];
-                let facing = (cell.direction[axis] * if negative == 0 { 1.0 } else { -1.0 }).max(0.0);
-                let sun = jka_render_core::light::light_luminance(cell.directed) * cell.sun_weight * facing;
-                let rgb = std::array::from_fn(|c| f32::from(texel[c]) * intensity);
-                let total = jka_render_core::light::light_luminance(rgb);
-                let fraction = if cell.valid && total > 1e-4 { (sun / total).clamp(0.0, 1.0) } else { 0.0 };
-                texel[3] = (fraction * 255.0).round() as u8;
-            }
-        });
+        self.classic_entity_grid.write_sun_fractions(&mut self.irradiance_volume_rgba, self.irradiance_intensity);
     }
 
     /// The baked light at `origin` (JKA), unclamped: its total in light units, and the renderer-space direction it
@@ -1531,6 +1613,42 @@ impl ClassicEntityLightGrid {
         (self.origin, self.size, self.bounds)
     }
 
+    /// The estimated sun's share of every face of an irradiance volume (`StaticLightGrid::irradiance_volume_rgba`), in
+    /// its alpha.
+    pub fn write_sun_fractions(&self, volume: &mut [u8], intensity: f32) {
+        let [bx, by, bz] = self.bounds.map(|v| v as usize);
+        if bx == 0 || by == 0 || bz == 0 { return; }
+        use rayon::prelude::*;
+        let cells = &self.cells;
+        // Atlas rows: +/- halves along y, the three axes along z.
+        volume.par_chunks_exact_mut(4 * bx).take(6 * by * bz).enumerate().for_each(|(row, texels)| {
+            let (tile_y, tile_z) = (row % (2 * by), row / (2 * by));
+            let (y, negative) = (tile_y % by, tile_y / by);
+            let (z, axis) = (tile_z % bz, tile_z / bz);
+            for (x, texel) in texels.chunks_exact_mut(4).enumerate() {
+                let cell = cells[x + bx * (y + by * z)];
+                let facing = (cell.direction[axis] * if negative == 0 { 1.0 } else { -1.0 }).max(0.0);
+                let sun = jka_render_core::light::light_luminance(cell.directed) * cell.sun_weight * facing;
+                let rgb = std::array::from_fn(|c| f32::from(texel[c]) * intensity);
+                let total = jka_render_core::light::light_luminance(rgb);
+                let fraction = if cell.valid && total > 1e-4 { (sun / total).clamp(0.0, 1.0) } else { 0.0 };
+                texel[3] = (fraction * 255.0).round() as u8;
+            }
+        });
+        // A filled probe holds its neighbours' light, so their share of sun too.
+        let alpha = |cell: usize, face: usize| {
+            let (x, y, z) = (cell % bx, cell / bx % by, cell / (bx * by));
+            4 * (x + bx * (y + face % 2 * by + 2 * by * (z + face / 2 * bz))) + 3
+        };
+        for (cell, near) in self.probe_fill.cells(self.bounds) {
+            for face in 0..6 {
+                let (sum, total) = near.clone().fold((0.0, 0.0), |(sum, total), (near, weight)|
+                    (sum + weight * f32::from(volume[alpha(near, face)]), total + weight));
+                volume[alpha(cell, face)] = (sum / total).round() as u8;
+            }
+        }
+    }
+
     /// Each cell's probe position (JKA); None where the probe is unusable.
     pub fn probe_positions(&self) -> Vec<Option<[f32; 3]>> {
         let [bx, by, _] = self.bounds.map(|v| v.max(1) as usize);
@@ -1538,6 +1656,33 @@ impl ClassicEntityLightGrid {
             let at = [i % bx, i / bx % by, i / (bx * by)];
             cell.valid.then(|| std::array::from_fn(|axis| self.origin[axis] + self.size[axis] * at[axis] as f32))
         }).collect()
+    }
+
+    /// What the relit map's probes around `origin` (JKA) traced; zero where every one is unusable.
+    pub fn relit_sides(&self, relit: &ModelRelight, origin: [f32; 3]) -> RelitSides {
+        let bounds = self.bounds.map(|v| v.max(1) as i32);
+        let [bx, by, bz] = bounds.map(|v| v as usize);
+        let mut sides = [[0.0; 4]; 6];
+        if relit.probes.len() != bx * by * bz * 6 { return sides; }
+        let at: [f32; 3] = std::array::from_fn(|axis| (origin[axis] - self.origin[axis]) / self.size[axis]);
+        let mut total = 0.0;
+        for corner in 0..8 {
+            let mut weight = 1.0;
+            let cell: [usize; 3] = std::array::from_fn(|axis| {
+                let (low, step) = (at[axis].floor(), corner >> axis & 1);
+                let part = at[axis] - low;
+                weight *= if step == 1 { part } else { 1.0 - part };
+                (low as i32).saturating_add(step).clamp(0, bounds[axis] - 1) as usize
+            });
+            let [x, y, z] = cell;
+            if weight <= 0.0 || !self.cells.get(x + bx * (y + by * z)).is_some_and(|cell| cell.valid) { continue; }
+            total += weight;
+            for (side, sum) in sides.iter_mut().enumerate() {
+                let texel = relit.probes[x + bx * (y + side % 2 * by + 2 * by * (z + side / 2 * bz))];
+                for (sum, half) in sum.iter_mut().zip(texel) { *sum += weight * crate::materials::f16_bits_to_f32(half); }
+            }
+        }
+        if total > 1e-4 { sides.map(|side| side.map(|v| v / total)) } else { [[0.0; 4]; 6] }
     }
 
     /// One share (0..255) per cell.
@@ -1580,6 +1725,8 @@ pub struct EntityLightGridStamp {
     external_hdr: bool,
     identity_light: f32,
     relit: Option<[u32; 9]>,
+    sky_gain: Option<ModelSkyGain>,
+    model_relight: Option<ModelRelight>,
     daylight: Option<Arc<Vec<u8>>>,
 }
 
@@ -1592,6 +1739,8 @@ impl PartialEq for EntityLightGridStamp {
             && self.external_hdr == other.external_hdr
             && self.identity_light == other.identity_light
             && self.relit == other.relit
+            && self.sky_gain == other.sky_gain
+            && self.model_relight == other.model_relight
             && match (&self.daylight, &other.daylight) {
                 (Some(a), Some(b)) => Arc::ptr_eq(a, b),
                 (None, None) => true,
@@ -1610,13 +1759,15 @@ impl ClassicEntityLightGrid {
             external_hdr: self.external_hdr,
             identity_light: self.identity_light,
             relit: self.relit.as_ref().map(|cache| cache.key),
+            sky_gain: self.sky_gain,
+            model_relight: self.model_relight.clone(),
             daylight: self.daylight.clone(),
         }
     }
 
     /// `stamp` for caches of the ambient light alone, which a moving sun leaves as it is.
     pub fn ambient_stamp(&self) -> EntityLightGridStamp {
-        EntityLightGridStamp { relit: None, ..self.stamp() }
+        EntityLightGridStamp { relit: None, sky_gain: None, ..self.stamp() }
     }
 
     pub fn sun_relight_cached(&self) -> bool { self.relit.is_some() }
@@ -1632,7 +1783,8 @@ impl ClassicEntityLightGrid {
         if self.relit.as_ref().is_some_and(|cache| cache.key == key) { return; }
         let mut cells = self.relit.take().map_or_else(Vec::new, |cache| Arc::try_unwrap(cache.cells).unwrap_or_else(|_| Vec::new()));
         cells.clear();
-        cells.extend(self.cells.iter().map(|cell| {
+        use rayon::prelude::*;
+        cells.par_extend(self.cells.par_iter().with_min_len(1024).map(|cell| {
             let mut light = ClassicEntityLight {
                 ambient: cell.ambient, directed: cell.directed, direction: cell.direction,
                 baked_sun: cell.directed.map(|c| c * cell.sun_weight),
@@ -1647,6 +1799,47 @@ impl ClassicEntityLightGrid {
     /// Direction toward the baked map sun, if `estimate_sun_weights` found one.
     pub fn map_toward_sun(&self) -> Option<[f32; 3]> {
         self.map_toward_sun
+    }
+
+    /// See `sun_level`.
+    pub fn sun_level(&self) -> Option<[f32; 3]> {
+        self.sun_level
+    }
+
+    /// The sun of a map that names none, as its probes show it: q3map2 gives every probe in the open the same
+    /// directed light, so one direction holds a large part of it all. None where no direction does.
+    pub fn dominant_sun(&self) -> Option<DirectionalSun> {
+        const CLUSTER: f32 = 0.998; // 3.6 degrees: the stored directions are that coarse.
+        const LEAST_SHARE: f64 = 0.2;
+        let mut directions = std::collections::HashMap::<[u32; 3], f64>::new();
+        let mut all = 0.0;
+        for cell in self.cells.iter().filter(|cell| cell.valid) {
+            let light = f64::from(jka_render_core::light::light_luminance(cell.directed));
+            if light < 1.0 { continue; }
+            all += light;
+            // Straight up is a lit ceiling or a sky without a sun.
+            if (0.05..0.985).contains(&cell.direction[1]) {
+                *directions.entry(cell.direction.map(f32::to_bits)).or_default() += light;
+            }
+        }
+        let (&top, _) = directions.iter().max_by(|a, b| a.1.total_cmp(b.1).then_with(|| a.0.cmp(b.0)))?;
+        let top = top.map(f32::from_bits);
+        let (mut toward, mut color, mut held) = ([0.0_f32; 3], [0.0_f32; 3], 0.0);
+        for cell in self.cells.iter().filter(|cell| cell.valid) {
+            if (0..3).map(|axis| cell.direction[axis] * top[axis]).sum::<f32>() < CLUSTER { continue; }
+            let light = jka_render_core::light::light_luminance(cell.directed);
+            if light < 1.0 { continue; }
+            held += f64::from(light);
+            for i in 0..3 {
+                toward[i] += cell.direction[i] * light;
+                color[i] += cell.directed[i];
+            }
+        }
+        if held < all * LEAST_SHARE { return None; }
+        let direction = (-Vec3::from_array(toward)).normalize_or_zero();
+        let color = Vec3::from_array(color).normalize_or_zero();
+        (direction != Vec3::ZERO && color != Vec3::ZERO)
+            .then(|| DirectionalSun { direction: direction.to_array(), color: color.to_array(), intensity: 0.0 })
     }
 
     /// Fills each probe's `sun_weight`: how much of its directed light is the
@@ -1664,6 +1857,7 @@ impl ClassicEntityLightGrid {
     /// as in `DirectionalSun::direction`); `sun_color` is its chromaticity.
     pub fn estimate_sun_weights(&mut self, sun_direction: [f32; 3], sun_color: [f32; 3]) {
         self.relit = None;
+        self.sun_level = None;
         let length = sun_direction.iter().map(|v| v * v).sum::<f32>().sqrt();
         if length <= 1e-6 {
             self.map_toward_sun = None;
@@ -1700,6 +1894,12 @@ impl ClassicEntityLightGrid {
             cell
         }).collect());
         self.map_toward_sun = Some(toward_sun);
+        let (mut level, mut count) = ([0.0_f64; 3], 0.0);
+        for cell in self.cells.iter().filter(|cell| cell.sun_weight > 0.9) {
+            for (sum, value) in level.iter_mut().zip(cell.directed) { *sum += f64::from(value); }
+            count += 1.0;
+        }
+        self.sun_level = (count > 0.0).then(|| level.map(|sum| (sum / count) as f32));
     }
 
     /// R_SetupEntityLighting's RF_MINLIGHT add for "items rotating on their
@@ -1893,6 +2093,8 @@ pub struct WeatherOcclusionSource {
     pub topography_triangles: Vec<WeatherOcclusionTriangle>,
     /// Drawn water faces in JKA space. Rain contacts only, never roof cover.
     pub rain_water: std::sync::Arc<[[[f32; 3]; 3]]>,
+    /// Water brushes exclude weather ground without casting rain shadows.
+    pub water_volumes: Vec<WeatherOcclusionBrush>,
     /// Hot surfaces, see `bsp_heat_triangles`.
     pub heat: Vec<WeatherHeatTriangle>,
     /// Bright spots of glow textures (JKA space), see `bsp_glow_points`.

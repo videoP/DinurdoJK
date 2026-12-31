@@ -586,12 +586,13 @@ pub struct VideoSettings {
     pub aurora: crate::aurora::Settings,
     pub sky_backend: u8,
     pub blue_water_environment: crate::blue_water_environment::Settings,
-    /// `r_clouds` 2: Ponlai's cached clouds.
+    /// `r_clouds` 2: Ponlai's cached clouds. Resolved from the weather while `clouds_auto`.
     pub ponlai_clouds: bool,
+    /// `r_clouds` auto: `follow_weather` keeps `ponlai_clouds` and `ponlai_weather`.
+    pub clouds_auto: bool,
     /// One authoritative atmospheric wind shared by clouds, precipitation, grass, and ocean.
     pub weather_wind: crate::ocean::AtmosphericWind,
-    /// Wind source (`r_weatherWindCustom`): false takes the map's authored wind.
-    pub weather_wind_custom: bool,
+    pub weather_wind_source: WindSource,
     /// `r_windVisuals`: camera-centred dust, gust wisps and flying grass that make the shared atmospheric wind visible.
     pub wind_visuals: f32,
     /// Archived weather choice (`r_we`), independent of server world effects.
@@ -647,8 +648,8 @@ pub struct VideoSettings {
     pub acid_rain_fog: f32,
     /// `r_acidRainFumes`: the blowing smoke sprites in the acid colour.
     pub acid_rain_fumes: bool,
-    /// `r_tornado`: the tornado of a map that has one. 0 off, 1 fast, 2 worked out in full on every frame.
-    pub tornado: u8,
+    /// `r_tornadoQuality`: off, periodic bakes or realtime.
+    pub tornado_quality: jka_client_core::tornado::TornadoQuality,
     /// `r_tornadoWidth` and the rest of its shape.
     pub tornado_look: jka_client_core::tornado::TornadoLook,
     /// `r_thunderstorm`: lightning and thunder in any rain.
@@ -868,6 +869,16 @@ pub struct VideoSettings {
 }
 
 impl VideoSettings {
+    /// Automatic clouds take the condition of the weather on screen. True when that changed them.
+    pub fn follow_weather(&mut self, weather: crate::world_effects::WeatherType) -> bool {
+        let clouds = weather.automatic_clouds();
+        if !self.clouds_auto || (self.ponlai_clouds && self.blue_water_environment.ponlai_weather == clouds) {
+            return false;
+        }
+        self.ponlai_clouds = true;
+        self.blue_water_environment.ponlai_weather = clouds;
+        true
+    }
 
     /// `fs_allowAssetOverrides`: 0 off, 1 only for PBR, 2 on.
     pub fn asset_override_mode(&self) -> u8 {
@@ -1046,18 +1057,33 @@ impl VideoSettings {
     }
 }
 
+/// `r_weatherWindSource`, in cvar and menu order.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WindSource {
+    /// The map's constant wind under its own weather, else picked from the precipitation on screen.
+    #[default]
+    Automatic = 0,
+    /// The player's own `r_weatherWind`.
+    Custom = 2,
+}
+
+impl WindSource {
+    pub fn from_index(index: i32) -> Self {
+        match index { 2 => Self::Custom, _ => Self::Automatic }
+    }
+}
+
 impl VideoSettings {
     /// Wind where the map authors none: 3 knots.
-    pub const DEFAULT_WEATHER_WIND: crate::ocean::AtmosphericWind = crate::ocean::AtmosphericWind {
-        speed: 3.0 * 0.514_444 * crate::ocean::OCEAN_UNITS_PER_METER,
-        direction: 220.0,
-        gust: 0.7,
-        shift: 0.0,
-    };
+    pub const DEFAULT_WEATHER_WIND: crate::ocean::AtmosphericWind =
+        crate::world_effects::WeatherType::Clear.automatic_wind();
 
     /// The wind before any map or server state is known.
     pub fn startup_weather_wind(&self) -> crate::ocean::AtmosphericWind {
-        if self.weather_wind_custom { self.weather_wind } else { Self::DEFAULT_WEATHER_WIND }
+        match self.weather_wind_source {
+            WindSource::Automatic => self.weather_type.unwrap_or_default().automatic_wind(),
+            WindSource::Custom => self.weather_wind,
+        }
     }
 }
 
@@ -1357,8 +1383,9 @@ impl Default for VideoSettings {
             sky_backend: 0,
             blue_water_environment: crate::blue_water_environment::Settings::default(),
             ponlai_clouds: false,
+            clouds_auto: true,
             weather_wind: Self::DEFAULT_WEATHER_WIND,
-            weather_wind_custom: false,
+            weather_wind_source: WindSource::Automatic,
             wind_visuals: 0.5,
             weather_type: None,
             rain: false,
@@ -1383,7 +1410,7 @@ impl Default for VideoSettings {
             rain_fog: 1.0,
             acid_rain_fog: 0.0,
             acid_rain_fumes: true,
-            tornado: 1,
+            tornado_quality: Default::default(),
             tornado_look: Default::default(),
             thunderstorm: false,
             lightning_rate: 1.0,

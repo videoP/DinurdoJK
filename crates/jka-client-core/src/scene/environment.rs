@@ -71,6 +71,7 @@ pub(in crate::scene) fn bsp_weather_occlusion_source(
     let world = bsp.models.first()?;
     let cover_ceiling = skyless_shell_floor(bsp, world);
     let mut brushes = Vec::new();
+    let mut water_volumes = Vec::new();
     let mut min_x = f32::INFINITY;
     let mut min_y = f32::INFINITY;
     let mut max_x = f32::NEG_INFINITY;
@@ -83,7 +84,8 @@ pub(in crate::scene) fn bsp_weather_occlusion_source(
         let Some(brush_shader) = bsp.shaders.get(brush.shader) else {
             continue;
         };
-        if brush_shader.contents & (CONTENTS_SOLID | CONTENTS_TERRAIN) == 0 {
+        let water = brush_shader.contents & jka_assets::bsp::bathymetry::CONTENTS_WATER != 0;
+        if !water && brush_shader.contents & (CONTENTS_SOLID | CONTENTS_TERRAIN) == 0 {
             continue;
         }
         let mut sides = Vec::with_capacity(brush.sides.len());
@@ -98,10 +100,12 @@ pub(in crate::scene) fn bsp_weather_occlusion_source(
             let Some(plane) = bsp.planes.get(side.plane) else {
                 continue;
             };
-            let surface_flags = bsp
-                .shaders
-                .get(side.shader)
-                .map_or(0, |shader| shader.surface_flags);
+            // q3map2 gives the bevels it adds to a brush `noshader`, without any flags. They are
+            // never drawn, and must not make a physics_clip volume (costadelsol's palms) a roof.
+            let surface_flags = bsp.shaders.get(side.shader).map_or(0, |shader| {
+                let name = shader.name.split(|&c| c == 0).next().unwrap_or_default();
+                if name.eq_ignore_ascii_case(b"noshader") { SURF_NODRAW } else { shader.surface_flags }
+            });
             has_sky_side |= surface_flags & SURF_SKY != 0;
             has_drawn_side |= surface_flags & (SURF_SKY | SURF_NODRAW) == 0;
             drawn_underside |= plane.normal[2] < -1.0e-3 && surface_flags & (SURF_SKY | SURF_NODRAW) == 0;
@@ -113,9 +117,19 @@ pub(in crate::scene) fn bsp_weather_occlusion_source(
                 distance: plane.distance,
             });
         }
-        if has_sky_side || sides.len() < 6 {
+        if sides.len() < 6 {
             continue;
         }
+        if water {
+            water_volumes.push(WeatherOcclusionBrush {
+                mins_xy: [-sides[0].distance, -sides[2].distance],
+                maxs_xy: [sides[1].distance, sides[3].distance],
+                sides,
+                drawn_underside,
+            });
+            continue;
+        }
+        if has_sky_side { continue; }
         // mp/ctf4 and 2010_16 park physics_clip/nodraw_solid volumes in open air.
         // They are solid to the player but nothing is drawn for them, so rain that
         // stopped on one would simply end in mid-air.
@@ -225,6 +239,7 @@ pub(in crate::scene) fn bsp_weather_occlusion_source(
         triangles,
         topography_triangles,
         rain_water: rain_water.into(),
+        water_volumes,
         heat: Vec::new(),
         glow: Vec::new(),
     })

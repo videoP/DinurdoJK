@@ -248,7 +248,7 @@ pub use settings::rendering::{
     VIDEO_ROW_VSYNC, VIDEO_ROW_WIREFRAME, VIDEO_ROW_WORLD_LIGHTING,
 };
 pub use settings::video::{
-    static_bsp_ao_texel_value, PlayerBlobShadowSettings, VideoSettings, STATIC_BSP_AO_TEXELS,
+    static_bsp_ao_texel_value, PlayerBlobShadowSettings, VideoSettings, WindSource, STATIC_BSP_AO_TEXELS,
 };
 pub use settings::video::{ACID_RAIN_COLOR_DEFAULT, ACID_RAIN_COLOR_STOCK, FOG_COLOR_DEFAULT, MAP_LIGHT_GAINS, MAP_LIGHT_GAIN_LABELS, OPENJK_R_MODES, SNOW_CLOUD_COLOR_DEFAULT, SNOW_CLOUD_COLOR_UE, SNOW_SKY_COLOR_DEFAULT, SNOW_SUN_COLOR_DEFAULT, SNOW_GROUND_COLOR_DEFAULT, SNOW_GROUND_COLOR_UE, SAND_COLOR_DEFAULT, SAND_SKY_COLOR_DEFAULT, SAND_SUN_COLOR_DEFAULT, SLOPE_DRIFT_MAX, GROUND_FOG_MAX, SandWeatherSettings, SmokeDustLook};
 pub use text::{

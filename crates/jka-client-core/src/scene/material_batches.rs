@@ -1,4 +1,5 @@
 //! Materials.
+use crate::scene::ground_layers::GroundLayer;
 use crate::scene::{
     bsp_fog_params, material_legacy_additive_only, materials, stage_fog_color_override, AlphaGen,
     AssetSearchPath, BTreeMap, BlendFactor, BlendMode, Bsp, CullMode, DrawBatch, DrawClass, MaterialDebugEntry,
@@ -438,6 +439,7 @@ pub(in crate::scene) fn stage_batch(
             && !material_is_authored_environment_composite(material)
             && materials::thermal_emission_stage(stage) != 0 && !stage.glow,
         weather_ground_overlay: false,
+        under_lightmap: false,
         seabed: material.seabed,
         glass_primary: material.glass_promotion && first,
         glass_tint: material.glass_tint,
@@ -1759,6 +1761,19 @@ pub(in crate::scene) fn append_static_lightstyle_batch(
     out.push(draw);
 }
 
+/// Ground color that gets wet before a later `$lightmap` stage lights it.
+fn takes_rain_under_lightmap(batch: &DrawBatch) -> bool {
+    !batch.texture_is_lightmap && !batch.vertex_lit && batch.tc_gen != TcGen::Environment
+        && (batch.pipeline.blend == BlendMode::Opaque || batch.pipeline.blend == LIT_OVERLAY_BLEND)
+}
+
+/// A `$lightmap` stage multiplied over the stages below it.
+fn multiplies_lightmap(batch: &DrawBatch) -> bool {
+    batch.texture_is_lightmap && matches!(batch.pipeline.blend,
+        BlendMode::Custom(BlendFactor::DstColor, BlendFactor::Zero)
+        | BlendMode::Custom(BlendFactor::Zero, BlendFactor::SrcColor))
+}
+
 pub(in crate::scene) fn append_material_batches(
     out: &mut Vec<DrawBatch>,
     material: &SurfaceMaterial,
@@ -1829,7 +1844,14 @@ pub(in crate::scene) fn append_material_batches(
     }
     // Weather snow lies on the opaque stage. An alpha stage painted over it (the
     // landing pad repeats its whole texture last) would cover the snow again.
-    if let Some((base, overlays)) = emitted.split_first_mut() {
+    if material.ground_layer == GroundLayer::Over {
+        // The opaque ground is another shader on the same triangles.
+        let lightmap = emitted.iter().rposition(multiplies_lightmap).unwrap_or(0);
+        for (index, batch) in emitted.iter_mut().enumerate() {
+            batch.weather_ground_overlay = multiplies_lightmap(batch) || batch.pipeline.blend == LIT_OVERLAY_BLEND;
+            batch.under_lightmap = index < lightmap && takes_rain_under_lightmap(batch);
+        }
+    } else if let Some((base, overlays)) = emitted.split_first_mut() {
         // Mask too: with reflections off, a removed environment base promotes the diffuse
         // stage above it (imperial/square), and its alpha becomes a cutoff.
         if matches!(base.pipeline.class, DrawClass::Opaque | DrawClass::Mask)
@@ -1840,14 +1862,26 @@ pub(in crate::scene) fn append_material_batches(
             // A $lightmap multiplied over the finished stages would tint the snow and
             // leave it flat. The base lights its snow itself, and this stage fades there.
             let mut lightmap_follows = false;
-            for batch in overlays {
-                let modulates = batch.texture_is_lightmap && matches!(batch.pipeline.blend,
-                    BlendMode::Custom(BlendFactor::DstColor, BlendFactor::Zero)
-                    | BlendMode::Custom(BlendFactor::Zero, BlendFactor::SrcColor));
+            let mut last_lightmap = 0;
+            for (index, batch) in overlays.iter_mut().enumerate() {
+                let modulates = multiplies_lightmap(batch);
                 lightmap_follows |= modulates;
+                if modulates { last_lightmap = index; }
                 batch.weather_ground_overlay = modulates || batch.pipeline.blend == LIT_OVERLAY_BLEND;
             }
             base.weather_ground_overlay = lightmap_follows && !base.modulate_lightmap && !base.vertex_lit;
+            // Blended ground gets as wet as the ground it covers, or its edges show in the rain.
+            if material.ground_layer == GroundLayer::Base && !base.modulate_lightmap && !base.vertex_lit {
+                // The $lightmap stage is in the shader over this one (`scene::ground_layers`).
+                base.weather_ground_overlay = true;
+                last_lightmap = overlays.len();
+            }
+            base.under_lightmap = base.weather_ground_overlay && !base.texture_is_lightmap;
+            if base.under_lightmap {
+                for batch in &mut overlays[..last_lightmap] {
+                    batch.under_lightmap = takes_rain_under_lightmap(batch);
+                }
+            }
         }
     }
     // Last: eligibility depends on the per-stage flags decided above.

@@ -66,6 +66,8 @@ struct PruneKey {
     steps: [u8; 10],
     horizon: bool,
     sky_extension: bool,
+    /// `SkyExtension::open`: no cell is dry.
+    open: bool,
     pvs: Option<OceanPvsTileMask>,
     /// The `OceanMasks` allocation the footprint came from.
     masks: usize,
@@ -421,6 +423,8 @@ impl NinjaSurface {
                 boundary.counts[1] = sky.count as u32;
                 boundary.sky = sky.segments;
                 boundary.shelf = sky.shelf;
+                // lake.slang `jka_water_contains`: 2 is water everywhere.
+                if sky.open { boundary.counts[3] = 2; }
             } else if let Some(visible) = frame.pvs[index] {
                 boundary.counts[2] = 1;
                 for (target, values) in boundary.pvs.iter_mut().zip(visible.chunks_exact(4)) {
@@ -473,6 +477,7 @@ impl NinjaSurface {
                 steps: ring_steps(map, reach, f64::from(far / OCEAN_UNITS_PER_METER)),
                 horizon: slot.horizon,
                 sky_extension: extension.is_some(),
+                open: extension.is_some_and(|sky| sky.open),
                 pvs: if extension.is_none() { frame.pvs[index] } else { None },
                 masks: std::sync::Arc::as_ptr(&ocean.masks) as usize,
                 flat: still && extension.is_none() && farthest < far * 0.99,

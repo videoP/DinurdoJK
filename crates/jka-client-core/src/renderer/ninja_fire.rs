@@ -1011,8 +1011,8 @@ impl Renderer {
         let delta = self.ninja_fire.delta(frame_delta);
         let wind_time = self.scene_time.or_else(|| self.weather_server_time_ms.map(|ms| ms as f32 * 0.001))
             .unwrap_or_else(|| self.frame_time());
-        let [wind_x, wind_y] = self.weather_wind.at(wind_time);
-        let wind = Vec3::from_array(crate::scene::render_position([wind_x, wind_y, 0.0]));
+        let [wind_x, wind_z] = self.weather_wind.at(wind_time);
+        let wind = Vec3::new(wind_x, 0.0, wind_z);
         let wind_cm_s = (wind * CM_PER_MAP_UNIT).to_array();
         let airflow_response = crate::ninja_fire_debug::airflow_response();
         let embers_enabled = crate::ninja_fire_debug::embers()

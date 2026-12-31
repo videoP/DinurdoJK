@@ -27,8 +27,9 @@ pub struct LakeUniforms {
     pub sea: [f32; 4],
     pub fresh_absorption: [f32; 4],
     pub fresh_backscatter: [f32; 4],
-    pub salt_absorption: [f32; 4],
-    pub salt_backscatter: [f32; 4],
+    /// Direction and weather-adjusted intensity of the water's sun or moon.
+    pub light_direction_intensity: [f32; 4],
+    pub light_color: [f32; 4],
     pub photo: [f32; 4],
     pub photo_haze: [f32; 4],
     pub frames: [[f32; 4]; crate::geometry::MAX_CLIPMAP_LEVELS],
@@ -49,12 +50,17 @@ pub struct LakeUniforms {
     /// The pool's cubemaps (`reflection` y 5): each one's probe and the box around it; metres, y over the water.
     /// The first w is their number.
     pub cubemap: [[f32; 4]; 3 * MAX_CUBEMAP_PROBES],
+    /// r_waterFrozen: floe coverage (0 open water), floe size, the cover's drift x and z in metres. With
+    /// it, `wind` z is the slush's clock.
+    pub ice: [f32; 4],
 }
 impl LakeUniforms {
     /// The upstream struct layout is kept for the shared vertex stage; fields
     /// only the removed original/Cheapwater materials read stay zero.
-    pub fn new(aerial: bool) -> Self {
+    pub fn new(aerial: bool, light: &crate::sky_environment::CelestialLight) -> Self {
         let mut u = Self::zeroed();
+        u.light_direction_intensity = light.direction.extend(light.intensity).to_array();
+        u.light_color = light.color.extend(0.0).to_array();
         u.offset[2] = f32::from(aerial);
         u.tint = [1.0, 1.0, 1.0, 1.0];
         u.reflection = [-1.0, 0.0, 24.0, 64.0];
@@ -103,20 +109,27 @@ struct LakeShaders {
 impl LakeShaders {
     /// `ninja_slang`: the private `jka_ninja::lake_wake_slang()` (contract in
     /// jka-ninja lake_api.rs), or None for the inert public stand-in.
-    fn new(device: &wgpu::Device, ninja_slang: Option<&str>) -> Self {
+    fn new(device: &wgpu::Device, ninja_slang: Option<&str>, frozen: bool) -> Self {
         if let Some(ninja) = ninja_slang {
             // The private material is compiled only here: on failure keep the lake
             // without the Fluid Ninja wake rather than losing the lake material.
-            match Self::compile(device, ninja) {
+            match Self::compile(device, ninja, frozen) {
                 Ok(shaders) => return shaders,
                 Err(e) => eprintln!("[LAKE NINJA] wake material failed, lakes draw without it: {e}"),
             }
         }
-        Self::compile(device, NINJA_LAKE_WAKE_OFF).unwrap_or_else(|e| panic!("lake shader: {e}"))
+        Self::compile(device, NINJA_LAKE_WAKE_OFF, frozen).unwrap_or_else(|e| panic!("lake shader: {e}"))
     }
 
-    fn compile(device: &wgpu::Device, wake: &str) -> Result<Self, String> {
-        let source = format!("{}\n{}\n{wake}", include_str!("lake.slang"),
+    fn compile(device: &wgpu::Device, wake: &str, frozen: bool) -> Result<Self, String> {
+        // r_waterFrozen: a variant of its own, so open water carries none of the ice.
+        let (define, ice, host) = if frozen {
+            ("#define LAKE_FROZEN 1\n",
+                include_str!("../../jka-client-core/src/shader_modules/slang/tidewater/djk_shared/tw_ice.slang"),
+                include_str!("lake_frozen.slang"))
+        } else { ("", "", "") };
+        let source = format!("{define}{}\n{}\n{}\n{wake}\n{ice}\n{host}", include_str!("lake.slang"),
+            include_str!("../../jka-client-core/src/shader_modules/slang/tidewater/djk_shared/ponlai_sea_haze.slang"),
             include_str!("../../jka-client-core/src/shader_modules/slang/tidewater/djk_shared/tw_water_grade.slang"));
         Ok(Self {
             vertex: try_module(device, &source, "vertex", Stage::Vertex)?,
@@ -187,6 +200,8 @@ pub struct LakePipeline {
     environment_layout: wgpu::BindGroupLayout,
     /// Bound by `environment`: set the host's before calling it.
     pub grade: crate::water_grade::WaterGrade,
+    /// PonlaiSeaHaze, disabled by the zero-initialized flags until a volume is available.
+    pub haze_params: wgpu::Buffer,
     shadows: wgpu::Buffer,
     motion: wgpu::Buffer,
     occluders: wgpu::Buffer,
@@ -211,7 +226,7 @@ pub struct LakeBindings {
     pub material: wgpu::BindGroup,
 }
 impl LakePipeline {
-    pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat, samples: u32, ninja_slang: Option<&str>) -> Self {
+    pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat, samples: u32, ninja_slang: Option<&str>, frozen: bool) -> Self {
         let both = wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT;
         let frag = wgpu::ShaderStages::FRAGMENT;
         let t2 = wgpu::TextureViewDimension::D2;
@@ -280,6 +295,8 @@ impl LakePipeline {
                     uniform(2, both),
                     uniform(3, frag),
                     sampled(4, frag, wgpu::TextureViewDimension::D3, false),
+                    sampled(5, frag, wgpu::TextureViewDimension::D3, false),
+                    uniform(6, frag),
                 ],
             });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -291,7 +308,7 @@ impl LakePipeline {
             ],
             immediate_size: 0,
         });
-        let shaders = LakeShaders::new(device, ninja_slang);
+        let shaders = LakeShaders::new(device, ninja_slang, frozen);
         let create_pipeline = |wireframe| lake_render_pipeline(device, &layout, &shaders, format, samples, wireframe);
         let pipeline = create_pipeline(false);
         let wireframe = device
@@ -305,6 +322,7 @@ impl LakePipeline {
             material_layout,
             environment_layout,
             grade: crate::water_grade::WaterGrade::new(device),
+            haze_params: buffer(device, "lake Ponlai sea haze", 108 * 4, false),
             shadows: buffer(
                 device,
                 "lake disabled object shadows",
@@ -478,6 +496,7 @@ impl LakePipeline {
         view: &wgpu::TextureView,
         sampler: &wgpu::Sampler,
         uniforms: &wgpu::Buffer,
+        haze: Option<&wgpu::TextureView>,
     ) -> wgpu::BindGroup {
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("lake environment"),
@@ -488,6 +507,8 @@ impl LakePipeline {
                 entry_buffer(2, uniforms),
                 entry_buffer(3, &self.grade.uniform),
                 entry_texture(4, &self.grade.lut),
+                entry_texture(5, haze.unwrap_or(&self.air)),
+                entry_buffer(6, &self.haze_params),
             ],
         })
     }
@@ -676,8 +697,9 @@ mod tests {
                 .await
                 .unwrap();
             let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-            let pipeline = LakePipeline::new(&device, wgpu::TextureFormat::Rgba8Unorm, 1, None);
-            let _hdr_msaa = LakePipeline::new(&device, wgpu::TextureFormat::Rgba16Float, 4, None);
+            let pipeline = LakePipeline::new(&device, wgpu::TextureFormat::Rgba8Unorm, 1, None, false);
+            let _hdr_msaa = LakePipeline::new(&device, wgpu::TextureFormat::Rgba16Float, 4, None, false);
+            let _frozen = LakePipeline::new(&device, wgpu::TextureFormat::Rgba16Float, 4, None, true);
             let texture = |format, usage| {
                 device.create_texture(&wgpu::TextureDescriptor {
                     label: Some("lake fixture"),
@@ -790,6 +812,7 @@ mod tests {
                 &environment.view,
                 &environment.sampler,
                 &environment.uniforms,
+                None,
             );
             let view = glam::Mat4::look_at_rh(
                 glam::Vec3::new(0., 5., 0.),
@@ -877,7 +900,7 @@ mod tests {
                 let bindings = if moving { &moving_bindings } else { &bindings };
                 camera.position_time[3] = time;
                 queue.write_buffer(&bindings.camera, 0, bytemuck::bytes_of(&camera));
-                let mut uniforms = LakeUniforms::new(false);
+                let mut uniforms = LakeUniforms::new(false, &light);
                 uniforms.frames = [[0., 0., 0.5, 2.]; 10];
                 uniforms.clipmap = [32., 0., 0., 0.];
                 uniforms.deformation = [0.0508, f32::from(relief), 0., 0.];

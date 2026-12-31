@@ -282,6 +282,14 @@ fn rain_only_changes_stages_that_can_get_wet() {
     let key = program_key(rain, pipeline, wall);
     assert_eq!(key.program, StageProgram::GeneratedEnhanced);
     assert!(program_variant(rain, key).weather_surface);
+    // Blended ground under a $lightmap stage gets wet with its base, and keeps the relight code
+    // that tells it the light of that stage. Dry, it needs neither.
+    let relit = WorldShaderVariantKey { baked_sun_relight: true, ..rain };
+    let blended = MaterialFragmentKey::from_material(
+        [0, 0, MATERIAL_FLAG_HAS_LIGHTMAP, crate::material_flags::MATERIAL_FLAG_UNDER_LIGHTMAP], 0.0);
+    let v = program_variant(relit, program_key(relit, pipeline, blended));
+    assert!(v.weather_surface && v.baked_sun_relight);
+    assert_eq!(program_key(dry, pipeline, blended), program_key(dry, pipeline, stage(0, 0)));
     // The debug view recolors every stage.
     let debug = WorldShaderVariantKey { weather_debug: true, ..rain };
     let key = program_key(debug, pipeline, stage(0, 0));

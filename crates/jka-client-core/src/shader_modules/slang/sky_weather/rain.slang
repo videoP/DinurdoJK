@@ -17,6 +17,7 @@ struct RainRenderUniform {
     float4 ponlai; // amount, pixel angle, units per metre, reserved
     float4 veil;   // direction toward incoming drops, time
     float4 grid;   // light grid on, its scale, encoded light values, weather light sky color (rgb8, 0 = off)
+    float4 sky[8]; // the relit sky as models take it (lighting/model_sky_light.slang); [6].w 0 = not relit
 
 };
 
@@ -54,6 +55,8 @@ struct SplashOut {
     [[vk::location(4)]] float3 incident : TEXCOORD4;
 };
 
+#define RELIT_SKY rain.sky
+#include "djk_shared/relit_light_volume.slang"
 #include "djk_shared/ponlai_rain.slang"
 
 [shader("vertex")]

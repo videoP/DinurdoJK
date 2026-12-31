@@ -694,7 +694,9 @@ impl App {
                 self.publish_ui();
             }
             ui::ENV_ROW_CLOUDS => {
+                self.video.clouds_auto = defaults.clouds_auto;
                 self.video.ponlai_clouds = defaults.ponlai_clouds;
+                self.video.follow_weather(self.effective_weather_type());
                 self.sync_post_effects();
                 self.mark_config_dirty();
             }

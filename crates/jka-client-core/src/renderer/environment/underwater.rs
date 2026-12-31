@@ -35,15 +35,6 @@ impl Renderer {
         self.tidewater_underwater_effects() && self.ocean_settings.tidewater.ab & crate::ocean::AB_NO_LENS == 0
     }
 
-    /// Haze over this water: the Tidewater ocean with r_tidewaterPonlaiHaze (Ponlai's own under its sky, else
-    /// Tidewater's), every other water with r_seaHaze.
-    pub(in crate::renderer) fn sea_haze_wanted(&self) -> bool {
-        match (self.ocean_enabled, self.ocean_settings.backend) {
-            (true, 4) => self.ocean_settings.tidewater.ponlai_haze,
-            _ => self.ocean_settings.sea_haze,
-        }
-    }
-
     /// Render height of the nearest water surface below the eye, promoted or stock.
     pub(in crate::renderer) fn water_below(&self, eye: Vec3) -> Option<f32> {
         self.world.as_ref()?;

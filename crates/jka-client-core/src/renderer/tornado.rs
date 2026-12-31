@@ -19,14 +19,11 @@ const SCALE: u32 = 2;
 const LEAN: f32 = 100.0;
 /// Metres the top drifts and the column winds to each side as designed.
 const WANDER: f32 = 240.0;
-const BEND: f32 = 60.0;
+const BEND: f32 = 120.0;
 /// Texels of a bake: around, outward and up, and the sides of the deck's.
 const STORM: [u32; 3] = [256, 96, 224];
 const DECK: u32 = 768;
 const BAKES: usize = 3;
-/// Storm seconds in which a bake is made and the last one fades into it, and the real seconds that is at most.
-const BAKE_SECONDS: f64 = 0.6;
-const BAKE_LONGEST: f64 = 0.5;
 const PICTURE: [wgpu::TextureFormat; 3] = [wgpu::TextureFormat::Rgba16Float, wgpu::TextureFormat::Rgba16Float,
     wgpu::TextureFormat::Rg16Float];
 
@@ -144,8 +141,9 @@ struct Cycle {
     older: usize,
     /// The storm's time each bake shows it at: when the bake counts most.
     shown: [f64; BAKES],
-    /// The storm's time since the newer one shows.
-    since: f64,
+    /// Progress in game time, independent of how fast the funnel spins.
+    phase: f64,
+    hz: u8,
     /// Slices and rows of the next one made so far.
     done: [u32; 2],
 }
@@ -155,25 +153,34 @@ struct Work { bake: usize, at: f64, slices: std::ops::Range<u32>, rows: std::ops
 
 impl Fast {
     /// The part of the next bake that is due, and how far the newer one has taken over.
-    fn advance(&mut self, scene: &TornadoFrame, time: f64) -> (Work, f32) {
-        let period = BAKE_SECONDS.min(BAKE_LONGEST * scene.speed());
+    fn advance(&mut self, scene: &TornadoFrame, time: f64, passed: f64) -> (Work, f32) {
+        let rate = scene.quality.bake_hz();
         let cycle = match &mut self.cycle {
             Some(cycle) if cycle.seed == scene.seed && cycle.direction == scene.direction => cycle,
             other => {
+                // An old baked pipeline can still be drawing while realtime compiles.
+                let hz = rate.unwrap_or(4);
+                let period = scene.speed() / f64::from(hz);
                 *other = Some(Cycle { seed: scene.seed, direction: scene.direction, newer: 0, older: 0,
-                    shown: [time, time + 2.0 * period, 0.0], since: time, done: [0; 2] });
+                    shown: [time, time + 2.0 * period, 0.0], phase: 0.0, hz, done: [0; 2] });
                 return (Work { bake: 0, at: time, slices: 0..STORM[2], rows: 0..DECK }, 1.0);
             }
         };
         let next = (cycle.newer + 1) % BAKES;
-        let share = ((time - cycle.since) / period).clamp(0.0, 1.0);
+        cycle.phase += passed * f64::from(cycle.hz);
+        let share = cycle.phase.min(1.0);
         let due = [STORM[2], DECK].map(|all| (f64::from(all) * share).ceil() as u32);
         let work = Work { bake: next, at: cycle.shown[next], slices: cycle.done[0]..due[0].max(cycle.done[0]), rows: cycle.done[1]..due[1].max(cycle.done[1]) };
         cycle.done = [work.slices.end, work.rows.end];
         if share < 1.0 { return (work, share as f32); }
-        (cycle.older, cycle.newer, cycle.since, cycle.done) = (cycle.newer, next, time, [0; 2]);
-        cycle.shown[(next + 1) % BAKES] = time + 2.0 * period;
-        (work, 0.0)
+        (cycle.older, cycle.newer, cycle.done) = (cycle.newer, next, [0; 2]);
+        // Finish the in-flight bake at its original rate. Carry sub-frame overshoot
+        // into the next one so frame rounding doesn't slow the requested cadence.
+        let hz = rate.unwrap_or(cycle.hz);
+        cycle.phase = if hz == cycle.hz { cycle.phase.fract() } else { 0.0 };
+        cycle.hz = hz;
+        cycle.shown[(next + 1) % BAKES] = time + (2.0 - cycle.phase) * scene.speed() / f64::from(hz);
+        (work, cycle.phase as f32)
     }
 }
 
@@ -236,7 +243,7 @@ impl Tornado {
 
     /// Builds what it draws with while there is one, on a worker; without one all is freed.
     fn prepare(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, jobs: &mut PipelineJobManager, key: Key, lut: &wgpu::TextureView) {
-        let Some(fast) = self.scene.as_ref().map(|scene| scene.fast) else {
+        let Some(fast) = self.scene.as_ref().map(|scene| scene.quality.bake_hz().is_some()) else {
             if self.compiling { jobs.cancel_slot(JOB, 0); }
             *self = Default::default();
             return;
@@ -273,7 +280,8 @@ impl Tornado {
         // A pause holds the storm, a seek goes on from where it stands.
         let passed = self.clock.map_or(0.0, |clock| scene.time - clock);
         self.clock = Some(scene.time);
-        if (0.0..1.0).contains(&passed) { self.time += passed * scene.speed(); }
+        let passed = if (0.0..1.0).contains(&passed) { passed } else { 0.0 };
+        self.time += passed * scene.speed();
         let time = self.time;
 
         let units = scene.units();
@@ -329,7 +337,7 @@ impl Tornado {
         }
         let mut work = None;
         if let Some(fast) = &mut gpu.fast {
-            let (due, share) = fast.advance(scene, time);
+            let (due, share) = fast.advance(scene, time, passed);
             let (lean, bend, wander, pose) = pose(due.at);
             queue.write_buffer(&fast.params, 0, bytemuck::bytes_of(&MarchParams { lean, bend, wander, pose,
                 // The march puts it on its ground.

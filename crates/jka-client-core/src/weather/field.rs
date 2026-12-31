@@ -342,6 +342,42 @@ fn rasterize_brush(
     }
 }
 
+/// Water intervals at mip 1 of the weather surface texture. Clip each column
+/// to the brush planes so a sloping bank doesn't flood its whole bounding box.
+pub(super) fn water_columns(info: WeatherOcclusionInfo, brushes: &[crate::scene::WeatherOcclusionBrush]) -> Field {
+    if brushes.is_empty() { return Vec::new(); }
+    let width = info.width as usize / 2;
+    let height = info.height as usize / 2;
+    let grid = Grid {
+        min: info.min_xz, width, height,
+        step: [1.0 / (width as f32 * info.inv_extent_xz[0]), 1.0 / (height as f32 * info.inv_extent_xz[1])],
+    };
+    let mut water = vec![[1.0_f32, 0.0, 1.0, 0.0]; width * height];
+    for brush in brushes {
+        rasterize_brush(&grid, brush, |i, mut top, mut bottom| {
+            if bottom >= top { return; }
+            // Keep the two highest separate pools. Never bridge a dry storey.
+            let cell = &mut water[i];
+            for pair in cell.chunks_exact_mut(2) {
+                if pair[0] > pair[1] { continue; }
+                if bottom <= pair[1] && top >= pair[0] {
+                    bottom = bottom.min(pair[0]);
+                    top = top.max(pair[1]);
+                    pair.copy_from_slice(&[1.0, 0.0]);
+                }
+            }
+            if cell[0] > cell[1] {
+                cell[..2].copy_from_slice(&[bottom, top]);
+            } else if top > cell[1] {
+                *cell = [bottom, top, cell[0], cell[1]];
+            } else if cell[2] > cell[3] || top > cell[3] {
+                cell[2..].copy_from_slice(&[bottom, top]);
+            }
+        });
+    }
+    water
+}
+
 /// `write(texel, top, bottom)` per covered texel centre.
 fn rasterize_blockers(
     grid: &Grid,
@@ -761,6 +797,7 @@ mod tests {
             triangles: Vec::new(),
             topography_triangles: triangles,
             rain_water: Default::default(),
+            water_volumes: Vec::new(),
             heat: Vec::new(),
             glow: Vec::new(),
         }

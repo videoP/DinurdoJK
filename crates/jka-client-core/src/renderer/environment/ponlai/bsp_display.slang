@@ -1,10 +1,15 @@
 // Native engine display bridge, column-major glam ABI.
 struct Camera { float4x4 vp; float4x4 clip_to_ray; float4 viewport_read_sdr; float4 balance0; float4 balance1; float4 balance2; float4 desaturate_cool; float4 cloud_blend; float4 current_wind; float4 previous_wind; float4 tone_in0; float4 tone_in1; float4 tone_in2; float4 tone_out0; float4 tone_out1; float4 tone_out2; float4 tone_num; float4 tone_den; float4 shade; float4 highlight_grey;
-    // The low sun's mirage (bsp_display.rs `Mirage`): xyz toward the sun, w its disc's radius (radians);
+    // The low sun's mirage (bsp_display.rs `Mirage`): xyz toward the sun, w its disc's radius (radians),
+    // which also place the disc's edge (`sky_color`);
     // then refraction, mirage line height, edge ripple (all in disc radii) and the clock (wraps at 1024 s).
-    // mirage_floor.x: the lowest direction (y) it bends, 0 or below the horizon. y, z: the current and
+    // mirage_floor.x: the lowest direction (y) it bends, below the horizon; w: an open sea covers that. y, z: the current and
     // previous capture's stored radiance to viewport_read_sdr.z's scale (captures differ in pre-exposure).
-    float4 mirage_sun; float4 mirage; float4 mirage_floor; };
+    float4 mirage_sun; float4 mirage; float4 mirage_floor;
+    // The flat ground under the horizon (w of ground_albedo: draw it): its colour; what lights it in the lightmap's
+    // units (ground_light.rgb; .w of the capture's sky irradiance is added), no less than ground_floor.rgb, and
+    // ground_floor.w of the map grade.
+    float4 ground_albedo; float4 ground_light; float4 ground_floor; };
 [[vk::binding(0,0)]] ConstantBuffer<Camera> camera;
 [[vk::binding(1,0)]] Texture2DArray<float4> sky;
 [[vk::binding(2,0)]] SamplerState sky_sampler;
@@ -13,6 +18,8 @@ struct Camera { float4x4 vp; float4x4 clip_to_ray; float4 viewport_read_sdr; flo
 [[vk::binding(5,0)]] Texture2DArray<float4> previous_sky;
 [[vk::binding(6,0)]] Texture2D<float4> previous_down;
 [[vk::binding(7,0)]] Texture3D<float4> grade_lut;
+// The whole sky's light on level ground, over pi, in raw radiance (sky-probe-irradiance).
+[[vk::binding(8,0)]] Texture2D<float4> sky_irradiance;
 // The live sky (live.rs): screen-sized dome and cloud layer, mirrored in x like the cube capture.
 [[vk::binding(9,0)]] Texture2D<float4> live_sky;
 [[vk::binding(10,0)]] Texture2D<float4> live_cloud;
@@ -61,12 +68,12 @@ float mirage_noise(float x,float y,float rate){
 // flatten the disc toward the horizon, cut its edge into shimmering steps, and just over the
 // horizon mirror it (an inferior mirage: the pinched neck and wide foot of an "omega" sun).
 // Over an open sea the mirrored foot runs on under the sky's horizon, since from a height the sea ends
-// lower and covers it there; with no sea it stops at the horizon (`mirage_floor`). Only the lookup of the finished sky bends, so the cube and the live dome share it, nothing is
+// lower and covers it there; with no sea it fades out just under the horizon (`sky_color`). Only the lookup of the finished sky bends, so the cube and the live dome share it, nothing is
 // baked, and the map in front never moves. `footprint` is a pixel's angle.
 float3 mirage_direction(float3 d,float footprint){
     float3 sun=camera.mirage_sun.xyz;float disc=camera.mirage_sun.w;
     float lowest=camera.mirage_floor.x;
-    if(camera.mirage.z<=0.0||d.y<=lowest)return d;
+    if(camera.mirage.z<=0.0||d.y<lowest)return d;
     float share=1.0-smoothstep(1.6,3.6,acos(clamp(dot(d,sun),-1.0,1.0))/disc);
     if(share<=0.0)return d;
     // Heights over the horizon and offsets beside the sun, in disc radii (an oversized sun keeps
@@ -89,15 +96,10 @@ float3 mirage_direction(float3 d,float footprint){
     float2 flat=float2(h.x*cos(turn)-h.y*sin(turn),h.x*sin(turn)+h.y*cos(turn))*cos(elevation);
     return float3(flat.x,sin(elevation),flat.y);
 }
-float3 composite(Texture2DArray<float4> tex,Texture2D<float4> down,float3 d,float4 wind){
-    // Above the horizon the sky alone (upstream SkyDome.ts `domeColour` switches at d.y = 0); below
-    // it the horizon's sky fades into the background within half a degree, where the sea covers it.
-    float3 bg=down.SampleLevel(sky_sampler,float2(0.5,0.5),0.0).rgb;
-    if(d.y<=-0.00872654)return bg;
-    float3 s=d.y<0.0?normalize(float3(d.x,0.0,d.z)):d;
-    float3 rgb=sample_upper(tex,s,false).rgb;
-    if(camera.cloud_blend.y>0.5){float4 c=sample_upper(tex,shell_direction(s,wind),true);rgb=rgb*saturate(c.a)+c.rgb;}
-    if(d.y<0.0)rgb=lerp(rgb,bg,smoothstep(0.0,0.00872654,-d.y));
+// The sky and its clouds toward `d`, at or above the horizon.
+float3 composite(Texture2DArray<float4> tex,float3 d,float4 wind){
+    float3 rgb=sample_upper(tex,d,false).rgb;
+    if(camera.cloud_blend.y>0.5){float4 c=sample_upper(tex,shell_direction(d,wind),true);rgb=rgb*saturate(c.a)+c.rgb;}
     return max(rgb,0.0);
 }
 // The captured cloud layer alone (premultiplied radiance, transmittance), in viewport_read_sdr.z's scale.
@@ -109,23 +111,42 @@ float4 cloud_layer(float3 s){
     old.rgb*=camera.mirage_floor.z;
     return lerp(old,current,smoothstep(0.0,1.0,camera.cloud_blend.x));
 }
-// The live dome at this pixel (cloud_blend.z): the sky, sun, moon and stars (live.rs), under the last captured clouds;
-// below the horizon the same fade into the background (sky_down holds the live background on the screen camera).
-float3 live_composite(float3 d,float3 bent,float2 pixel){
-    float3 bg=sky_down.SampleLevel(sky_sampler,float2(0.5,0.5),0.0).rgb;
-    if(bent.y<=-0.00872654)return bg;
-    float2 uv=pixel/camera.viewport_read_sdr.xy;
-    if(any(bent!=d)){float4 clip=mul(camera.vp,float4(bent,0.0));uv=float2(0.5,-0.5)*clip.xy/clip.w+0.5;}
-    uv.x=1.0-uv.x;
-    float3 rgb=live_sky.SampleLevel(sky_sampler,uv,0.0).rgb;
-    if(camera.cloud_blend.y>0.5){float4 c=cloud_layer(bent.y<0.0?normalize(float3(bent.x,0.0,bent.z)):bent);rgb=rgb*saturate(c.a)+c.rgb;}
-    if(bent.y<0.0)rgb=lerp(rgb,bg,smoothstep(0.0,0.00872654,-bent.y));
-    return max(rgb,0.0);
-}
-float3 sample_visible(float3 d){
-    float3 current=composite(sky,sky_down,d,camera.current_wind);
+// The sky toward `d`, at or above the horizon: the captures, or while the clock moves (cloud_blend.z) the live
+// dome with its sky, sun, moon and stars (live.rs) under the last captured clouds. `pixel` is this pixel's place on
+// the live dome; a direction the mirage or the sun's edge moved is projected instead.
+float3 sky_toward(float3 d,bool moved,float2 pixel){
+    if(camera.cloud_blend.z>0.5){
+        float2 uv=pixel/camera.viewport_read_sdr.xy;
+        if(moved){float4 clip=mul(camera.vp,float4(d,0.0));uv=float2(0.5,-0.5)*clip.xy/clip.w+0.5;}
+        uv.x=1.0-uv.x;
+        float3 rgb=live_sky.SampleLevel(sky_sampler,uv,0.0).rgb;
+        if(camera.cloud_blend.y>0.5){float4 c=cloud_layer(d);rgb=rgb*saturate(c.a)+c.rgb;}
+        return max(rgb,0.0);
+    }
+    float3 current=composite(sky,d,camera.current_wind);
     if(camera.cloud_blend.x>=1.0)return current;
-    return lerp(composite(previous_sky,previous_down,d,camera.previous_wind)*camera.mirage_floor.z,current,smoothstep(0.0,1.0,camera.cloud_blend.x));
+    return lerp(composite(previous_sky,d,camera.previous_wind)*camera.mirage_floor.z,current,smoothstep(0.0,1.0,camera.cloud_blend.x));
+}
+// The background below the horizon (sky_down holds the live one while the clock moves).
+float3 background(){
+    float3 current=sky_down.SampleLevel(sky_sampler,float2(0.5,0.5),0.0).rgb;
+    if(camera.cloud_blend.z>0.5||camera.cloud_blend.x>=1.0)return current;
+    return lerp(previous_down.SampleLevel(sky_sampler,float2(0.5,0.5),0.0).rgb*camera.mirage_floor.z,current,smoothstep(0.0,1.0,camera.cloud_blend.x));
+}
+// `a` to `b` by `t` in about the range the display shows. The disc is some thousand times brighter than the sky:
+// mixed as light it stays white to the last hundredth, which draws a hard, stepped edge.
+float3 seen_mix(float3 a,float3 b,float t){
+    float2 w=float2(1.0-t,t)/(1.0+float2(max(max(a.x,a.y),a.z),max(max(b.x,b.y),b.z)));
+    return (a*w.x+b*w.y)/(w.x+w.y);
+}
+// The direction `at` (x along the horizon, y up; disc radii) from the sun's centre, at angular radius `q` and not
+// under `lowest`: along the horizon it slides sideways, so it never crosses the disc's edge.
+float3 beside_sun(float2 at,float q,float lowest,float3 sun,float3 right,float disc){
+    float2 p=at*(q/max(length(at),0.0001));
+    if(p.y<lowest)p=float2((p.x<0.0?-1.0:1.0)*sqrt(max(q*q-lowest*lowest,0.0)),lowest);
+    float angle=length(p)*disc;float2 turn=p*(sin(angle)/max(length(p),0.0001));
+    float3 d=sun*cos(angle)+right*turn.x+cross(sun,right)*turn.y;
+    d.y=max(d.y,0.0015);return normalize(d);
 }
 float3 desaturate(float3 rgb){
     float3x3 balance=float3x3(camera.balance0.xyz,camera.balance1.xyz,camera.balance2.xyz);
@@ -180,10 +201,75 @@ float3 display_color(float3 rgb, float4 pixel) {
     }
     return rgb;
 }
+// The skybox's painted ground as one flat colour, as this pixel shows it. It is lit as the relit lightmap lights open
+// level ground and takes the map grade, not the sky's tone curve, so it brightens and darkens with the map.
+float3 ground_color(float4 pixel){
+    float3 light=camera.ground_light.rgb+sky_irradiance.Load(int3(0,0,0)).rgb*camera.ground_light.w;
+    light=max(light,camera.ground_floor.rgb);
+    if(camera.ground_floor.w>0.0){
+        // map_grade.slang's `map_graded_light`.
+        float3 shown=srgb_decode(sdr_grade(light*0.18))/0.18;
+        light=max(light+(shown-light)*camera.ground_floor.w,0.0);
+    }
+    float3 rgb=camera.ground_albedo.rgb*light;
+    // An SDR target that takes display values.
+    if(camera.viewport_read_sdr.w>0.5&&camera.viewport_read_sdr.w<1.5){
+        float3 c=saturate(rgb);
+        rgb=float3(c.x<=0.0031308?c.x*12.92:1.055*pow(c.x,1.0/2.4)-0.055,c.y<=0.0031308?c.y*12.92:1.055*pow(c.y,1.0/2.4)-0.055,c.z<=0.0031308?c.z*12.92:1.055*pow(c.z,1.0/2.4)-0.055);
+        rgb=saturate(rgb+(noise.Load(int3(int2(floor(pixel.xy)) & int2(63,63),0))-0.5)/255.0);
+    }
+    return rgb;
+}
 [shader("fragment")] float4 sky_color(float4 pixel:SV_Position, [[vk::location(0)]] float3 ray:TEXCOORD0):SV_Target0 {
     float3 direction=normalize(ray);
-    float3 bent=mirage_direction(direction,length(fwidth(direction)));
-    float3 rgb=(camera.cloud_blend.z>0.5?live_composite(direction,bent,pixel.xy):sample_visible(bent))*camera.viewport_read_sdr.z;
+    // Below the horizon the horizon's sky fades into the background within half a degree, and the sun, or its
+    // mirrored foot, fades with it. Over an open sea (`mirage_floor.w`) the foot stays whole: the sea covers it.
+    float footprint=length(fwidth(direction));
+    // Clear of the sun and over the horizon, nothing below applies: most of the sky.
+    float3 away=direction-camera.mirage_sun.xyz;float clear=3.7*camera.mirage_sun.w;
+    if(direction.y>=0.0&&dot(away,away)>clear*clear)
+        return float4(display_color(sky_toward(direction,false,pixel.xy)*camera.viewport_read_sdr.z,pixel),1.0);
+    float3 seen=mirage_direction(direction,footprint);
+    float height=camera.mirage_floor.w>0.5?seen.y:direction.y;
+    float fade=smoothstep(0.0,0.00872654,-height);
+    // The sun's edge is cut here, per screen pixel, as upstream's dome cuts it (SkyDome.ts `mask`): a capture's
+    // texel is some 1/20 of the disc's radius, which a zoomed view shows as a blurred, stepped rim. Beside the edge
+    // the sky is read clear of the captured rim, on the pixel's own side. Only pixels near the sun pay for it.
+    float3 sun=camera.mirage_sun.xyz;float disc=camera.mirage_sun.w;
+    float chord=length(seen-sun);float pixel_width=fwidth(chord);
+    float3 look=seen;float3 other=seen;float share=0.0;
+    if(seen.y<0.0)look=normalize(float3(seen.x,0.0,seen.z));
+    if(chord<3.5*disc&&fade<1.0){
+        // The dome fades the disc over the last 0.001 above the horizon; the background's fade stands for it here.
+        if(look.y<0.0015){look.y=0.0015;look=normalize(look);}
+        float r=2.0*asin(min(0.5*chord,1.0))/disc;
+        float texel=pixel_width/disc;
+        if(camera.cloud_blend.z<=0.5){uint w,h,l;sky.GetDimensions(w,h,l);texel=2.0/(float(h)*disc);}
+        // The dome's own softening of the rim (sky-dome `sunEdgeWidth`), then the filter's reach.
+        float margin=min(clamp(0.8*texel,0.055,0.4)+1.5*texel,0.6);float reach=min(3.0*margin,0.9);
+        if(abs(r-1.0)<reach){
+            float3 right=abs(sun.y)<0.9999?normalize(cross(float3(0.0,1.0,0.0),sun)):float3(1.0,0.0,0.0);
+            float2 at=float2(dot(seen,right),dot(seen,cross(sun,right)));
+            float lowest=(asin(0.0015)-asin(clamp(sun.y,-1.0,1.0)))/disc;
+            float squeeze=(reach-margin)/reach;
+            float inside=saturate(0.5+(1.0-r)/clamp(pixel_width/disc,0.00001,reach));
+            float within=1.0-margin-max(1.0-r,0.0)*squeeze;float beyond=1.0+margin+max(r-1.0,0.0)*squeeze;
+            // The pixel's own side; on the edge itself the other side too, by `share`.
+            look=beside_sun(at,inside>=0.5?within:beyond,lowest,sun,right,disc);
+            share=min(inside,1.0-inside);
+            if(share>0.0)other=beside_sun(at,inside>=0.5?beyond:within,lowest,sun,right,disc);
+        }
+    }
+    float3 rgb=float3(0.0);
+    if(fade<1.0){
+        rgb=sky_toward(look,any(look!=direction),pixel.xy)*camera.viewport_read_sdr.z;
+        if(share>0.0)rgb=seen_mix(rgb,sky_toward(other,true,pixel.xy)*camera.viewport_read_sdr.z,share);
+    }
+    if(camera.ground_albedo.w>0.5){
+        float3 over=fade<1.0?display_color(rgb,pixel):float3(0.0);
+        return float4(fade>0.0?lerp(over,ground_color(pixel),fade):over,1.0);
+    }
+    if(fade>0.0)rgb=seen_mix(rgb,background()*camera.viewport_read_sdr.z,fade);
     return float4(display_color(rgb, pixel), 1.0);
 }
 

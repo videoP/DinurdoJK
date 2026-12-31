@@ -1,7 +1,7 @@
 //! World upload.
 use crate::material_flags::*;
 use crate::renderer::{
-    average_skybox_color, build_draw_compaction_groups, build_merge_test_groups, collect_planar_reflectors,
+    average_skybox_color, skybox_ground_color, build_draw_compaction_groups, build_merge_test_groups, collect_planar_reflectors,
     collect_static_ao_render_facing, collect_static_ao_render_triangles, collect_static_ao_vertex_receivers, create_cull_debug_bind_group, create_fast_world_bind_group,
     build_world_animation, WorldAnimationFrame,
     create_local_shadow_resources, create_snow_shell_gpu, create_world_bind_group,
@@ -1507,6 +1507,7 @@ pub(in crate::renderer) fn build_world(
     // available for runtime toggles; sampling at most six texture faces is
     // inexpensive and no longer scales with PVS or draw batch count.
     let sky_average = average_skybox_color(&texture_data, primary_skybox);
+    let sky_ground = skybox_ground_color(&texture_data, primary_skybox);
     upload_timings.skybox_average_ms = sky_average_started.elapsed().as_secs_f64() * 1000.0;
     upload_timings.skybox_face_references = primary_skybox.map_or(0, |faces| faces.len());
     upload_timings.skybox_unique_images = primary_skybox.map_or(0, |faces| {
@@ -2421,6 +2422,8 @@ pub(in crate::renderer) fn build_world(
         grid.estimate_entity_sun(sun.direction, sun.color);
     }
     let static_light_grid_gpu = upload_static_light_grid(device, queue, static_light_grid.as_ref());
+    let unsunned_irradiance = static_light_grid.as_mut().filter(|_| sun.is_none())
+        .map(|grid| (std::mem::take(&mut grid.irradiance_volume_rgba), grid.irradiance_intensity));
     let entity_light_grid = static_light_grid
         .map(scene::StaticLightGrid::into_classic_entity_grid);
     let voxel_probe_gi = upload_voxel_probe_gi(device, queue);
@@ -2808,6 +2811,7 @@ pub(in crate::renderer) fn build_world(
             source_map,
             source_map_lighting,
             sky_average,
+            sky_ground,
             sky_portal,
             primary_skybox,
             sky_covers_background,
@@ -2887,6 +2891,7 @@ pub(in crate::renderer) fn build_world(
             static_ao_atlas,
             _static_light_grid: static_light_grid_gpu,
             entity_light_grid,
+            unsunned_irradiance,
             voxel_probe_gi,
             reflection_probes,
             froxel_bind_group: None,

@@ -127,17 +127,26 @@ float encode_sky_depth(float z) {
     return project(shadow.view_proj, float4(input.position, 1.0));
 }
 
-[shader("vertex")] float4 vs_sky(VertexIn input) : SV_Position {
+struct SkyVertexOut {
+    float4 position : SV_Position;
+    [[vk::location(0)]] float ndc_z : TEXCOORD0;
+};
+
+[shader("vertex")] SkyVertexOut vs_sky(VertexIn input) {
     let clip = project(shadow.view_proj, float4(input.position, 1.0));
-    let safe_abs_w = max(abs(clip.w), 1.0e-6);
-    let safe_w = select(clip.w >= 0.0, safe_abs_w, -safe_abs_w);
-    let ndc_z = clip.z / safe_w;
-    let encoded = encode_sky_depth(ndc_z);
-    // Preserve the cascade's X/Y projection but force Z into the legal clip
-    // interval. The encoded depth is monotonic, so the depth test still picks
-    // the nearest sky surface along the directional-light ray even when that
-    // surface lies beyond the ordinary CSM receiver depth range.
-    return float4(clip.x, clip.y, encoded * clip.w, clip.w);
+    SkyVertexOut output;
+    // Sky far outside the cascade's depth range must not be clipped: the
+    // rasterized Z is a constant and fs_sky writes the real one.
+    output.position = float4(clip.x, clip.y, 0.5 * clip.w, clip.w);
+    // The light projection is orthographic, so this is linear over a face.
+    output.ndc_z = clip.z / clip.w;
+    return output;
+}
+
+// The encoding is curved, so it has to run per pixel. Interpolating it between
+// the corners of a map-sized sky face put the sky behind the ground.
+[shader("fragment")] float fs_sky(SkyVertexOut input) : SV_Depth {
+    return encode_sky_depth(input.ndc_z);
 }
 
 [shader("vertex")] MaskVertexOut vs_mask(VertexIn input) {

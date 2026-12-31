@@ -55,7 +55,7 @@ pub mod lake_wakes;
 pub mod ninja_lake;
 pub mod wake_foam;
 pub use lakes::LakeSettings;
-pub use tidewater::TidewaterSettings;
+pub use tidewater::{TidewaterSettings, FROZEN_BY_WEATHER};
 pub use tidewater::{AirHaze, HazeInput, OpenWater};
 pub use tidewater::fish_shadow::{sun_slope, DecalMaps, FishShadowWindow, DECAL_FORMAT};
 pub use tidewater::fish_shadow::{CORAL_SPAN_M, FORMAT as FISH_SHADOW_FORMAT};
@@ -1037,8 +1037,7 @@ pub struct OceanSettings {
     pub caustics: f32,
     /// r_waterCausticsNoise: the caustics are cell noise instead of light refracted by waves.
     pub caustics_noise: bool,
-    /// r_seaHaze: Tidewater's air haze over lakes and stock water too. The Tidewater ocean has its own switch
-    /// (r_tidewaterAB 128).
+    /// r_seaHaze: atmospheric haze over water, independent of the skybox and water renderer.
     pub sea_haze: bool,
     /// Runtime only: first published map/server ocean; never archived.
     pub tidewater_authored: Option<OceanAuthoring>,
@@ -1266,6 +1265,7 @@ impl OceanSettings {
         self.interaction_strength = if self.interaction_strength.is_finite() { self.interaction_strength.max(0.0) } else { 1.0 };
         self.optics = self.optics.sanitize();
         self.wind = self.wind.sanitize();
+        if self.tidewater.auto_sea { TidewaterSettings::follow_wind(&mut self); }
         self.reflections = self.reflections.sanitize();
         self.foam_gain = if self.foam_gain.is_finite() { self.foam_gain.clamp(0.0, 16.0) } else { 1.0 };
         self
@@ -1509,6 +1509,8 @@ pub struct OceanGpu {
     fishing_ninja_params: Option<wgpu::Buffer>,
     fishing_wave_request: Option<(FishingWaveRequest, usize)>,
     sky_extend: sky_extend::SkyExtend,
+    /// r_oceanSkyFill. The pools' regions above are already filled to match.
+    sky_fill: bool,
     promoted_centres: [Option<[f32; 2]>; OCEAN_MAX_SURFACES],
     promoted_far_radii: [Option<f32>; OCEAN_MAX_SURFACES],
     enabled: bool,
@@ -1598,6 +1600,7 @@ impl OceanGpu {
             lake_actors: std::sync::Arc::new(Vec::new()),
             eye_wave: None, fishing_wave: None, fishing_ninja_params: None, fishing_wave_request: None,
             sky_extend: Default::default(),
+            sky_fill: true,
             promoted_centres: [None; OCEAN_MAX_SURFACES],
             promoted_far_radii: [None; OCEAN_MAX_SURFACES],
             enabled: false, settings, environment: OceanEnvironment::default(),
@@ -1671,7 +1674,8 @@ impl OceanGpu {
 
     /// Runtime A/B switch; never mutates the simulation.
     pub fn set_sky_extension(&mut self, enabled: bool,
-        infinite: bool, regions: &[Option<sky_extend::SkyExtension>]) {
+        infinite: bool, fill: bool, regions: &[Option<sky_extend::SkyExtension>]) {
+        self.sky_fill = fill;
         let mut selected = [None; OCEAN_MAX_SURFACES];
         for (index, region) in regions.iter().enumerate().take(OCEAN_MAX_SURFACES) {
             selected[index] = *region;

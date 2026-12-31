@@ -647,6 +647,8 @@ pub fn load_video_settings(primary: &Path) -> VideoSettings {
             def.load_video(&mut settings, &assignment.value, &mut context);
         }
     }
+    // Old configs archived two switches. Keep haze if either was enabled, in either order.
+    settings.ocean_settings.sea_haze |= context.legacy_tidewater_haze;
     // The one-sided slider used 0 for the authored body. A centered age wins
     // over it regardless of the order of assignments in the config.
     if let Some(aging) = legacy_aging.filter(|_| !has_age) {
@@ -2339,6 +2341,7 @@ mod sky_cloud_archive_regression {
         let file = std::env::temp_dir().join(format!("djk-sky-cloud-{}-{:?}.cfg", std::process::id(), std::thread::current().id()));
         let mut settings = VideoSettings::default();
         settings.sky_backend = 2;
+        settings.clouds_auto = false;
         settings.ponlai_clouds = true;
         settings.relight_time = 22.25;
         settings.relight_match_system_time = true;

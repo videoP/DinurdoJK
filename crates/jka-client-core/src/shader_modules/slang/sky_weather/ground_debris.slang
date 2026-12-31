@@ -12,7 +12,8 @@ struct CameraUniform {
 
 struct GroundDebrisDraw {
     float4 open_light; // light where the grid has none; w viewport height
-    float4 grid;       // grid present, encoded light values, far fade start, far fade end
+    float4 grid;       // grid present (2: relit whole), encoded light values, far fade start, far fade end
+    float4 sky[8];     // the relit sky as models take it (lighting/model_sky_light.slang); [6].w 0 = not relit
 };
 
 // The map's light grid, as in rain.slang.
@@ -32,16 +33,20 @@ struct LightVolume {
 
 #include "djk_shared/helpers__hash_u32_0124b01ad4ef.slang"
 
-float3 grid_faces(float3 uvw, float3 n) {
-    let negative = select(n < 0.0, float3(0.5), float3(0.0));
-    let squared = n * n;
-    return light_volume.SampleLevel(light_sampler, uvw + float3(0.0, negative.x, 0.0), 0.0).rgb * squared.x
-        + light_volume.SampleLevel(light_sampler, uvw + float3(0.0, negative.y, 1.0 / 3.0), 0.0).rgb * squared.y
-        + light_volume.SampleLevel(light_sampler, uvw + float3(0.0, negative.z, 2.0 / 3.0), 0.0).rgb * squared.z;
+#define RELIT_SKY draw.sky
+#include "djk_shared/relit_light_volume.slang"
+
+float3 relit(float3 light, float3 to_camera, float share) {
+    // A tumbling speck faces the sun by half over a turn.
+    let facing = 0.5;
+    let side = relit_side(float3(0.0, 1.0, 0.0)) * 0.6 + relit_side(to_camera) * 0.4;
+    return light * relit_gain(side, facing, share) + relit_sun(facing, share);
 }
 
 float3 light_at(float3 world, float3 to_camera) {
-    let open = draw.open_light.rgb;
+    // Without a probe: open ground, whose light is mostly sky once the sun is taken out of it.
+    let open = !relit_sky_on() ? draw.open_light.rgb
+        : relit(draw.grid.x > 1.5 ? draw.open_light.rgb : float3(0.35), to_camera, 1.0);
     if (draw.grid.x < 0.5) { return open; }
     let p = world.x * light_volume_info.from_world[0].xyz + world.y * light_volume_info.from_world[1].xyz
         + world.z * light_volume_info.from_world[2].xyz + light_volume_info.from_world[3].xyz;
@@ -50,12 +55,14 @@ float3 light_at(float3 world, float3 to_camera) {
     light_cells.GetDimensions(width, height, depth);
     let cells = float3(width, height, depth);
     let uvw = clamp((p + 0.5) * cells, 0.5, cells - 0.5) / cells;
-    // Cells inside walls are black: divide by the lit part.
+    // Probes in a wall hold their neighbours' light; far inside one there is none.
     let lit = light_cells.SampleLevel(light_sampler, uvw, 0.0).a;
     let atlas = uvw / float3(1.0, 2.0, 3.0);
-    var light = (grid_faces(atlas, float3(0.0, 1.0, 0.0)) * 0.6 + grid_faces(atlas, to_camera) * 0.4)
-        * (light_volume_info.falloff_intensity.w / max(lit, 0.1));
+    var map_sun = 0.0;
+    var light = (grid_faces(atlas, float3(0.0, 1.0, 0.0), map_sun) * 0.6 + grid_faces(atlas, to_camera, map_sun) * 0.4)
+        * light_volume_info.falloff_intensity.w;
     if (draw.grid.y > 0.5) { light *= light; }
+    if (relit_sky_on()) { light = relit(light, to_camera, relit_share(atlas, map_sun)); }
     return lerp(open, light, smoothstep(0.02, 0.2, lit));
 }
 
@@ -123,7 +130,6 @@ DebrisOut vs_main(uint vertex_index : SV_VulkanVertexID, uint instance_index : S
 
     DebrisOut o;
     o.position = mul(camera.view_proj, float4(position + (right * rotated.x + up * rotated.y) * size, 1.0));
-    if (o.position.w <= 0.01) { return hidden(); }
     o.local = local;
     let fade = smoothstep(0.0, 0.12, age) * (1.0 - smoothstep(life * 0.7, life, age))
         * smoothstep(14.0, 44.0, distance) * (1.0 - smoothstep(draw.grid.z, draw.grid.w, distance));

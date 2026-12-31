@@ -1145,7 +1145,7 @@ impl LightmapCache {
 }
 
 impl Renderer {
-    /// r_ponlaiMapGrade with the grade of the shown sky, while that sky grades itself, and its
+    /// r_ponlaiMapGrade with the grade of the sky that lights the map, while that sky grades itself, and its
     /// factor on the live sun (at a texel the sun meets at 45 degrees).
     fn ponlai_map_grade(&self, sun: &crate::scene::DirectionalSun, ambient: [f32; 3])
         -> Option<(blue_water_gpu::water_grade::Values, [f32; 3])> {
@@ -1157,7 +1157,7 @@ impl Renderer {
     /// Its mode.w: the daylight share is traced, so the grade fades out indoors; full until then.
     pub(in crate::renderer) fn ponlai_map_grade_values(&self) -> Option<blue_water_gpu::water_grade::Values> {
         let strength = self.blue_water_environment.ponlai_map_grade;
-        if strength <= 0.0 || self.sky_backend != 2 || self.fast_sky != 0 { return None; }
+        if strength <= 0.0 || !(self.ponlai_sky_selected() || self.atmosphere_lights_world()) { return None; }
         let (columns, _) = self.ponlai_cached_sky.as_ref()?.water_grade()?;
         let daylight = &self.world.as_ref()?.static_sun.weather_light;
         if daylight.skyless { return None; }

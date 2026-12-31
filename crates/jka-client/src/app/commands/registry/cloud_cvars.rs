@@ -129,7 +129,7 @@ app_cvars! {
         }]
     }
     APP_R_PONLAIWEATHER {
-        runtime:CvarDef::new("r_ponlaiWeather","","0..6","Ponlai weather while r_clouds is 2: 0 sparse, 1 fair, 2 cloudy, 3 overcast, 4 rain, 5 storm, 6 fog. r_clouds 0 is clear. Local precipitation is set on Weather.",CvarType::String,CvarFlags::ARCHIVE,LatchScope::None,
+        runtime:CvarDef::new("r_ponlaiWeather","","0..6","Ponlai weather while r_clouds is 2 (r_clouds auto sets it from the weather): 0 sparse, 1 fair, 2 cloudy, 3 overcast, 4 rain, 5 storm, 6 fog. r_clouds 0 is clear. Local precipitation is set on Weather.",CvarType::String,CvarFlags::ARCHIVE,LatchScope::None,
             |app:&App|CvarValue::String(app.video.blue_water_environment.ponlai_weather.to_string()),|app,value|App::cvar_set_ponlai_weather(app,APP_R_PONLAIWEATHER.entry.name,&value.to_string())).with_text_setter(App::cvar_set_ponlai_weather,None),
         config:CvarBinding {load_video:Some(|settings,name,value,_context| {let s=&mut settings.blue_water_environment;if let Ok(v)=value.trim().parse::<u8>().ok().filter(|v|*v<=6).ok_or_else(||format!("{name} expects 0..6")) {s.ponlai_weather=v;}}),archive:Some((27334,|state|{let s=state.video.blue_water_environment;s.ponlai_weather.to_string()})),..CvarBinding::NONE},
         implementations:[impl App {fn cvar_set_ponlai_weather(app:&mut Self,name:&str,value:&str)->Result<(),String>{let s=&mut app.video.blue_water_environment;s.ponlai_weather=value.trim().parse::<u8>().ok().filter(|v|*v<=6).ok_or_else(||format!("{name} expects 0..6"))?;app.sync_post_effects();app.mark_config_dirty();app.publish_ui();Ok(())}}]
@@ -383,7 +383,7 @@ app_cvars! {
 
     APP_R_SKYBACKEND {
         runtime: CvarDef::new("r_skyBackend", "0", "0|2",
-            "0 authored JKA sky; 2 cached Ponlai sky. HDR and clouds are independent. JKA relighting remains separate.",
+            "Skybox: 0 authored JKA sky; 2 cached Ponlai sky. Only the picture: relighting (r_relightMap) uses Ponlai's atmosphere under every skybox. HDR and clouds are independent.",
             CvarType::Int { min: 0, max: 2 }, CvarFlags::ARCHIVE, LatchScope::None,
             |app: &App| CvarValue::Int(app.video.sky_backend as i32),
             |app, value| {
@@ -391,7 +391,6 @@ app_cvars! {
                 if backend == 1 { return Err("r_skyBackend expects 0 (map sky) or 2 (Ponlai)".into()); }
                 app.video.sky_backend = backend as u8;
                 if backend == 2 { app.video.sky_fractal_override = false; app.video.fast_sky = 0; }
-                app.reapply_relighting_sun_for_sky();
                 app.sync_post_effects();
                 app.mark_config_dirty();
                 app.publish_ui();
@@ -408,7 +407,7 @@ app_cvars! {
     }
     APP_R_RELIGHTTIME {
         runtime: CvarDef::new("r_relightTime", "15", "3..27",
-            "Simulated time of day for the Relighting slider; 3 = 3 AM, 15 = 3 PM, 27 = next 3 AM. Updates sun and moon positions, not moon phase, baked lighting, sky mode or shadow mode.",
+            "Simulated time of day for the Relighting slider; 3 = 3 AM, 15 = 3 PM, 27 = next 3 AM. Updates sun and moon positions, not moon phase, baked lighting, skybox or shadow mode.",
             CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
             |app: &App| CvarValue::String(app.video.relight_time.to_string()),
             |app, value| App::cvar_set_relighttime(app, APP_R_RELIGHTTIME.entry.name, &value.to_string())
@@ -468,26 +467,30 @@ app_cvars! {
     }
 
     APP_R_CLOUDS {
-        runtime: CvarDef::new("r_clouds", "0", "0|2",
-            "0 clear sky without clouds, 2 clouds of r_ponlaiWeather. Choose the sky separately. Fastsky hides clouds.",
+        runtime: CvarDef::new("r_clouds", "auto", "auto|0|2",
+            "auto clouds that follow the weather of r_we or the server, 0 clear sky without clouds, 2 clouds of r_ponlaiWeather. Choose the sky separately. Fastsky hides clouds.",
             CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
-            |app: &App| CvarValue::String(clouds_text(app.video.ponlai_clouds)),
+            |app: &App| CvarValue::String(clouds_text(&app.video)),
             |app, value| App::cvar_set_r_clouds(app, "r_clouds", &value.to_string()))
             .with_text_setter(App::cvar_set_r_clouds, None),
         config: CvarBinding {
             load_video: Some(|settings, _name, value, _context| {
-                match value.trim() { "0" => settings.ponlai_clouds = false, "2" => settings.ponlai_clouds = true, _ => {} }
+                if let Some((auto, on)) = parse_clouds(value) {
+                    settings.clouds_auto = auto;
+                    settings.ponlai_clouds = on;
+                }
             }),
-            archive: Some((64, |state| clouds_text(state.video.ponlai_clouds))),
+            archive: Some((64, |state| clouds_text(&state.video))),
             ..CvarBinding::NONE
         },
         implementations: [
             impl App {
                 fn cvar_set_r_clouds(&mut self, name: &str, value: &str) -> Result<(), String> {
-                    self.video.ponlai_clouds = match value.trim() {
-                        "0" => false, "2" => true,
-                        _ => return Err(format!("{name} expects 0 (off) or 2 (Ponlai)")),
-                    };
+                    let (auto, on) = parse_clouds(value)
+                        .ok_or_else(|| format!("{name} expects auto, 0 (off) or 2 (Ponlai)"))?;
+                    self.video.clouds_auto = auto;
+                    self.video.ponlai_clouds = on;
+                    self.video.follow_weather(self.effective_weather_type());
                     self.sync_post_effects(); self.mark_config_dirty(); self.publish_ui(); Ok(())
                 }
             }
@@ -727,7 +730,19 @@ app_cvars! {
     }
 }
 
-fn clouds_text(on: bool) -> String { if on { "2" } else { "0" }.to_owned() }
+fn clouds_text(v: &crate::ui::VideoSettings) -> String {
+    if v.clouds_auto { "auto" } else if v.ponlai_clouds { "2" } else { "0" }.to_owned()
+}
+
+/// `r_clouds` as (automatic, clouds on).
+fn parse_clouds(value: &str) -> Option<(bool, bool)> {
+    match value.trim() {
+        "0" => Some((false, false)),
+        "2" => Some((false, true)),
+        v if v.eq_ignore_ascii_case("auto") => Some((true, true)),
+        _ => None,
+    }
+}
 
 fn ponlai_night_tint_text([r,g,b]: [f32;3]) -> String { format!("{r} {g} {b}") }
 

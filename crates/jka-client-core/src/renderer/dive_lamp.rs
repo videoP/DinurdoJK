@@ -59,7 +59,7 @@ pub(in crate::renderer) struct DiveLamp {
 }
 
 impl DiveLamp {
-    /// `ice_light`: the share of light under r_tidewaterFrozen's slush, 1 where nothing dims the picture by it.
+    /// `ice_light`: the share of light under r_waterFrozen's slush, 1 where nothing dims the picture by it.
     fn new(eye: Vec3, forward: Vec3, tidewater: &crate::ocean::TidewaterSettings, ice_light: f32) -> Option<Self> {
         // The underwater composites dim the scene by the light under the slush; the lamp is
         // below it, so it is raised by the same factor to stay as bright.

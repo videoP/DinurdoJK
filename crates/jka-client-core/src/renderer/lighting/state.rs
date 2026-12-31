@@ -346,7 +346,8 @@ impl Renderer {
         }
         models.entity_dlights_fold_start=if per_pixel {models.entity_dlights.len()} else {0};
         if baked && !rt_per_pixel {
-            if let Some(world)=self.world.as_ref() {
+            // The relit light grid holds the traced lamps already (`ModelRelight`).
+            if let Some(world)=self.world.as_ref().filter(|world| !world.entity_light_grid.as_ref().is_some_and(|grid| grid.model_relight.is_some())) {
                 // Existing classic entity lighting remains live; static world
                 // receivers alone consume the baked lightmap.
                 let remaining=MAX_ENTITY_DLIGHTS.saturating_sub(models.entity_dlights.len());
@@ -597,7 +598,7 @@ impl Renderer {
         // (shaders test > 2.5). r_relightMap Live is 2.
         let mode = if !self.sun_override { 0 } else if self.relighting_mode >= 2 { 3 } else { 1 };
         let (sun, direct) = if mode == 0 {
-            (self.active_sun(), self.pbr_enabled)
+            (self.ground_sun(), self.pbr_enabled)
         } else {
             // Baked replacement light is already part of the sampled root RGB.
             let explicit = self.sun_lighting || self.blue_water_night();

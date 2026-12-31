@@ -104,8 +104,11 @@ fn preset_value(preset: QualityPreset, name: &str) -> Option<&'static str> {
 fn preview_target_label_for_row(preset: QualityPreset, reset: theme::Reset) -> Option<String> {
     use theme::Reset;
     Some(match reset {
-        // Presets only turn clouds off, which the Conditions row calls Clear.
-        Reset::Environment(ui::ENV_ROW_CLOUDS) if preset_value(preset, "r_clouds") == Some("0") => "Clear".to_owned(),
+        // Presets choose between no clouds and clouds that follow the weather.
+        Reset::Environment(ui::ENV_ROW_CLOUDS) => match preset_value(preset, "r_clouds")? {
+            "auto" => "Automatic",
+            _ => "Clear",
+        }.to_owned(),
         Reset::Video(ui::VIDEO_ROW_ANTI_ALIASING) => {
             if preset_value(preset, "r_taa") == Some("1") {
                 "TAA".to_owned()

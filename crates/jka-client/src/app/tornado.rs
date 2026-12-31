@@ -3,7 +3,7 @@
 //! the funnel for the renderer (cg_waterspout.c, CG_WaterspoutEntity) and feeds the server's wind to prediction.
 use super::App;
 use crate::cgame::sound_presenter::TornadoSound;
-use crate::tornado::{TornadoFrame, TornadoGround, GROUND_SIDE};
+use crate::tornado::{TornadoFrame, TornadoGround, TornadoQuality, GROUND_SIDE};
 use glam::Vec3;
 use jka_movement::{CollisionWorld, SailingSpawn, SailingWaterspout, TraceQuery, TraceWorld, WaterspoutSpawn, ENTITY_NONE};
 use std::sync::Arc;
@@ -174,7 +174,7 @@ impl Base {
 }
 
 impl App {
-    /// Whether this map has a tornado, for its switch on the Weather page.
+    /// Whether to show the tornado shape controls on the Weather page.
     pub(in crate::app) fn has_tornado(&self) -> bool {
         self.tornado.map.is_some() || self.tornado.test.is_some()
             || self.game_session.as_ref().is_some_and(|session| session.client_game.waterspout(session.cgame_time).is_some())
@@ -194,7 +194,7 @@ impl App {
             self.tornado.fed = live.is_some();
         }
 
-        let shown = playing && self.video.tornado != 0;
+        let shown = playing && self.video.tornado_quality != TornadoQuality::OFF;
         let test = self.tornado.test.filter(|_| shown).map(|(spout, placed)| {
             let formed = ((seconds - placed) / FORM_SECONDS).clamp(0.0, 1.0) as f32;
             (SailingWaterspout { intensity: ease(formed), ..spout }, Some(jka_movement::WATERSPOUT_NOISE.to_owned()))
@@ -242,7 +242,7 @@ impl App {
             ground: None,
             water: surface.map(|(surface, _)| surface),
             look: self.video.tornado_look,
-            fast: self.video.tornado == 1,
+            quality: self.video.tornado_quality,
         };
         self.tornado.look_over(self.map_collision.as_mut(), [x, y], base, frame.units());
         frame.ground = self.tornado.ground.clone();

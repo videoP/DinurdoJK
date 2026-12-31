@@ -250,7 +250,7 @@ impl Renderer {
         self.ocean_in_world() && matches!(settings.backend, 3 | 4) && settings.reflections.on()
             && settings.reflections.mode == crate::ocean::WaterReflections::CUBEMAP
             // The slush hides the water's reflections.
-            && (settings.backend == 3 || settings.tidewater.frozen <= 0.0)
+            && settings.tidewater.frozen <= 0.0
     }
 
     /// Draws at most one cube face. The water shows a pool's cubemaps from the frame after the last one.

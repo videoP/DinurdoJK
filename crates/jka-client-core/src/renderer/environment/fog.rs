@@ -14,7 +14,7 @@ impl Renderer {
         let matrices = shadow_matrices
             .copied()
             .unwrap_or([Mat4::IDENTITY; SHADOW_CASCADES]);
-        let sun = self.active_sun();
+        let sun = self.ground_sun();
         let sun_direction = Vec3::from_array(sun.direction).normalize_or_zero();
         let (fog_density, fog_color, fog_height_falloff, map_fog_depth) =
             self.weather.fog.volumetric_density_color();

@@ -153,6 +153,7 @@ fn compatible_live_stage_layout(
             || old.source.thermal_source_stage != next.source.thermal_source_stage
             || old.source.thermal_lava != next.source.thermal_lava
             || old.source.weather_ground_overlay != next.source.weather_ground_overlay
+            || old.source.under_lightmap != next.source.under_lightmap
             || old.source.seabed != next.source.seabed
             || old.source.acid_slime != next.source.acid_slime
             || old.source.thermal_emission != next.source.thermal_emission

@@ -198,3 +198,42 @@ pub(in crate::renderer) fn average_skybox_color(
         (total[2] / scale) as f32,
     ]
 }
+
+/// The colour of the ground a skybox has painted, linear: the lower halves of its four side faces and its
+/// bottom face, weighted alike. Black filler faces are left out unless all five are black.
+pub(in crate::renderer) fn skybox_ground_color(
+    texture_data: &[crate::materials::TextureData],
+    skybox: Option<[usize; 6]>,
+) -> Option<[f32; 3]> {
+    let faces = skybox?;
+    // Face order: rt, bk, lf, ft, up, dn. Image rows run top to bottom.
+    let averages: Vec<[f32; 3]> = [0usize, 1, 2, 3, 5].into_iter().filter_map(|slot| {
+        let data = texture_data.get(faces[slot])?;
+        let mut offset = 0usize;
+        let mut width = data.width.max(1) as usize;
+        let mut height = data.height.max(1) as usize;
+        for _ in 1..data.mip_level_count.max(1) {
+            if width <= 32 && height <= 32 { break; }
+            offset += width * height * 4;
+            width = (width / 2).max(1);
+            height = (height / 2).max(1);
+        }
+        let first_row = if slot == 5 { 0 } else { height / 2 };
+        let texels = data.rgba.get(offset + first_row * width * 4..offset + width * height * 4)?;
+        if texels.is_empty() { return None; }
+        let mut sum = [0.0f32; 3];
+        for texel in texels.chunks_exact(4) {
+            for (total, &byte) in sum.iter_mut().zip(texel) {
+                let raw = f32::from(byte) / 255.0;
+                *total += if raw <= 0.04045 { raw / 12.92 } else { ((raw + 0.055) / 1.055).powf(2.4) };
+            }
+        }
+        let count = (texels.len() / 4) as f32;
+        Some(sum.map(|v| v / count))
+    }).collect();
+    let painted = |face: &&[f32; 3]| face.iter().any(|&v| v > 0.002);
+    let any_painted = averages.iter().any(|face| painted(&face));
+    let used: Vec<_> = averages.iter().filter(|face| !any_painted || painted(face)).collect();
+    if used.is_empty() { return None; }
+    Some(std::array::from_fn(|c| used.iter().map(|face| face[c]).sum::<f32>() / used.len() as f32))
+}

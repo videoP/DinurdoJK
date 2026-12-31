@@ -1,5 +1,14 @@
 //! Weather cvars: declarative runtime and config bindings.
 use super::cvar_prelude::*;
+use crate::tornado::TornadoQuality;
+
+fn legacy_tornado(mode: i32) -> TornadoQuality {
+    match mode {
+        0 => TornadoQuality::OFF,
+        1 => TornadoQuality::default(),
+        _ => TornadoQuality::REALTIME,
+    }
+}
 
 fn rain_bead_mode(value: &str) -> Option<u8> {
     match value.trim() {
@@ -1172,18 +1181,37 @@ app_cvars! {
         implementations: []
     }
 
-    APP_R_TORNADO {
-        runtime: CvarDef::new("r_tornado", "1", "0..2", "The tornado of a map with a misc_sailing_waterspout: 0 off, 1 fast (its cloud and light are baked a few times a second and turned in between), 2 full (all worked out on every frame). A server's wind and its sound stay when off.",
-            CvarType::Int { min: 0, max: 2 }, CvarFlags::ARCHIVE, LatchScope::None,
-            |app: &App| CvarValue::Int(i32::from(app.video.tornado)),
+    APP_R_TORNADOQUALITY {
+        runtime: CvarDef::new("r_tornadoQuality", "0.4", "0..1",
+            "Tornado quality. 0 off, 0.2/0.4/0.6/0.8 bake at 2/4/8/16 Hz, 1 raymarches every frame. Server wind and sound stay active when off.",
+            CvarType::Float { min: 0.0, max: 1.0 }, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::Float(app.video.tornado_quality.value()),
             |app, value| {
-                let CvarValue::Int(value) = value else { unreachable!() };
-                app.video.tornado = value.clamp(0, 2) as u8;
+                let CvarValue::Float(value) = value else { unreachable!() };
+                app.video.tornado_quality = TornadoQuality::from_value(value);
                 app.mark_config_dirty(); app.publish_ui(); Ok(())
             }),
         config: CvarBinding { load_video: Some(|settings, _, value, _| {
-            if let Ok(v) = value.trim().parse::<u8>() { settings.tornado = v.min(2); }
-        }), archive: Some((87, |state| state.video.tornado.to_string())), ..CvarBinding::NONE },
+            if let Some(v) = value.trim().parse::<f32>().ok().filter(|v| v.is_finite()) {
+                settings.tornado_quality = TornadoQuality::from_value(v);
+            }
+        }), archive: Some((87, |state| state.video.tornado_quality.value().to_string())), ..CvarBinding::NONE },
+        implementations: []
+    }
+    APP_R_TORNADO {
+        runtime: CvarDef::new("r_tornado", "1", "0..2", "Legacy tornado mode. 0 off, 1 fast (4 Hz), 2 realtime. Use r_tornadoQuality for other bake rates.",
+            CvarType::Int { min: 0, max: 2 }, CvarFlags::NONE, LatchScope::None,
+            |app: &App| CvarValue::Int(match app.video.tornado_quality {
+                TornadoQuality::OFF => 0, TornadoQuality::REALTIME => 2, _ => 1,
+            }),
+            |app, value| {
+                let CvarValue::Int(value) = value else { unreachable!() };
+                app.video.tornado_quality = legacy_tornado(value);
+                app.mark_config_dirty(); app.publish_ui(); Ok(())
+            }),
+        config: CvarBinding { load_video: Some(|settings, _, value, _| {
+            if let Ok(v) = value.trim().parse::<u8>() { settings.tornado_quality = legacy_tornado(i32::from(v)); }
+        }), ..CvarBinding::NONE },
         implementations: []
     }
     APP_R_TORNADOWIDTH {
@@ -2101,7 +2129,7 @@ app_cvars! {
                 "r_windVisuals",
                 "",
                 "0..1",
-                "Amount of what the wind carries: airborne dust, gust wisps, flying blades of Fluid Ninja and Hybrid grass, and sand, dirt, gravel and leaves off the ground. 0 is off.",
+                "Amount of what the wind carries: flying blades of Fluid Ninja and Hybrid grass, and sand, dirt, gravel and leaves off the ground. 0 is off.",
                 CvarType::String,
                 CvarFlags::ARCHIVE,
                 LatchScope::None,
@@ -2143,18 +2171,18 @@ app_cvars! {
         ]
     }
 
-    APP_R_WEATHERWINDCUSTOM {
-        runtime: CvarDef::new("r_weatherWindCustom", "0", "0..1",
-            "Wind source: 0 the map's authored wind, 1 your own r_weatherWind.",
-            CvarType::Int { min: 0, max: 1 }, CvarFlags::ARCHIVE, LatchScope::None,
-            |app: &App| CvarValue::Int(i32::from(app.video.weather_wind_custom)),
+    APP_R_WEATHERWINDSOURCE {
+        runtime: CvarDef::new("r_weatherWindSource", "0", "0..2",
+            "Wind source: 0 automatic from the precipitation, or the map's constant wind under map weather; 2 your own r_weatherWind (1 is 0). A jaPRO map's own wind overrides both.",
+            CvarType::Int { min: 0, max: 2 }, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::Int(app.video.weather_wind_source as i32),
             |app, value| {
                 let CvarValue::Int(value) = value else { unreachable!() };
-                app.set_weather_wind_custom(value != 0); Ok(())
+                app.set_weather_wind_source(crate::ui::WindSource::from_index(value)); Ok(())
             }),
         config: CvarBinding { load_video: Some(|settings, _, value, _| {
-            if let Ok(v) = value.parse::<u8>() { settings.weather_wind_custom = v != 0; }
-        }), archive: Some((70, |state| u8::from(state.video.weather_wind_custom).to_string())), ..CvarBinding::NONE },
+            if let Ok(v) = value.parse::<i32>() { settings.weather_wind_source = crate::ui::WindSource::from_index(v); }
+        }), archive: Some((70, |state| (state.video.weather_wind_source as u8).to_string())), ..CvarBinding::NONE },
         implementations: []
     }
 
@@ -2163,7 +2191,7 @@ app_cvars! {
                 "r_weatherWind",
                 "",
                 "speed direction gust direction_variation",
-                "Your own atmospheric wind for clouds, rain, grass and ocean systems. Setting it selects custom wind (r_weatherWindCustom).",
+                "Your own atmospheric wind for clouds, rain, grass and ocean systems. Setting it selects custom wind (r_weatherWindSource 2).",
                 CvarType::String,
                 CvarFlags::ARCHIVE,
                 LatchScope::None,

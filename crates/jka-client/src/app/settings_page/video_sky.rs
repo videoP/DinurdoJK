@@ -1,4 +1,4 @@
-//! Setup > Video > Sky, natively: environment rendering mode, sky mode,
+//! Setup > Video > Sky, natively: environment rendering mode, skybox,
 //! time of day, sun, moon and atmosphere (egui `egui_sun`,
 //! `egui_native_moon`, `egui_native_atmosphere`).
 use super::video::act;
@@ -38,7 +38,6 @@ fn set_moon_axis(app: &mut App, elevation: Option<f32>, azimuth: Option<f32>) {
         if let Some(n) = elevation { s.moon_elevation = n; }
         if let Some(n) = azimuth { s.moon_azimuth = n; }
     });
-    app.enable_sky_relighting();
 }
 
 impl App {
@@ -53,7 +52,8 @@ impl App {
         self.publish_ui();
     }
 
-    /// Only explicit illumination edits on Sky opt into the saved lighting method.
+    /// Edits of the relit light itself (intensity, color, moonlight) turn relighting on: most show nothing without it.
+    /// The time and the sun and moon positions do not.
     pub(in crate::app) fn enable_sky_relighting(&mut self) {
         if !self.video.sun_override {
             self.set_relighting_mode(self.video.enabled_relighting_mode());
@@ -92,7 +92,7 @@ impl App {
         self.set_lighting_developer_visible(true);
         if visible(self) { return label; }
         self.set_lighting_developer_visible(was_visible);
-        "Sky mode"
+        "Skybox"
     }
 
     fn sky_mode_row(&self, rows: &mut Rows) {
@@ -103,14 +103,13 @@ impl App {
                 app.set_cv("r_fastsky", if k == 0 { "1" } else { "0" });
                 app.video.sky_backend = if k == 3 { 2 } else { 0 };
                 app.video.sky_fractal_override = k == 2;
-                app.reapply_relighting_sun_for_sky();
                 app.sync_post_effects();
                 app.mark_config_dirty();
                 app.publish_ui();
             }),
-            "Sky mode",
-            "Which sky is drawn behind the map. Fastsky is the flat r_fastsky colour. Vanilla draws authored BSP sky stages. Ponlai draws the cached atmosphere; Space replaces BSP sky faces with the fractal renderer. Clouds are chosen separately; relighting and shadows are preserved when the sky mode changes.",
-            "r_fastsky", &["Fastsky", "Vanilla", "Space", "Ponlai (cached)"], sky_mode);
+            "Skybox",
+            "Which sky is drawn behind the map. Fastsky is the flat r_fastsky colour. Vanilla draws authored BSP sky stages. Ponlai draws the cached atmosphere; Space replaces BSP sky faces with the fractal renderer. Only the picture: clouds are chosen separately, and relighting is the same under every skybox.",
+            "r_fastsky", &["Fastsky", "Vanilla", "Space", "Ponlai"], sky_mode);
     }
 
     fn aurora_rows(&self, rows: &mut Rows) {
@@ -155,7 +154,7 @@ impl App {
     pub(super) fn sky_rows(&self, rows: &mut Rows) -> (String, String) {
         if self.studio_graphics_native() {
             self.sky_mode_row(rows);
-            return ("Sky".to_owned(), "Sky mode applies to the whole Studio profile. Edit time of day, cloud coverage and moon phase on the Sky track.".to_owned());
+            return ("Sky".to_owned(), "Skybox applies to the whole Studio profile. Edit time of day, cloud coverage and moon phase on the Sky track.".to_owned());
         }
         let v = &self.video;
         let developer = self.lighting_developer_visible();
@@ -167,24 +166,24 @@ impl App {
         rows.note(&if changed == 0 { "All at defaults".to_owned() } else { format!("{changed} changed from default") },
             if changed == 0 { Tone::Faint } else { Tone::Warning });
 
-        rows.buttons("Save or load all environment relighting as a named look. Lamps, GI, ambient occlusion and shadows are on the Lighting page.", &[
+        rows.buttons("Save or load all environment relighting as a named look. How this sky lights the map is on the Relighting page.", &[
             (act(|app, _| app.video_section = VideoSection::EnvironmentLooks).into(), "Save / load look", false),
-            (act(|app, _| app.video_section = VideoSection::Lighting).into(), "Open lighting", false),
+            (act(|app, _| app.video_section = VideoSection::Relighting).into(), "Relighting", false),
         ]);
 
         self.lighting_developer_switch(rows);
         if !v.sun_override {
-            rows.note("The map keeps its original lighting while both sun and moon padlocks are closed. Open one, or edit the lighting here, to use the Baked or Live method selected in Lighting.", Tone::Faint);
+            rows.note("Relighting is off: the map keeps its original lighting, and the time and positions here move only the sky's sun and moon. To relight the map, set World lighting on the Relighting page to Relit.", Tone::Faint);
         }
 
         self.sun_moon_rows(rows);
         self.sky_mode_row(rows);
         self.sea_haze_row(rows);
         self.aurora_rows(rows);
-        self.sky_light_rows(rows, developer);
+        self.sky_light_rows(rows);
         let ponlai = v.sky_backend == 2 && v.fast_sky == 0 && !v.sky_fractal_override;
         let moon = v.sun_override || ponlai;
-        if ponlai {
+        if moon {
             rows.cvar_slider("Night sky brightness", "Diffuse night glow in the visible sky, water reflections and environment lighting. Stars and direct moonlight are unchanged.", "r_blueSkyNightSky", v.blue_water_environment.night_sky, 0.0, 1.0, 0.01);
             rows.set_default(Some(Value::Number(Sky::default().night_sky)));
         }
@@ -193,10 +192,10 @@ impl App {
         if moon {
             self.moon_rows(rows);
         }
-        if ponlai {
-            self.ponlai_atmosphere_rows(rows);
+        if moon {
+            self.ponlai_atmosphere_rows(rows, ponlai);
         }
-        ("Sky".to_owned(), "World relighting, sky renderer, sun and moon, and atmosphere.".to_owned())
+        ("Sky".to_owned(), "Sky renderer, sun and moon, and atmosphere.".to_owned())
     }
 
     /// Time of day and the sun and moon positions, always shown. The time slider
@@ -214,30 +213,29 @@ impl App {
         let hour = if moving { self.relight_clock_effective.unwrap_or(v.relight_time) } else { v.relight_time };
 
         rows.section("Sun and moon");
-        let preset_names: Vec<&str> = TIME_PRESETS.iter().map(|&(name, _)| name).collect();
-        let selected = TIME_PRESETS.iter()
-            .position(|&(_, preset)| time_open && !following && (hour - preset).abs() < 1.0 / 120.0)
-            .unwrap_or(usize::MAX);
+        // "Follow clock" is the button after the presets.
+        let preset_names: Vec<&str> = TIME_PRESETS.iter().map(|&(name, _)| name).chain(["Follow clock"]).collect();
+        let selected = if following { TIME_PRESETS.len() } else {
+            TIME_PRESETS.iter()
+                .position(|&(_, preset)| time_open && (hour - preset).abs() < 1.0 / 120.0)
+                .unwrap_or(usize::MAX)
+        };
         rows.choice(act(|app, value| if let Value::Index(k) = value {
                 if let Some(&(_, preset)) = TIME_PRESETS.get(k) {
                     app.set_relighting_time(preset);
-                    app.enable_sky_relighting();
+                } else if app.video.relight_match_system_time {
+                    app.unlock_sun_time();
+                } else {
+                    app.follow_sun_clock();
                 }
             }),
-            "Time presets", "Jump to a time of day. Unlock Time first.", "", &preset_names, selected);
-        rows.disable_last(!time_open);
-        rows.switch(act(|app, value| if let Value::Bool(on) = value {
-                if on { app.follow_sun_clock(); } else { app.unlock_sun_time(); }
-            }),
-            "Follow clock",
-            "Keep the time of day at your computer's clock. Live updates as the minute changes; Baked takes the time at each map load. Unlock Time first.",
-            "", following);
-        rows.set_default(Some(Value::Bool(false)));
+            "Time presets",
+            "Jump to a time of day. Follow clock: keeps the time at your computer's clock (Live updates as the minute changes, Baked takes it at each map load) until pressed again or a preset is picked. Unlock Time first.",
+            "", &preset_names, selected);
         rows.disable_last(!time_open);
 
         rows.slider(act(|app, value| if let Value::Number(n) = value {
                 app.set_relighting_time((n * 60.0).round() / 60.0);
-                app.enable_sky_relighting();
             }),
             "Time",
             "Locked, the sun and moon are the map's. Unlock for an artistic 24-hour cycle, 3 AM to the next 3 AM: sunrise 6 AM, noon 12 PM, sunset 6 PM.",
@@ -278,7 +276,6 @@ impl App {
         rows.slider(act(|app, value| if let Value::Number(n) = value {
                 app.environment_selected = u::ENV_ROW_SUN_YAW;
                 app.set_sun_yaw(n);
-                app.enable_sky_relighting();
             }),
             "Sun yaw / azimuth", "Sun compass direction. q3map sun azimuth: 0° east, 90° north.",
             "", yaw, 0.0, 360.0, 0.1);
@@ -286,7 +283,6 @@ impl App {
         rows.slider(act(|app, value| if let Value::Number(n) = value {
                 app.environment_selected = u::ENV_ROW_SUN_PITCH;
                 app.set_sun_pitch(n);
-                app.enable_sky_relighting();
             }),
             "Sun pitch / elevation", "Sun height, -90° to +90°. Negative values are below the horizon.",
             "", pitch, -90.0, 90.0, 0.1);
@@ -320,7 +316,7 @@ impl App {
         let authored = self.map_sun_editor_values().map(|(_, _, _, rgb)| rgb);
         let shown = match v.relight_sun_color_mode {
             1 => authored.unwrap_or(v.sun_color),
-            0 if v.sky_backend == 0 => authored.unwrap_or(v.sun_color),
+            0 if v.sky_backend == 0 && !v.sun_override => authored.unwrap_or(v.sun_color),
             _ => v.sun_color,
         };
         rows.color(act(|app, value| if let Value::Color(color) = value {
@@ -330,8 +326,8 @@ impl App {
             }),
             "Sun color", "Sun chromaticity, normalized like q3map_sun. Follows the map or time of day until edited; reset to follow it again.",
             "", shown, &[]);
-        if v.relight_sun_color_mode == 0 && v.sky_backend != 0 {
-            rows.append_help("Automatic: world lighting follows the sky's own solar hue; this color tints the visible sun.");
+        if v.relight_sun_color_mode == 0 && (v.sky_backend != 0 || v.sun_override) {
+            rows.append_help("Automatic: world lighting follows the atmosphere's solar hue at this hour; this color tints it.");
         }
         rows.reset_by(&crate::ui::color_picker::hex(d.sun_color),
             super::video::VideoId::Reset(crate::app::egui_theme::Reset::Environment(u::ENV_ROW_SUN_COLOR)));
@@ -378,23 +374,27 @@ impl App {
         }
     }
 
-    fn ponlai_atmosphere_rows(&self, rows: &mut Rows) {
+    /// `drawn`: Ponlai's sky is the skybox. Else only what lights the relit map shows.
+    fn ponlai_atmosphere_rows(&self, rows: &mut Rows, drawn: bool) {
         let s = &self.video.blue_water_environment;
         let e = Sky::default();
         rows.section("Atmosphere");
-        rows.color(act(|app, value| if let Value::Color(rgb) = value {
-                app.edit_sky_environment(|s| s.ponlai_night_tint = rgb);
-            }), "Night color grade", "Display white balance for the Ponlai night sky and clouds. White is neutral; black is treated as neutral. Brightness is separate.",
-            "r_ponlaiNightTint", s.ponlai_night_tint, &[e.ponlai_night_tint, [1.0; 3]]);
-        rows.set_default(Some(Value::Color(e.ponlai_night_tint)));
-        rows.cvar_slider("Night color grade strength", "0% removes the night-specific white balance; 100% uses the selected color. No cloud or atmosphere recapture.",
-            "r_ponlaiNightTintStrength", s.ponlai_night_tint_strength, 0.0, 1.0, 0.01);
-        rows.set_default(Some(Value::Number(e.ponlai_night_tint_strength)));
-        rows.display_last(&format!("{:.0}%", s.ponlai_night_tint_strength * 100.0));
-        rows.cvar_slider("Map grade", "Ponlai's display grade in the light on the map, models and players, so they match the sky and the ocean. Fades out indoors. 0% is off, 100% matches the sky.",
+        if drawn {
+            rows.color(act(|app, value| if let Value::Color(rgb) = value {
+                    app.edit_sky_environment(|s| s.ponlai_night_tint = rgb);
+                }), "Night color grade", "Display white balance for the Ponlai night sky and clouds. White is neutral; black is treated as neutral. Brightness is separate.",
+                "r_ponlaiNightTint", s.ponlai_night_tint, &[e.ponlai_night_tint, [1.0; 3]]);
+            rows.set_default(Some(Value::Color(e.ponlai_night_tint)));
+            rows.cvar_slider("Night color grade strength", "0% removes the night-specific white balance; 100% uses the selected color. No cloud or atmosphere recapture.",
+                "r_ponlaiNightTintStrength", s.ponlai_night_tint_strength, 0.0, 1.0, 0.01);
+            rows.set_default(Some(Value::Number(e.ponlai_night_tint_strength)));
+            rows.display_last(&format!("{:.0}%", s.ponlai_night_tint_strength * 100.0));
+        }
+        rows.cvar_slider("Map grade", "Ponlai's display grade in the light on the map, models and players, so they match the Ponlai sky and the ocean. Fades out indoors. 0% is off, 100% matches the sky.",
             "r_ponlaiMapGrade", s.ponlai_map_grade, 0.0, 1.0, 0.01);
         rows.set_default(Some(Value::Number(e.ponlai_map_grade)));
         rows.display_last(&format!("{:.0}%", s.ponlai_map_grade * 100.0));
+        if !drawn { return; }
         rows.cvar_slider("Sunset distortion", "How strongly the air near the horizon distorts a low sun: flattened, with shimmering stepped edges and a mirrored foot. Grows as the sun sets.",
             "r_ponlaiSunMirage", s.ponlai_sun_mirage, 0.0, 2.0, 0.05);
         rows.set_default(Some(Value::Number(e.ponlai_sun_mirage)));

@@ -1081,6 +1081,7 @@ impl Renderer {
         // Snow and sand weather clouds: smoke sprites and ground fog.
         let ninja_snow_active = self.prepare_snow_weather(
             !collision_world_only && !competitive_no_world, camera.position, player_position,
+            render_ocean && self.camera_water_surface > crate::renderer::NO_WATER_SURFACE,
         );
         let ninja_snow_berms_active = self.prepare_ninja_snow_berms(
             !collision_world_only && !competitive_no_world,
@@ -1314,7 +1315,7 @@ impl Renderer {
         let tw_map_fog = self.weather.fog.legacy_effective() || self.weather.fog.has_global_fog()
             || self.weather.fog.local_fog_count() != 0;
         let tidewater_ocean = self.ocean_enabled && self.ocean_settings.backend == 4;
-        let sea_haze = self.sea_haze_wanted() && !tw_map_fog && self.sky_backend != 2
+        let sea_haze = self.ocean_settings.sea_haze && !tw_map_fog && self.sky_backend != 2
             && self.thermal_vision == 0 && !collision_world_only && !competitive_no_world;
         // The Tidewater ocean's frame, or the lake or stock water nearest the camera, for a camera above it.
         let hazy_water = if sea_haze && !tidewater_ocean && self.camera_water_surface <= crate::renderer::NO_WATER_SURFACE
@@ -1413,6 +1414,7 @@ impl Renderer {
                         if !self.ocean_extension_active(slot) {
                             continue;
                         }
+                        let region = self.ocean_sky_region(*region);
                         let [min_x, min_z, max_x, max_z] = region.bounds;
                         let mut corner_bits = 0u32;
                         for c in 0..4 {
@@ -1585,9 +1587,6 @@ impl Renderer {
             self.weather
                 .atmosphere
                 .prepare_frame(&self.queue, frame_time, self.weather_wind);
-        }
-        if self.weather.wind_visuals.active() {
-            self.prepare_wind_visuals_frame(frame_time);
         }
         self.prepare_ground_debris_frame(camera, frame_time);
         if update_weather_surface {
@@ -1860,7 +1859,9 @@ impl Renderer {
         self.dynamic_model_renderer.install_celestial_shadows(&self.device,
             &self.shadow_resources._array_view, &self.shadow_resources.bevy_sampler,
             &self.shadow_resources.receiver_buffer);
+        self.sync_detected_entity_sun();
         self.sync_entity_lightgrid_relight();
+        self.sync_model_light();
         self.dynamic_model_renderer.entity_sun_relight = self.entity_sun_relight();
         self.dynamic_model_renderer.classic_light_linear = self.sun_override && !self.jk2_legacy_color;
         self.sync_entity_map_grade();
@@ -1868,8 +1869,8 @@ impl Renderer {
         self.dynamic_model_renderer.set_weather_light(&self.queue, weather_light);
         self.sync_water_caustics();
         self.sync_seabed();
-        let model_sky_enabled = self.sun_override && self.relight_environment().is_some()
-            && self.sky_world_lighting_strength > 0.0;
+        let model_sky_enabled = self.sun_override
+            && (self.sky_world_lighting_strength <= 0.0 || self.relight_environment().is_some());
         self.dynamic_model_renderer.retire_sky_world(&self.queue, model_sky_enabled);
         let ray_traced_shadows = self.hardware_rt_active();
         // Mirrors the draw_phase calls below: the RT receivers (which add these
@@ -2334,7 +2335,7 @@ impl Renderer {
         // query, so the resolve after the last render pass knows to run.
         let mut ocean_query_encoded = false;
         let mut sky_query_encoded = false;
-        let mut ocean_sun = self.active_sun();
+        let mut ocean_sun = self.ground_sun();
         self.ponlai_solar_tint(&mut ocean_sun);
         // Only these small values must survive the mutable live-river call.
         // Borrow geometry and masks in each consumer's scope instead.
@@ -2363,14 +2364,14 @@ impl Renderer {
             if let Some(world) = self.world.as_ref() {
                 for (slot, (selected, region)) in sky_regions.iter_mut()
                     .zip(&world.ocean_sky_regions).enumerate() {
-                    if self.ocean_extension_active(slot) { *selected = *region; }
+                    if self.ocean_extension_active(slot) { *selected = region.map(|region| self.ocean_sky_region(region)); }
                 }
             }
         }
         let sunless = self.map_sunless();
         if let Some(ocean) = &mut self.ocean {
             if let Some(world) = self.world.as_ref() {
-                ocean.set_sky_extension(self.ocean_sky_extend, self.ocean_sky_infinite, &sky_regions);
+                ocean.set_sky_extension(self.ocean_sky_extend, self.ocean_sky_infinite, self.ocean_sky_fill, &sky_regions);
                 ocean.set_masks(&self.queue, &world.ocean_masks);
                 ocean.set_environment(
                     &self.queue,
@@ -2716,10 +2717,10 @@ impl Renderer {
         let fog_reads_water_copy = optical_volumes.is_some() && native_capture_needed
             && !plan.legacy_fog_prepass && self.weather.fog.legacy_global_fog_active()
             && self.ocean.as_ref().is_some_and(|gpu| gpu.opaque_scene_depth().is_some());
-        // r_tidewaterFrozen: from above, the slush hides everything under the surface (the water
+        // r_waterFrozen: from above, the slush hides everything under the surface (the water
         // shader paints the cover over all of it), so the fish and the reef stop until the eye goes
         // under (`camera_water_surface`, refreshed above whenever the ocean renders).
-        let hidden_under_ice = self.ocean_enabled && self.ocean_settings.backend == 4
+        let hidden_under_ice = self.ocean_enabled && matches!(self.ocean_settings.backend, 3 | 4)
             && self.ocean_settings.tidewater.frozen > 0.0
             && self.camera_water_surface <= crate::renderer::NO_WATER_SURFACE;
         let fish_visible = self.ocean_settings.marine_fish > 0.0 && !hidden_under_ice
@@ -2883,7 +2884,7 @@ impl Renderer {
         // Only a host-supplied frozen request creates this controller.
         let ponlai_target = crate::renderer::environment::ponlai::bsp_display::Target {
             format: flare_scene_format, samples: self.msaa_samples,
-            clouds_only: self.sky_backend != 2 || self.sky_fractal_override,
+            clouds_only: !self.ponlai_sky_selected(),
             // The dome applies Ponlai's grade to its own pixels, on a float scene too unless a tone curve (r_tonemap, HDR output) follows: ungraded radiance would only
             // clip there, and the setting sun, which has no blue left, came out darker than its sky.
             sdr: !self.hdr_enabled || (self.hdr_output.is_none() && !self.tone_mapping_enabled),
@@ -2893,24 +2894,27 @@ impl Renderer {
                 self.blue_water_environment.ponlai_night_grade());
         }
         // While the time of day changes the live Ponlai sky draws this camera (live.rs).
-        if !preparation_only && ponlai_requested && !ponlai_target.clouds_only {
+        // Under another skybox it only lights the map.
+        if !preparation_only && ponlai_requested {
             self.tick_ponlai_live(camera, render_width, render_height);
         }
         // Never suppress the selected sky while waiting for a capture or a
         // compatible display pipeline. A cloud overlay never owns the sky.
-        let ponlai_ready = ponlai_requested && self.ponlai_cached_sky.as_ref()
+        let ponlai_ready = self.ponlai_display_requested() && self.ponlai_cube_shows_sky() && self.ponlai_cached_sky.as_ref()
             .is_some_and(|sky| sky.ready(ponlai_target));
         let ponlai_sky_visible = ponlai_ready && !ponlai_target.clouds_only;
         let ponlai_overlay = ponlai_ready && ponlai_target.clouds_only;
         if ponlai_ready {
+            // Under the horizon: the skybox's painted ground, lit like the map's level ground.
+            let ground = self.world.as_ref().and_then(|world| world.sky_ground).map(|albedo| self.ponlai_ground(albedo));
             if let Some(sky) = self.ponlai_cached_sky.as_ref() {
                 let mirage = crate::renderer::environment::ponlai::bsp_display::Mirage {
                     strength: self.blue_water_environment.ponlai_sun_mirage, time: frame_time,
                     open_sea: render_ocean && self.ocean_sky_extend && self.ocean_extension_mask != 0,
                 };
-                sky.update_camera(&self.queue, view_proj, [render_width, render_height], false, mirage);
+                sky.update_camera(&self.queue, view_proj, [render_width, render_height], false, mirage, ground);
                 if let Some((_, matrix)) = sky_portal_view {
-                    sky.update_camera(&self.queue, matrix, [render_width, render_height], true, mirage);
+                    sky.update_camera(&self.queue, matrix, [render_width, render_height], true, mirage, ground);
                 }
             }
         }
@@ -3110,6 +3114,8 @@ impl Renderer {
             );
             let effective_area_mask = effective_area_mask(world, self.pvs_mode, area_mask);
             if optical_volumes.is_some() {
+                let ponlai_sky = self.ponlai_sky_selected();
+                let surface_haze = ponlai_sky && self.ocean_settings.sea_haze;
                 if let Some(ocean) = self.ocean.as_mut().filter(|gpu| gpu.backend() != 0) {
                     // The sky grades itself: the water grades its own light with it. That light is the relight
                     // atlas and key, already at the sky's exposure (ponlai_relight.rs).
@@ -3118,8 +3124,8 @@ impl Renderer {
                     ocean.set_water_grade(&self.queue, &self.ponlai_grade_lut_view, water_grade);
                     ocean.prepare_shorebreak_source(&mut self.pipeline_jobs, &self.device, self.upstream_shore_source.as_ref());
                     ocean.prepare_tidewater_water_variants(&mut self.pipeline_jobs, &self.device);
-                    ocean.tidewater_sky_lift = if self.sky_backend == 2 { self.ponlai_relight.water_sky_lift() } else { 1.0 };
-                    ocean.tidewater_haze = if self.sky_backend == 2 && self.ocean_settings.tidewater.ponlai_haze {
+                    ocean.tidewater_sky_lift = if ponlai_sky { self.ponlai_relight.water_sky_lift() } else { 1.0 };
+                    ocean.tidewater_haze = if surface_haze {
                         self.ponlai_relight.sea_haze().map(|(view, params)| (view.clone(), *params))
                     } else { None };
                     // Share the *exact* PVS tile admission with the water's
@@ -6017,9 +6023,6 @@ impl Renderer {
                 self.gpu_profiler
                     .write_render_pass_timestamp(&mut pass, GpuPass::SnowDraw, true);
             }
-            self.weather
-                .wind_visuals
-                .render(&mut pass, &self.camera_bind_group);
             self.weather.ground_debris.render(&mut pass, &self.camera_bind_group);
 
             // Water spray and the underwater view need their own captures,

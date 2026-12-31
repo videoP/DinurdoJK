@@ -127,7 +127,7 @@ float4 metal_rough_shade(VertexOut input, MetalRough surface, float alpha) {
             + draw.classic_sun_directed.xyz * direct / 255.0 * max(dot(n, draw.classic_sun_direction.xyz), 0.0);
         color *= legacy_effect_decode(min(light, float3(1.0))) / max(light, float3(1.0e-4));
     }
-    return float4(color * model_brightness() * sky_world_model_gain(n, input.world_position)
+    return float4(color * model_brightness()
         + diffuse * surface.occlusion * model_brightness() * model_indirect_probe_light(input.world_position, n), alpha);
 }
 
@@ -245,7 +245,7 @@ float4 source_material_color(VertexOut input, float4 tex) {
 
     let lighting = clamp(sum.diffuse, float3(0.0), float3(1.0));
     let albedo = tex.rgb * model_brightness() * input.color.rgb;
-    return float4((albedo * lighting + specular) * sky_world_model_gain(n, input.world_position) + albedo * model_indirect_probe_light(input.world_position, n), tex.a * input.color.a);
+    return float4(albedo * lighting + specular + albedo * model_indirect_probe_light(input.world_position, n), tex.a * input.color.a);
 }
 
 float4 shaded_color(VertexOut input, float4 tex) {

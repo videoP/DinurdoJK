@@ -98,8 +98,7 @@ float3 gore_lighting(VertexOut input, SkinGoreMaterial material, float3 n) {
     let grazing_sq = grazing * grazing;
     let env_fresnel = lerp(material.reflectance, float3(material.grazing), grazing_sq * grazing_sq);
     let env_specular = environment * env_fresnel / (1.0 + material.roughness * material.roughness);
-    let sky_gain = select(bool3(studio), float3(1.0), sky_world_model_gain(n, p));
-    return (ambient * material.diffuse + direct) * sky_gain + env_specular + material.diffuse * model_indirect_probe_light(p, n);
+    return ambient * material.diffuse + direct + env_specular + material.diffuse * model_indirect_probe_light(p, n);
 }
 
 [shader("fragment")]

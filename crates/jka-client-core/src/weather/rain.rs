@@ -84,7 +84,8 @@ pub fn build_weather_occlusion_cpu(source: &WeatherOcclusionSource) -> Option<We
     let heat = super::field::build_heat(source, &snow_ground);
     let glow = source.glow.iter().map(|&[x, y, z]| Vec3::new(x, z, -y)).collect();
     let field = super::cpu_field::CpuField::with_detail(info, surface_field, cover_detail, spread, heat)
-        .with_snow_ground(snow_ground, glow);
+        .with_snow_ground(snow_ground, glow)
+        .with_water(&source.water_volumes);
     let rain_surface = field.bake_rain_surface();
     Some(WeatherOcclusionBuildResult {
         info,

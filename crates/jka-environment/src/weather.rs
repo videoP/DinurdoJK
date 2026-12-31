@@ -8,7 +8,6 @@ pub mod rain;
 pub mod rain_beads;
 pub mod rain_glass;
 pub mod snow;
-pub mod wind_visuals;
 
 pub use atmosphere::AtmosphereSystem;
 pub use fog::{FogSystem, FroxelUniform, FROXEL_X, FROXEL_Y, FROXEL_Z};
@@ -31,7 +30,6 @@ pub fn full_brightness(color: [f32; 3]) -> [f32; 3] {
     if peak > 1e-4 { color.map(|c| c.max(0.0) / peak) } else { [1.0; 3] }
 }
 pub use cpu_field::CpuField;
-pub use wind_visuals::WindVisualSystem;
 pub use ground_debris::{GroundDebrisFrame, GroundDebrisSystem};
 
 pub struct WeatherSystem {
@@ -39,7 +37,6 @@ pub struct WeatherSystem {
     pub snow: SnowSystem,
     pub atmosphere: AtmosphereSystem,
     pub fog: FogSystem,
-    pub wind_visuals: WindVisualSystem,
     pub ground_debris: GroundDebrisSystem,
 }
 
@@ -52,7 +49,7 @@ impl WeatherSystem {
         sample_count: u32,
         wind_noise_texture: &wgpu::Texture,
     ) -> Self {
-        let ((rain, snow, wind_visuals, ground_debris), (atmosphere, fog)) = crate::renderer::both(|| {
+        let ((rain, snow, ground_debris), (atmosphere, fog)) = crate::renderer::both(|| {
             let rain = RainSystem::new(
                 device,
                 queue,
@@ -72,15 +69,6 @@ impl WeatherSystem {
                 &rain.gpu.wind_noise_view,
                 &rain.gpu.wind_noise_sampler,
             );
-            let wind_visuals = WindVisualSystem::new(
-                device,
-                camera_layout,
-                surface_format,
-                sample_count,
-                rain.collision_view(),
-                &rain.gpu.wind_noise_view,
-                &rain.gpu.wind_noise_sampler,
-            );
             let ground_debris = GroundDebrisSystem::new(
                 device,
                 camera_layout,
@@ -90,11 +78,11 @@ impl WeatherSystem {
                 &rain.gpu.wind_noise_view,
                 &rain.gpu.wind_noise_sampler,
             );
-            (rain, snow, wind_visuals, ground_debris)
+            (rain, snow, ground_debris)
         }, || (
             AtmosphereSystem::new(device, camera_layout, surface_format, sample_count),
             FogSystem::new(device),
         ));
-        Self { rain, snow, atmosphere, fog, wind_visuals, ground_debris }
+        Self { rain, snow, atmosphere, fog, ground_debris }
     }
 }

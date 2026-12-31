@@ -28,8 +28,8 @@ fn refresh_from(now:f64)->Refresh{let mut r=Refresh::default();r.start(now);r.pu
 struct Wanted {request:Request,sun:FrozenSun,animated:bool}
 struct Build {generation:Generation,sun:FrozenSun}
 
-/// Drift aloft (m) up to which a settled capture keeps the clouds' starting place, which its disk
-/// cache entry holds: the display slides it to where the clouds are now. Farther, it is generated there.
+/// Drift aloft (m) up to which a settled capture, whose disk cache entry holds the clouds' starting
+/// place, is slid to where the clouds are now. Farther, they start over from that place.
 const CACHED_DRIFT:f64=500.;
 /// Degrees the sun turns before a live sky's clouds are captured again, and before that is hurried.
 const LIVE_TURN:f64=0.25;
@@ -47,6 +47,8 @@ pub struct Host {
     display_failure:Option<Target>,
     cube:Option<(Cube,Arc<FrozenLook>)>,displayed:Option<(CaptureKey,Target)>,displayed_look:Option<(CaptureKey,Arc<FrozenLook>)>,
     motion:MotionClock,refresh:Refresh,motion_budget:u32,motion_seconds:f64,
+    /// The drift and seconds of `motion` at which the clouds stood at their starting place.
+    start:([f64;2],f64),
     /// The captures' and fades' own clock: it runs on under a live sky while the clouds stand still.
     cadence:MotionClock,
     /// The clock moves (live.rs draws the sky), and the seconds the wind alone spreads a capture over.
@@ -54,17 +56,23 @@ pub struct Host {
     /// No sky pixel is on screen: the clouds stand still and a motion capture waits, so they go on
     /// from where they were. Captures for changed settings light the map too and never wait.
     unseen:bool,
+    /// The wanted capture could not be generated.
+    failed:bool,
 }
 impl Host {
-    pub fn new(root:PathBuf)->Self{Self{owner:Owner::new(root),wanted:None,pending:None,prepared:None,build:None,native_job:None,display_job:None,display_failure:None,cube:None,displayed:None,displayed_look:None,motion:MotionClock::default(),refresh:Refresh::default(),motion_budget:32768,motion_seconds:8.,cadence:MotionClock::default(),live:false,wind_seconds:8.,unseen:false}}
+    pub fn new(root:PathBuf)->Self{Self{owner:Owner::new(root),wanted:None,pending:None,prepared:None,build:None,native_job:None,display_job:None,display_failure:None,cube:None,displayed:None,displayed_look:None,motion:MotionClock::default(),start:([0.;2],0.),refresh:Refresh::default(),motion_budget:32768,motion_seconds:8.,cadence:MotionClock::default(),live:false,wind_seconds:8.,unseen:false,failed:false}}
+    /// No sky was ever shown, and none will be for these settings.
+    pub fn failed(&self)->bool{self.displayed.is_none()&&(self.failed||self.display_failure.is_some())}
     pub fn set_unseen(&mut self,unseen:bool){
         if self.unseen!=unseen{rverbose!(2,"[PONLAI] cloud motion {}",if unseen{"held: no sky on screen"}else{"resumed"});}
         self.unseen=unseen;
     }
     pub fn desire(&mut self,mut request:Request,sun:FrozenSun)->Result<(),String>{
         if !sun.ready || sun.size.contains(&0) || !sun.coordinate.is_finite() || !sun.to_previous.is_finite() || !(0. ..=1.).contains(&sun.weight){return Err("Ponlai requires valid frozen map shadow inputs".into());}
-        let [x,z]=super::sky_track::FrameState::cloud_wind_offset(self.motion.displacement);
-        if request.look.has_clouds&&x.hypot(z)>CACHED_DRIFT{self.place_clouds(&mut request)?;}
+        let [x,z]=super::sky_track::FrameState::cloud_wind_offset(self.drift().0);
+        let far=request.look.has_clouds&&x.hypot(z)>CACHED_DRIFT;
+        // After a live sky the clouds go on from where it drew them.
+        if far&&self.live{self.place_clouds(&mut request)?;}
         request.settle_cycles=super::cloud_schedule::SETTLE_CYCLES;
         super::request_identity::seal(&mut request,&sun)?;
         // The display-only look can change without changing the raw capture key.
@@ -74,16 +82,26 @@ impl Host {
             if let Some(w)=self.wanted.as_mut(){w.request.look=request.look;}
             return Ok(());
         }
+        // Placed by the drift, a capture could never be found on disk again: going back to an earlier
+        // weather would generate it anew each time. A cube still resident keeps its own start.
+        if request.cached{
+            if let Some((cube,_))=self.cube.as_ref().filter(|(cube,_)|cube.key==request.key){self.start.0=cube.wind_origin;}
+            else if far{self.start=(self.motion.displacement,self.motion.seconds);}
+        }
         if request.cached{self.owner.desire(Some(request.key.clone()));}else{self.owner.desire_uncached(request.key.clone());}
+        self.failed=false;
         self.wanted=Some(Wanted{request,sun,animated:false});Ok(())
     }
+    /// How far, and for how long, the wind has carried the clouds from their starting place.
+    fn drift(&self)->([f64;2],f64){let (now,from)=(self.motion.displacement,self.start.0);([now[0]-from[0],now[1]-from[1]],self.motion.seconds-self.start.1)}
     /// Put a request's clouds where the wind has carried them by now. Such a capture is not saved:
     /// its place in the drift does not come back.
     pub fn place_clouds(&self,request:&mut Request)->Result<(),String>{
         let axis:[f64;2]=request.state.get("clouds.windAxis").ok_or("missing cached cloud wind axis")?.try_into().map_err(|_|"invalid cached cloud wind axis")?;
-        request.state.follow_cached_clouds(self.motion.seconds,axis,self.motion.displacement,request.cloud_shadow.origin,6)?;
-        request.cloud_shadow.wind_displacement=self.motion.displacement;
-        request.cloud_shadow.gust_time=self.motion.seconds.rem_euclid(100.);
+        let (displacement,seconds)=self.drift();
+        request.state.follow_cached_clouds(seconds,axis,displacement,request.cloud_shadow.origin,6)?;
+        request.cloud_shadow.wind_displacement=displacement;
+        request.cloud_shadow.gust_time=seconds.rem_euclid(100.);
         request.cached=false;Ok(())
     }
     /// Every frame a sky is shown: the wind carries its clouds on, also while a changed setting's
@@ -124,7 +142,7 @@ impl Host {
         if self.unseen||self.motion_budget==0||self.busy()||display.key()!=Some(&w.request.key){return None;}
         let cos:f64=w.request.look.sun_dir.iter().zip(sun_dir).map(|(a,b)|a*b).sum();
         let turned=cos.clamp(-1.,1.).acos().to_degrees();
-        let drifted=self.motion.displacement!=w.request.cloud_shadow.wind_displacement&&self.refresh.due(self.cadence.seconds);
+        let drifted=self.drift().0!=w.request.cloud_shadow.wind_displacement&&self.refresh.due(self.cadence.seconds);
         if turned>LIVE_FAST{Some(CAPTURE_SECONDS)}else if turned>LIVE_TURN||drifted{Some(self.wind_seconds.min(8.))}else{None}
     }
     /// Capture `request` (the clock's present light) in the background, to fade in over the shown clouds.
@@ -155,7 +173,7 @@ impl Host {
             // is the layer's underside: in Fair captures (4000..9200 m) 80% of the opacity stood within
             // 50..860 m of the base, half of it under 290 m.
             let scalar=|name:&str|w.request.state.get(name).and_then(|v|v.first()).copied().unwrap_or(0.);
-            cube.wind_origin=w.request.cloud_shadow.wind_displacement;
+            let placed=w.request.cloud_shadow.wind_displacement;cube.wind_origin=[self.start.0[0]+placed[0],self.start.0[1]+placed[1]];
             cube.cloud_height=(scalar("clouds.shellBottom")+CLOUD_SHELL*scalar("clouds.shellThickness")-scalar("clouds.camY")).max(1.) as f32;
             self.cube=Some((cube,w.request.look.clone()));
         }}
@@ -185,7 +203,7 @@ impl Host {
         if self.display_job.is_some(){return Some(("Preparing display pipeline",0,0));}
         None
     }
-    fn fail(&mut self,key:&CaptureKey,e:String){self.owner.generation_failed(key,e);}
+    fn fail(&mut self,key:&CaptureKey,e:String){if self.owner.desired()==Some(key){self.failed=true;}self.owner.generation_failed(key,e);}
     fn reconcile(&mut self,jobs:&mut PipelineJobManager){
         let desired=self.owner.desired();
         if self.build.as_ref().is_some_and(|b|Some(b.generation.key())!=desired){let b=self.build.take().unwrap();self.prepared=Some(b.generation.abandon());}
@@ -237,7 +255,7 @@ impl Host {
     }
     fn present(&mut self,device:&wgpu::Device,queue:&wgpu::Queue,jobs:&mut PipelineJobManager,target:Target,display:&mut Option<Display>,night_tint:[f32;4]){
         let Some(w)=self.wanted.as_ref() else{if let Some((_,key))=self.display_job.take(){jobs.cancel_slot(key.family,key.slot);}return;};
-        if !target.supported(){if let Some((_,key))=self.display_job.take(){jobs.cancel_slot(key.family,key.slot);}return;}
+        if !target.supported(){self.display_failure=Some(target);if let Some((_,key))=self.display_job.take(){jobs.cancel_slot(key.family,key.slot);}return;}
         let Some((cube,look))=self.cube.as_ref() else{return;};
         if self.display_failure==Some(target){return;}
         if self.displayed.as_ref().is_some_and(|(key,t)|key==&cube.key&&*t==target) && display.is_some() && self.displayed_look.as_ref().is_some_and(|(_,old)|Arc::ptr_eq(old,look)){

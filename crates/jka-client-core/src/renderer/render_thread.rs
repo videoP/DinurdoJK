@@ -553,6 +553,7 @@ fn menu_trace_command_name(command: &RenderCommand) -> &'static str {
         RenderCommand::SetSsrDebug(..) => "SetSsrDebug",
         RenderCommand::SetOceanEnabled(..) => "SetOceanEnabled",
         RenderCommand::SetOceanSkyExtend(..) => "SetOceanSkyExtend",
+        RenderCommand::SetOceanSkyFill(..) => "SetOceanSkyFill",
         RenderCommand::SetOceanSettings(..) => "SetOceanSettings",
         RenderCommand::SetSailingSea(..) => "SetSailingSea",
         RenderCommand::RiverMaterial(..) => "RiverMaterial",
@@ -1132,7 +1133,6 @@ pub(in crate::renderer) fn apply_scene_settings(renderer: &mut Renderer, video: 
         blue_water_environment: effective_lighting.blue_water_environment,
         ponlai_clouds: video.ponlai_clouds,
         weather_wind: video.startup_weather_wind(),
-        wind_visuals: video.wind_visuals,
         wind_debris: video.wind_visuals,
         rain: video.rain,
         rain_intensity: video.rain_intensity,
@@ -2259,6 +2259,9 @@ pub(in crate::renderer) fn render_thread_main(
                     }
                     Ok(RenderCommand::SetOceanSkyExtend(enabled)) => {
                         renderer.set_ocean_sky_extend(enabled)
+                    }
+                    Ok(RenderCommand::SetOceanSkyFill(everywhere)) => {
+                        renderer.set_ocean_sky_fill(everywhere)
                     }
                     Ok(RenderCommand::SetOceanSettings(settings)) => {
                         renderer.set_ocean_settings(settings)

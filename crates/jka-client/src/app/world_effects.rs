@@ -1,9 +1,9 @@
 //! Renderer world-effect compatibility glue.
 
 use crate::{
-    app::App,
+    app::{App, RenderCommand},
     ocean::{authoring::{parse_weather_wind, CS_WEATHER}, AtmosphericWind},
-    ui::{RainIntensity, VideoSettings},
+    ui::{RainIntensity, WindSource},
     world_effects::{ApplyResult, WeatherType},
 };
 
@@ -74,49 +74,68 @@ impl App {
         self.world_effects.weather_type()
     }
 
-    /// What overrides the map's particle weather: the player's Weather type, else
-    /// the rain of the Rain and Storm conditions.
-    fn weather_override(&self) -> Option<WeatherType> {
-        self.video.weather_type.or_else(|| self.condition_weather())
-    }
-
     fn apply_weather_override(&mut self) {
-        self.applied_weather_override = self.weather_override();
+        self.applied_weather_override = self.video.weather_type;
         self.world_effects.force_weather(self.applied_weather_override);
     }
 
-    /// Per frame: conditions change from the menu, cvars, sky mode and cloud model.
+    /// Per frame: the Precipitation choice reaches the world effects, then Automatic
+    /// clouds and wind follow whatever weather that leaves on screen.
     pub(in crate::app) fn sync_weather_override(&mut self) {
-        if self.weather_override() == self.applied_weather_override { return; }
-        self.apply_weather_override();
+        let overridden = self.video.weather_type != self.applied_weather_override;
+        if overridden { self.apply_weather_override(); }
+        let weather = self.effective_weather_type();
+        let clouds = self.video.follow_weather(weather);
+        // Every wind source: the choice, the weather on screen and a map's own wind.
+        if self.applied_wind != Some(self.effective_weather_wind()) {
+            self.push_weather_wind();
+            self.publish_ui();
+        }
+        // Snow starting or stopping freezes or thaws the water.
+        let frozen = self.effective_frozen();
+        if self.applied_frozen != frozen {
+            self.applied_frozen = frozen;
+            self.render_command(RenderCommand::SetOceanSettings(self.effective_ocean_settings()));
+            self.publish_ui();
+        }
+        if !overridden && !clouds { return; }
         self.sync_post_effects();
         self.publish_ui();
     }
 
-    /// The wind every weather, water and foliage consumer uses: the player's own
-    /// when Wind is Custom, else the map's, else the default.
+    /// The wind every weather, water and foliage consumer uses: the map's, else `r_weatherWindSource`'s.
     pub(in crate::app) fn effective_weather_wind(&self) -> AtmosphericWind {
-        if self.video.weather_wind_custom {
-            return self.video.weather_wind.sanitize();
+        if let Some(wind) = self.map_weather_wind() { return wind; }
+        match self.video.weather_wind_source {
+            // The map's constant wind (fx_wind, fx_snow) belongs to its own weather: a chosen
+            // Weather type brings that weather's wind instead.
+            WindSource::Automatic => self.video.weather_type.is_none()
+                .then(|| self.world_effects.wind_override()).flatten()
+                .map(AtmosphericWind::sanitize)
+                .unwrap_or_else(|| self.effective_weather_type().automatic_wind()),
+            WindSource::Custom => self.video.weather_wind.sanitize(),
         }
-        self.world_effects
-            .wind_override()
-            .or_else(|| self.map_weather_wind())
-            .unwrap_or(VideoSettings::DEFAULT_WEATHER_WIND)
+    }
+
+    /// r_waterFrozen as drawn: only the lakes and Tidewater freeze, and padlocked they do in snow.
+    pub(in crate::app) fn effective_frozen(&self) -> f32 {
+        if !self.video.ocean || !matches!(self.video.ocean_settings.backend, 3 | 4) { return 0.0; }
+        self.video.ocean_settings.tidewater.frozen_under(self.world_effects.snow_override().is_some())
     }
 
     /// The Tidewater sea on screen, for its audio (`TidewaterSettings::open_sea_winds`).
     pub(in crate::app) fn open_sea_winds(&self) -> Option<[f32; 2]> {
         (self.video.ocean && self.applied_ocean && self.video.ocean_settings.backend == 4)
             .then(|| {
-                let ocean = &self.video.ocean_settings;
-                ocean.tidewater.open_sea_winds(ocean, self.effective_weather_wind())
+                let mut ocean = self.video.ocean_settings;
+                ocean.tidewater.frozen = self.effective_frozen();
+                ocean.tidewater.open_sea_winds(&ocean, self.effective_weather_wind())
             })
     }
 
     /// jaPRO `misc_dynamic_weather`: the server's `CS_WEATHER`, else the wind the
     /// map's own ocean markers carry.
-    fn map_weather_wind(&self) -> Option<AtmosphericWind> {
+    pub(in crate::app) fn map_weather_wind(&self) -> Option<AtmosphericWind> {
         self.game_session
             .as_ref()
             .and_then(|session| session.client_game.configstring(CS_WEATHER))

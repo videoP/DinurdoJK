@@ -1172,6 +1172,7 @@ pub struct App {
     promoted_oceans: Vec<crate::ocean::appearance::PromotedOcean>,
     /// Independent session-only toggle for sky-wall water clipmap continuation.
     ocean_sky_extend: u8,
+    ocean_sky_fill: bool,
     /// Session-only Phase 2.5 overlay: 0 off, 1 treatment, 2 boundaries,
     /// 3 bathymetry cells.
     coastal_debug_mode: u8,
@@ -1205,6 +1206,10 @@ pub struct App {
     quality_preset_values: Vec<(String, String)>,
     /// The override last given to `world_effects` (`weather_override`).
     applied_weather_override: Option<crate::world_effects::WeatherType>,
+    /// The wind last handed to the renderer (`push_weather_wind`).
+    applied_wind: Option<crate::ocean::AtmosphericWind>,
+    /// `effective_frozen` as last sent to the renderer.
+    applied_frozen: f32,
     applied_fullscreen: FullscreenMode,
     applied_renderer_backend: RendererBackend,
     applied_gpu_adapter: u8,

@@ -335,8 +335,9 @@ WeatherSurfaceResponse result = (WeatherSurfaceResponse)0;
     result.runoff = 0.0;
     result.runoff_tilt = 0.0;
     result.water_normal = float3(0.0, 1.0, 0.0);
+    // 0x40000000: MATERIAL_FLAG_UNDER_LIGHTMAP, blended ground gets as wet as its base.
     if ((!ENABLE_WEATHER_SURFACE
-        || (material_flags() & MATERIAL_FLAG_DYNAMIC_RECEIVER) == 0u
+        || ((material_flags() & MATERIAL_FLAG_DYNAMIC_RECEIVER) == 0u && (material_flags_w() & 0x40000000u) == 0u)
         || (weather_surface.amount_distance.x <= 0.001 && weather_surface.puddle.x <= 0.001))) {
         return result;
     }

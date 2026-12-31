@@ -71,6 +71,21 @@ impl Renderer {
         eprintln!("OCEAN SKY: mode {mode} (0 original, 1 geometric, 2 geometric + analytic far)");
     }
 
+    pub(in crate::renderer) fn set_ocean_sky_fill(&mut self, everywhere: bool) {
+        if self.ocean_sky_fill == everywhere { return; }
+        self.ocean_sky_fill = everywhere;
+        self.ocean_visibility.primed = false;
+        self.ocean_hidden_time = 0.0;
+    }
+
+    /// A pool's continuation under the sky as r_oceanSkyFill fills it. One rule
+    /// for every water type and everything that asks where the water is.
+    pub(in crate::renderer) fn ocean_sky_region(
+        &self, region: crate::ocean::sky_extend::SkyExtension,
+    ) -> crate::ocean::sky_extend::SkyExtension {
+        if self.ocean_sky_fill { region.filled() } else { region }
+    }
+
     /// Whether the sky-extension ocean (mesh, analytic far plane, optics, fog,
     /// submerged classification) is active for `slot` from the current camera.
     pub(in crate::renderer) fn ocean_extension_active(&self, slot: usize) -> bool {

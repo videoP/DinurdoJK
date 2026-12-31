@@ -105,11 +105,34 @@ pub(in crate::renderer) fn sample_entity_classic_light(
     origin: [f32; 3],
     relight: Option<EntitySunRelight>,
 ) -> Option<scene::ClassicEntityLight> {
+    let (mut light, sides) = sample_entity_map_light(grid, origin, relight)?;
+    add_relit_lamps(grid, &mut light, sides);
+    Some(light)
+}
+
+/// The map's light at `origin` and, on a relit map, what the probes there traced: it already has the relit sky, not
+/// yet the lamps, which weather light leaves alone.
+fn sample_entity_map_light(
+    grid: &scene::ClassicEntityLightGrid,
+    origin: [f32; 3],
+    relight: Option<EntitySunRelight>,
+) -> Option<(scene::ClassicEntityLight, Option<scene::RelitSides>)> {
     let mut light = grid.sample_classic_entity_light(origin)?;
     if let Some(relight) = relight.filter(|_| !grid.sun_relight_cached()) {
         light.relight_sun(relight.map_toward_sun, relight.toward_sun, relight.gain);
     }
-    Some(light)
+    let relit = grid.model_relight.as_ref();
+    if let Some(relit) = relit { relit.retain(&mut light); }
+    if let Some(sky) = grid.sky_gain {
+        light.apply_sky_gain(sky.ambient, sky.sun, (!sky.isolate).then_some(1.0));
+    }
+    let sides = relit.map(|relit| grid.relit_sides(relit, origin));
+    if let (Some(relit), Some(sides)) = (relit, &sides) { relit.add_sky(&mut light, sides); }
+    Some((light, sides))
+}
+
+fn add_relit_lamps(grid: &scene::ClassicEntityLightGrid, light: &mut scene::ClassicEntityLight, sides: Option<scene::RelitSides>) {
+    if let (Some(relit), Some(sides)) = (grid.model_relight.as_ref(), sides) { relit.add_lamps(light, &sides); }
 }
 
 /// One runtime dynamic light as classic entity lighting consumes it: the
@@ -190,11 +213,12 @@ pub(in crate::renderer) fn sample_entity_base_light(
     weather_light: Option<&EntityWeatherLight>,
     map_grade: Option<&EntityMapGrade>,
 ) -> Option<scene::ClassicEntityLight> {
-    let mut light = sample_entity_classic_light(grid, origin, relight)?;
+    let (mut light, sides) = sample_entity_map_light(grid, origin, relight)?;
     // Baked light only, like the BSP lightmap; dynamic lights keep their color.
     if let Some(weather_light) = weather_light {
         light.apply_weather_light(weather_light.hue, weather_light.share(scene::render_position(origin)), weather_light.map_sun_cut);
     }
+    add_relit_lamps(grid, &mut light, sides);
     if let Some(map_grade) = map_grade {
         map_grade.apply(&mut light, grid.daylight(origin));
     }
@@ -242,7 +266,7 @@ pub(in crate::renderer) struct EntityWeatherLight {
 
 impl EntityWeatherLight {
     /// Weather light share of a model at `position` (render space).
-    fn share(&self, position: [f32; 3]) -> f32 {
+    pub(in crate::renderer) fn share(&self, position: [f32; 3]) -> f32 {
         let open = self.field.as_ref().map_or(1.0, |field| field.surface_exposure(position));
         1.0 + (open.clamp(0.0, 1.0) - 1.0) * self.contribution
     }
@@ -450,11 +474,12 @@ pub(in crate::renderer) struct DynamicEntityLightingUniform {
     pub(in crate::renderer) studio_sun: [f32;4],
     // w: r_microShadows, outside Studio too.
     pub(in crate::renderer) studio_sun_direction: [f32;4],
-    // Model sky-light uniform for the optional material path (not used by the
-    // standalone fullscreen lighting effect). Written by model_sky_light and
-    // never by write_entity_lighting: [0..6) ambient cube +X -X +Y -Y +Z -Z
-    // (already * 0.5), [6] rgb direct * 0.2, w strength (0 = off), [7] xyz
-    // unit direction toward the light. All render space.
+    // The relit sky on the models' light volume. Written by model_sky_light
+    // and never by write_entity_lighting: [0..6) gain of the map's light on
+    // +X -X +Y -Y +Z -Z, w of the first three: what a side facing the sun has
+    // more of it (rgb), w of the fourth: 1 where the map's own sun is replaced;
+    // [6] rgb radiance of the relit sun or moon, w strength (0 = off);
+    // [7] xyz unit direction toward it, w isolation. All render space.
     pub(in crate::renderer) sky_world: [[f32;4];8],
     // Local brush fog volumes for TaystJK's per-entity fog (RB_FogPass), three
     // vec4 each: mins (w = visible-plane code), maxs (w = plane distance),
@@ -691,6 +716,8 @@ pub(in crate::renderer) struct DynamicModelRenderer {
     /// `r_snowWeatherLight` while the snow ground is active, set with
     /// `entity_sun_relight`; None leaves classic entity light untouched.
     pub(in crate::renderer) entity_weather_light: Option<EntityWeatherLight>,
+    /// The light volume holds the weather light (model_light_probes.rs): the shader must not add it.
+    pub(in crate::renderer) weather_in_volume: bool,
     /// `r_ponlaiMapGrade`, set by `sync_entity_map_grade`.
     pub(in crate::renderer) entity_map_grade: Option<EntityMapGrade>,
     /// Runtime dynamic lights folded into classic entity lighting, set by the

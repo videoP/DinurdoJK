@@ -1,4 +1,4 @@
-//! Sky appearance and celestial positions. Map illumination lives in Lighting.
+//! Sky appearance and celestial positions. Map illumination lives in Relighting.
 use super::*;
 
 /// Float settings count as changed once they differ by more than a slider's
@@ -28,7 +28,6 @@ impl App {
             v.sky_fractal_override != d.sky_fractal_override,
             v.aurora != d.aurora,
             v.ocean_settings.sea_haze != d.ocean_settings.sea_haze,
-            v.ocean_settings.tidewater.ponlai_haze != d.ocean_settings.tidewater.ponlai_haze,
             s.moon_custom != e.moon_custom,
             differs(s.moon_phase, e.moon_phase),
             s.moon_intensity_custom != e.moon_intensity_custom,
@@ -38,7 +37,7 @@ impl App {
             differs(s.night_sky, e.night_sky),
             differs(s.sun_size, e.sun_size),
             differs(s.moon_size, e.moon_size),
-            s.ponlai_weather != e.ponlai_weather,
+            !v.clouds_auto && s.ponlai_weather != e.ponlai_weather,
             s.ponlai_day_fog != e.ponlai_day_fog,
             s.rolling_fog != e.rolling_fog,
         ];
@@ -79,7 +78,6 @@ impl App {
         if reset_fastsky { let _ = self.set_console_cvar("r_fastsky", "0"); }
         self.edit_shared_ocean(|o| {
             o.sea_haze = d.ocean_settings.sea_haze;
-            o.tidewater.ponlai_haze = d.ocean_settings.tidewater.ponlai_haze;
         });
         self.sky_time_scale = 0.0;
         self.sky_time_play_pending = 0.0;

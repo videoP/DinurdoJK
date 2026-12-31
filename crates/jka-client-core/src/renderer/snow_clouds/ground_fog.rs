@@ -13,6 +13,8 @@
 //!   joints), movers and missiles. See ground_fog_sim.slang.
 //! - The weather wind carries the noise layers and the trails in the fluid
 //!   (`DRIFT` of its speed; air is slower along the ground).
+//! - Bodies push by their speed through the carried fog, not over the ground, so that
+//!   it parts around one standing in the wind. See `hurry` in ground_fog_sim.slang.
 //! - The light is the lightmap under the fog, softened (floor_light.rs), so the fog is as
 //!   bright and as coloured as its ground. The light grid stands in where there is none. Over ground in weather light it takes the weather's light instead.
 //! - No exclusion areas, shape mask or shadows.
@@ -615,7 +617,7 @@ impl GroundFog {
         let drift = wind * dt / SIZE;
         params.scroll = [moved[0] as f32 / CELLS as f32, moved[1] as f32 / CELLS as f32, drift.x, drift.y];
         params.counts[2] = height.to_bits();
-        let limbs = self.update_bodies(actors, corner, height * UNITS, dt, &mut params);
+        let limbs = self.update_bodies(actors, corner, height * UNITS, wind, dt, &mut params);
         self.update_bursts(corner, dt, &mut params);
         queue.write_buffer(&self.sim_params, 0, bytemuck::bytes_of(&params));
         if !limbs.is_empty() { queue.write_buffer(&self.limbs, 0, bytemuck::cast_slice(&limbs)); }
@@ -623,7 +625,7 @@ impl GroundFog {
     }
 
     /// `_update_brushes`, and the limbs for the body mask.
-    fn update_bodies(&mut self, actors: &[ActorSample], corner: Vec2, fog_top: f32, dt: f32, params: &mut SimParams) -> Vec<Limb> {
+    fn update_bodies(&mut self, actors: &[ActorSample], corner: Vec2, fog_top: f32, wind: Vec2, dt: f32, params: &mut SimParams) -> Vec<Limb> {
         let Some(ground) = &self.ground else { return Vec::new() };
         let mut limbs = Vec::new();
         let mut brushes: Vec<(f32, [f32; 4], [f32; 4])> = Vec::new();
@@ -658,7 +660,8 @@ impl GroundFog {
             let strength = 1.0 - ((above - fog_top) / (0.5 * UNITS)).clamp(0.0, 1.0);
             if strength <= 0.0 { continue; }
             let from = to_uv(last);
-            let velocity = (uv - from) / dt.max(0.001);
+            // The fluid moves with the fog: this is the body's speed through it.
+            let velocity = (uv - from) / dt.max(0.001) - wind / SIZE;
             brushes.push((centre.distance_squared(last), [from.x, from.y, radius * RADIUS_SCALE / SIZE, strength], [uv.x, uv.y, velocity.x, velocity.y]));
         }
         self.bodies.retain(|body| body.seen);

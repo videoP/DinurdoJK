@@ -51,7 +51,7 @@ struct UnderwaterParams {
 	float enabled;
 	float torchBeam;
 	float hasShafts;
-	// r_tidewaterFrozen: share of the light reaching the water under the slush (1 open sea)
+	// r_waterFrozen: share of the light reaching the water under the slush (1 open sea)
 	float iceLight;
 	// r_tidewaterUnderwaterTonemap: 0 off, or when the final post tonemaps the frame itself
 	float tonemap;

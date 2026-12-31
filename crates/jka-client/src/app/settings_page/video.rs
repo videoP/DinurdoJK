@@ -12,7 +12,8 @@ use crate::ui::settings_page::{Control, DialogView, Hit, ItemKind, PresetBar};
 
 /// Video sections drawn by the native page.
 const NATIVE_SECTIONS: &[VideoSection] = &[
-    VideoSection::Display, VideoSection::Geometry, VideoSection::Lighting, VideoSection::Materials,
+    VideoSection::Display, VideoSection::Geometry, VideoSection::Lighting, VideoSection::Relighting,
+    VideoSection::Materials,
     VideoSection::Effects, VideoSection::PostProcessing, VideoSection::Color, VideoSection::DebugTools,
     VideoSection::Physics, VideoSection::Sun, VideoSection::EnvironmentLooks,
     VideoSection::EnvironmentQuality, VideoSection::Weather, VideoSection::Surface,
@@ -141,7 +142,7 @@ const PRESETS: [(QualityPreset, &str); 6] = [
 /// Sky, relighting and cloud sliders re-run static ray tracing per step;
 /// the bake waits while one is held (the egui page does the same).
 fn defers_relight_bake(section: VideoSection) -> bool {
-    matches!(section, VideoSection::Sun | VideoSection::Lighting
+    matches!(section, VideoSection::Sun | VideoSection::Lighting | VideoSection::Relighting
         | VideoSection::Weather | VideoSection::EnvironmentQuality)
 }
 
@@ -156,6 +157,7 @@ impl App {
             VideoSection::Display => self.display_rows(rows),
             VideoSection::Geometry => self.geometry_rows(rows),
             VideoSection::Lighting => self.lighting_rows(rows),
+            VideoSection::Relighting => self.relighting_rows(rows),
             VideoSection::Materials => self.materials_rows(rows),
             VideoSection::Effects => self.effects_rows(rows),
             VideoSection::PostProcessing => self.post_rows(rows),

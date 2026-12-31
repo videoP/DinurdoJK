@@ -17,6 +17,7 @@ pub struct VideoLoadState {
     pub pvs_mode: Option<PvsMode>,
     pub anisotropy: Option<f32>,
     pub legacy_split_toning_enabled: Option<bool>,
+    pub legacy_tidewater_haze: bool,
     pub split_toning_strength_seen: bool,
     pub dof_mode_seen: bool,
     pub dof_strength_seen: bool,

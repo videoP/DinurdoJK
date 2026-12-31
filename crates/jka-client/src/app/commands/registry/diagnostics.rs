@@ -1116,7 +1116,7 @@ commands! {
         let Some(origin) = self.surface_crosshair_point("spawntornado", false) else { return CommandResult::Handled; };
         self.place_test_tornado(origin, core, height, direction.signum());
         self.push_console_line(format!("Tornado at ({:.0} {:.0} {:.0}), core radius {core:.0}, height {height:.0}{}",
-            origin[0], origin[1], origin[2], if self.video.tornado != 0 { "" } else { " (hidden: r_tornado 0)" }));
+            origin[0], origin[1], origin[2], if self.video.tornado_quality == crate::tornado::TornadoQuality::OFF { " (hidden: r_tornadoQuality 0)" } else { "" }));
         CommandResult::Handled
     }
 

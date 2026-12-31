@@ -18,6 +18,8 @@ pub struct CpuField {
     heat: Vec<[f32; 4]>,
     /// `field::build_snow_ground`; empty: the top surface is `texels` G.
     snow_ground: Vec<[f32; 3]>,
+    /// Mip 1 of rain_surface_map. Two bottom/top pairs per column, highest first.
+    water: Vec<[f32; 4]>,
     /// Bright spots of glow textures.
     glow: Vec<glam::Vec3>,
 }
@@ -132,7 +134,8 @@ impl CpuField {
         (&self.texels, &self.detail, &self.spread)
     }
 
-    /// Map-lifetime BSP rain inputs at weather-grid resolution (8 MiB maximum).
+    /// Map-lifetime BSP rain inputs (8 MiB maximum) plus an optional 2 MiB
+    /// mip of water intervals for weather snow and sand.
     /// RG stores both puddle noises, B the receiving floor's exposure, A the
     /// spread grain. Dynamic accumulation, ripples, wind and wakes stay live.
     pub(super) fn bake_rain_surface(&self) -> Vec<[u16; 4]> {
@@ -140,7 +143,8 @@ impl CpuField {
         use rayon::prelude::*;
         let w = self.info.width as usize;
         let h = self.info.height as usize;
-        let mut pixels = vec![[0; 4]; w * h];
+        let mut pixels = Vec::with_capacity(w * h + self.water.len());
+        pixels.resize(w * h, [0; 4]);
         let dx = 1.0 / (w as f32 * self.info.inv_extent_xz[0]);
         let dz = 1.0 / (h as f32 * self.info.inv_extent_xz[1]);
         pixels.par_chunks_mut(w).enumerate().for_each(|(j, row)| {
@@ -155,6 +159,7 @@ impl CpuField {
                     .map(f32_to_f16_bits);
             }
         });
+        pixels.extend(self.water.iter().map(|cell| cell.map(f32_to_f16_bits)));
         pixels
     }
 
@@ -164,7 +169,40 @@ impl CpuField {
 
     pub fn with_detail(info: WeatherOcclusionInfo, texels: Vec<[f32; 4]>, detail: Vec<[f32; 4]>, spread: Vec<[f32; 4]>, heat: Vec<[f32; 4]>) -> Self {
         debug_assert_eq!(texels.len(), info.width as usize * info.height as usize);
-        Self { info, texels, detail, spread, heat, snow_ground: Vec::new(), glow: Vec::new() }
+        Self { info, texels, detail, spread, heat, snow_ground: Vec::new(), water: Vec::new(), glow: Vec::new() }
+    }
+
+    pub fn has_water(&self) -> bool { !self.water.is_empty() }
+
+    pub(super) fn with_water(mut self, volumes: &[crate::scene::WeatherOcclusionBrush]) -> Self {
+        self.water = super::field::water_columns(self.info, volumes);
+        self
+    }
+
+    /// `weather_dry` in weather_cover.slang.
+    fn dry(&self, position: [f32; 3]) -> f32 {
+        if self.water.is_empty() { return 1.0; }
+        let Some((u, v)) = self.uv(position) else { return 1.0 };
+        let (w, h) = (self.info.width as i32 / 2, self.info.height as i32 / 2);
+        let (x, z) = (u * w as f32 - 0.5, v * h as f32 - 0.5);
+        let tap = |i: i32, j: i32| {
+            let i = (x.floor() as i32 + i).clamp(0, w - 1);
+            let j = (z.floor() as i32 + j).clamp(0, h - 1);
+            let [a, b, c, d] = self.water[(j * w + i) as usize];
+            let y = position[1];
+            if (a <= y && y <= b) || (c <= y && y <= d) { 0.0 } else { 1.0 }
+        };
+        smoothstep(0.0, 1.0, mix(mix(tap(0, 0), tap(1, 0), fract(x)), mix(tap(0, 1), tap(1, 1), fract(x)), fract(z)))
+    }
+
+    fn submerged(&self, position: [f32; 3]) -> bool {
+        if self.water.is_empty() { return false; }
+        let Some((u, v)) = self.uv(position) else { return false };
+        let (w, h) = (self.info.width / 2, self.info.height / 2);
+        let i = (v * h as f32) as usize * w as usize + (u * w as f32) as usize;
+        let [a, b, c, d] = self.water[i];
+        let y = position[1];
+        (a <= y && y <= b) || (c <= y && y <= d)
     }
 
     pub fn with_snow_ground(mut self, snow_ground: Vec<[f32; 3]>, glow: Vec<glam::Vec3>) -> Self {
@@ -311,7 +349,9 @@ impl CpuField {
 
     /// Sky exposure of weather snow, less what hot surfaces melt.
     pub fn snow_exposure(&self, position: [f32; 3], melt: bool) -> f32 {
-        let exposure = self.surface_exposure(position);
+        let dry = self.dry(position);
+        if dry <= 0.0 { return 0.0; }
+        let exposure = dry * self.surface_exposure(position);
         if !melt || exposure <= 0.0 { return exposure; }
         exposure * (1.0 - super::melt::bare(self.source_melt(position))).max(0.0)
     }
@@ -446,6 +486,7 @@ impl CpuField {
     pub fn fog_ground(&self, x: f32, z: f32, cap: f32) -> Option<[f32; 2]> {
         let levels = self.snow_levels(x, z)?;
         let height = levels.into_iter().find(|&y| y <= cap).unwrap_or(levels[0]);
+        if self.submerged([x, height, z]) { return None; }
         Some([height, self.surface_exposure([x, height, z])])
     }
 

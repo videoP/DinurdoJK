@@ -141,6 +141,8 @@ material_word! { HEADER_W;
     MATERIAL_FLAG_ENCODED_MODULATION = 0x10000000;
     /// Generate legacy BSP lightingSpecular in the vertex stage.
     MATERIAL_FLAG_WORLD_SPECULAR_ALPHA = 0x20000000;
+    /// A separate `$lightmap` stage lights this one later: takes rain even when blended. Shaders use the number.
+    MATERIAL_FLAG_UNDER_LIGHTMAP = 0x40000000;
 }
 
 pub const MATERIAL_SURFACE_KIND_SHIFT: u32 = 8;

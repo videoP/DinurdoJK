@@ -161,7 +161,7 @@ pub(in crate::renderer) fn build_merge_test_groups(
                 source.pipeline,
                 audit_world_program(source),
                 [source.force_sight_only, source.foliage_wind, source.acid_slime,
-                    source.thermal_lava, source.seabed, source.weather_ground_overlay],
+                    source.thermal_lava, source.seabed, source.weather_ground_overlay, source.under_lightmap],
                 source.fog.map(f32::to_bits),
                 [source.legacy_fog_pass, source.fog_is_global, source.blend_local_fog_in_stage,
                     source.global_fog_post_eligible, source.legacy_additive_only],

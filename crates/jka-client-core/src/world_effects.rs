@@ -149,6 +149,33 @@ impl WeatherType {
         Self::ALL.into_iter().find(|weather| weather.cvar_value().eq_ignore_ascii_case(value))
     }
 
+    /// The clouds Automatic draws over this weather, as an index of `PONLAI_WEATHERS`.
+    pub fn automatic_clouds(self) -> u8 {
+        match self {
+            Self::Clear | Self::SpaceDust => 1, // Fair
+            Self::Sand => 2,                    // Cloudy
+            Self::LightRain | Self::Snow => 3,  // Overcast
+            Self::Rain | Self::AcidRain => 4,   // Rain
+            Self::HeavyRain | Self::HeavyRainFog => 5, // Storm
+            Self::Fog | Self::LightFog => 6,    // Fog
+        }
+    }
+
+    /// The wind that goes with this weather (`r_weatherWindSource` 0). Clear is
+    /// also the wind where a map authors none.
+    pub const fn automatic_wind(self) -> AtmosphericWind {
+        let (knots, gust, shift) = match self {
+            Self::Clear | Self::SpaceDust => (3.0, 0.7, 0.0),
+            Self::Fog | Self::LightFog => (2.0, 0.3, 0.0),
+            Self::LightRain => (7.0, 0.5, 5.0),
+            Self::Snow => (7.0, 0.4, 5.0),
+            Self::Rain | Self::AcidRain => (12.0, 0.5, 10.0),
+            Self::HeavyRain | Self::HeavyRainFog => (22.0, 0.6, 15.0),
+            Self::Sand => (22.0, 0.7, 10.0),
+        };
+        AtmosphericWind { speed: knots * 0.514_444 * crate::ocean::OCEAN_UNITS_PER_METER, direction: 220.0, gust, shift }
+    }
+
     /// The `r_we` value of a Weather type choice; `None` is "Map authored".
     pub fn choice_cvar_value(choice: Option<Self>) -> &'static str {
         match choice {
@@ -510,7 +537,8 @@ impl LegacyWorldEffects {
         }
         let speed = x.hypot(y);
         let direction = if speed > f32::EPSILON {
-            y.atan2(x).to_degrees()
+            // The zones are JKA (x, y); the shared heading is renderer (x, -y).
+            (-y).atan2(x).to_degrees()
         } else {
             0.0
         };

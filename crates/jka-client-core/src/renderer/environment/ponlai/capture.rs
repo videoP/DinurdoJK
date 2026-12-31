@@ -55,7 +55,7 @@ pub struct Cube {
     /// the environment's source): the sky the sea reflects (Water.ts `sky.sample`).
     pub(super) seen_texture:wgpu::Texture,
     pub seen:wgpu::TextureView,
-    /// The haze's light volume over the sea (r_tidewaterPonlaiHaze): for each of SEA_HAZE_FACES, the
+    /// The haze's light volume over the sea (r_seaHaze): for each of SEA_HAZE_FACES, the
     /// grid's rows SEA_HAZE_ROWS (the horizon and below) of the face's frozen volume, stacked in y.
     pub(super) haze_texture:wgpu::Texture,
     pub haze:wgpu::TextureView,

@@ -146,6 +146,7 @@ pub(super) struct WindSpray {
 /// What this frame's spray needs of the sea.
 pub(super) struct Sea {
     pub amount: f32,
+    pub wind_dir: [f32; 2],
     pub slot: usize,
     pub wave_height: f32,
     /// The pool's footprint in metres (xz min, max) where it has one.
@@ -227,7 +228,7 @@ impl TidewaterRenderer {
         let mut moved = [MIST_CELLS as i32; 2];
         for i in 0..2 {
             let from = last.map_or(0.0, |last| last.offset[i]);
-            let on = from + f64::from(self.wind_dir[i]) * f64::from(self.wind_speed) * MIST_DRIFT * dt;
+            let on = from + f64::from(sea.wind_dir[i]) * f64::from(self.wind_speed) * MIST_DRIFT * dt;
             drift.offset[i] = on % MIST_WRAP;
             let wrapped = ((on - drift.offset[i]) / MIST_CELL_M).round() as i64;
             drift.base[i] = ((f64::from(sea.eye[i]) - drift.offset[i]) / MIST_CELL_M).floor() as i64 - i64::from(MIST_CELLS / 2);
@@ -239,7 +240,7 @@ impl TidewaterRenderer {
         pool.drift = Some(drift);
         queue.write_buffer(&pool.params, 0, bytemuck::bytes_of(&SprayParams {
             bounds: sea.bounds.unwrap_or_default(),
-            wind_dir: self.wind_dir,
+            wind_dir: sea.wind_dir,
             wind: self.wind_speed,
             emit,
             mist_offset: drift.offset.map(|v| v as f32),

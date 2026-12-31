@@ -41,6 +41,8 @@ const METRES_PER_INCH: f32 = 0.0254;
 const DEFAULT_WAVE_HEIGHT: f32 = 0.17;
 /// The same heights in inches, as map shaders give theirs.
 const DEFAULT_AMPLITUDE: f32 = DEFAULT_WAVE_HEIGHT / METRES_PER_INCH;
+/// Share of the lake wave height left under the r_waterFrozen slush.
+const FROZEN_WAVES: f32 = 0.5;
 const MAX_AMPLITUDE: f32 = LakeSettings::MAX_WAVE_HEIGHT / METRES_PER_INCH;
 
 impl super::OceanSettings {
@@ -120,15 +122,15 @@ struct LakePrograms {
     noise: wgpu::TextureView,
 }
 
-fn lake_job(config: (u32, wgpu::TextureFormat)) -> crate::pipeline_jobs::PipelineJobKey {
-    crate::pipeline_jobs::PipelineJobKey::new("lakes", 0, crate::pipeline_jobs::hash_config(&config))
+fn lake_job(config: (u32, wgpu::TextureFormat), frozen: bool) -> crate::pipeline_jobs::PipelineJobKey {
+    crate::pipeline_jobs::PipelineJobKey::new("lakes", 0, crate::pipeline_jobs::hash_config(&(config, frozen)))
 }
 
 impl LakePrograms {
-    fn build(device: &wgpu::Device, queue: &wgpu::Queue, config: (u32, wgpu::TextureFormat)) -> Self {
+    fn build(device: &wgpu::Device, queue: &wgpu::Queue, config: (u32, wgpu::TextureFormat), frozen: bool) -> Self {
         let (samples, format) = config;
         Self {
-            water: LakePipeline::new(device, format, samples, jka_ninja::lake_wake_slang().as_deref()),
+            water: LakePipeline::new(device, format, samples, jka_ninja::lake_wake_slang().as_deref(), frozen),
             scene: SceneCopyPipelines::with_mirror(device, samples, format),
             foam: super::wake_foam::WakeFoamPipeline::new(device),
             noise: LakePipeline::noise(device, queue, &super::lake_noise::lake_noise(), 128),
@@ -139,6 +141,8 @@ impl LakePrograms {
 pub(super) struct LakeRenderer {
     /// Samples and format its pipelines draw into.
     config: (u32, wgpu::TextureFormat),
+    /// Its water pipeline has the r_waterFrozen cover.
+    frozen: bool,
     pub scene: SceneCopy,
     pipeline: LakePipeline,
     noise: wgpu::TextureView,
@@ -150,6 +154,7 @@ pub(super) struct LakeRenderer {
     slots: [Option<Slot>; OCEAN_MAX_SURFACES],
     environment: Option<wgpu::BindGroup>,
     environment_view: Option<wgpu::TextureView>,
+    haze_view: Option<wgpu::TextureView>,
     /// The slots bind the scene copies as they are.
     pub(super) bound: bool,
     planar_view: Option<wgpu::TextureView>,
@@ -376,9 +381,10 @@ impl OceanGpu {
         &self, jobs: &mut crate::pipeline_jobs::PipelineJobManager,
         device: &wgpu::Device, queue: &wgpu::Queue, config: (u32, wgpu::TextureFormat),
     ) {
-        if self.lakes_ready(config) { return; }
+        let frozen = self.settings.tidewater.frozen > 0.0;
+        if self.lakes.as_ref().is_some_and(|r| r.config == config && r.frozen == frozen) { return; }
         let (device, queue) = (device.clone(), queue.clone());
-        jobs.request(lake_job(config), "lakes", move || LakePrograms::build(&device, &queue, config));
+        jobs.request(lake_job(config, frozen), "lakes", move || LakePrograms::build(&device, &queue, config, frozen));
     }
 
     /// Take the lakes for this target from their worker. Until then the host keeps the authored water.
@@ -387,10 +393,13 @@ impl OceanGpu {
         device: &wgpu::Device, queue: &wgpu::Queue, target: (u32, u32, u32, wgpu::TextureFormat),
     ) -> bool {
         let config = (target.2, target.3);
-        if self.lakes_ready(config) { return true; }
-        let Some(programs) = jobs.take_ready::<LakePrograms>(lake_job(config)) else {
-            self.lakes = None;
+        let frozen = self.settings.tidewater.frozen > 0.0;
+        if self.lakes.as_ref().is_some_and(|r| r.config == config && r.frozen == frozen) { return true; }
+        let Some(programs) = jobs.take_ready::<LakePrograms>(lake_job(config, frozen)) else {
             self.request_lakes(jobs, device, queue, config);
+            // Water freezing or thawing keeps the other variant drawing while this one compiles.
+            if self.lakes_ready(config) { return true; }
+            self.lakes = None;
             return false;
         };
         rverbose!(1, "[ENVIRONMENT READY] lakes activated {config:?}");
@@ -398,6 +407,7 @@ impl OceanGpu {
             // Only the pipelines follow the target: shorelines, wakes and bindings stay.
             Some(r) => {
                 r.config = config;
+                r.frozen = frozen;
                 r.pipeline.pipeline = programs.water.pipeline;
                 r.pipeline.wireframe = programs.water.wireframe;
                 if r.scene.pipelines().format() == programs.scene.format() {
@@ -410,6 +420,7 @@ impl OceanGpu {
             }
             None => self.lakes = Some(LakeRenderer {
                 config,
+                frozen,
                 scene: SceneCopy::with_pipelines(device, target.0, target.1, programs.scene),
                 pipeline: programs.water,
                 noise: programs.noise,
@@ -419,6 +430,7 @@ impl OceanGpu {
                 slots: std::array::from_fn(|_| None),
                 environment: None,
                 environment_view: None,
+                haze_view: None,
                 bound: false,
                 room_revision: 0,
                 planar_view: None,
@@ -570,10 +582,19 @@ impl OceanGpu {
         let ninja_views = ninja.as_ref().map(|n| (n.0.clone(), n.1.clone()));
         let ninja_bind = ninja.as_ref().map(|n| (&n.0, &n.1, &n.2, n.3, &n.4));
         let view = &sky.environment.view;
-        if r.environment_view.as_ref() != Some(view) || r.pipeline.grade != self.water_grade {
+        let haze = self.tidewater_haze.as_ref().filter(|_| !self.room_lights.active());
+        let haze_view = haze.map(|(view, _)| view);
+        if let Some((_, params)) = haze {
+            queue.write_buffer(&r.pipeline.haze_params, 0, bytemuck::cast_slice(params));
+        } else if r.haze_view.is_some() {
+            queue.write_buffer(&r.pipeline.haze_params, 0, bytemuck::cast_slice(&[0.0f32; 108]));
+        }
+        if r.environment_view.as_ref() != Some(view) || r.pipeline.grade != self.water_grade
+            || r.haze_view.as_ref() != haze_view {
             r.pipeline.grade = self.water_grade.clone();
-            r.environment = Some(r.pipeline.environment(device, view, &sky.environment.sampler, &sky.environment.uniforms));
+            r.environment = Some(r.pipeline.environment(device, view, &sky.environment.sampler, &sky.environment.uniforms, haze_view));
             r.environment_view = Some(view.clone());
+            r.haze_view = haze_view.cloned();
         }
         let planar_view = planar.map(|p| p.0.clone());
         let ripple_view = r.ripples.as_ref().map(|p| p.view.clone());
@@ -669,7 +690,8 @@ impl OceanGpu {
             let start = self.masks.ranges[index][0] as usize * 2;
             let count = self.masks.ranges[index][1] as usize * 2;
             // Amplitude is per pool after source hints; zero needs no relief mesh.
-            let amplitude = pool_amplitude(&self.settings, &promoted.descriptor);
+            let amplitude = pool_amplitude(&self.settings, &promoted.descriptor)
+                * if self.settings.tidewater.frozen > 0.0 { FROZEN_WAVES } else { 1.0 };
             let flat = amplitude <= 0.0;
             let geometry_key = (
                 std::sync::Arc::as_ptr(&self.masks) as usize,
@@ -788,8 +810,15 @@ impl OceanGpu {
             let detail = slot.mesh.map.detail((distance / slot.mesh.scale) as f64);
             slot.first = detail.first;
             slot.count = slot.mesh.count(slot.first);
-            let mut uniforms = LakeUniforms::new(false);
+            let mut uniforms = LakeUniforms::new(false, &sky.light);
             uniforms.wind = [drift[0], drift[1], 0.0, 0.0];
+            let ice = self.settings.tidewater;
+            if ice.frozen > 0.0 {
+                uniforms.wind[2] = seconds.rem_euclid(3.0);
+                let (sin, cos) = self.settings.wind.direction.to_radians().sin_cos();
+                let carried = 0.025 * self.settings.wind.speed / OCEAN_UNITS_PER_METER * seconds;
+                uniforms.ice = [ice.frozen, ice.floe_scale, cos * carried, sin * carried];
+            }
             uniforms.underwater = [
                 // Camera underwater: the Source $bottommaterial seen from below.
                 f32::from(camera_water_surface > crate::renderer::NO_WATER_SURFACE),
@@ -882,6 +911,8 @@ impl OceanGpu {
                 boundary.counts[1] = sky.count as u32;
                 boundary.sky = sky.segments;
                 boundary.shelf = sky.shelf;
+                // lake.slang `jka_water_contains`: 2 is water everywhere.
+                if sky.open { boundary.counts[3] = 2; }
             } else if let Some(pvs) = pvs[index] {
                 boundary.counts[2] = 1;
                 for (to, from) in boundary.pvs.iter_mut().zip(pvs.chunks_exact(4)) {

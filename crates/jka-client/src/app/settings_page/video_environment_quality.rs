@@ -6,6 +6,7 @@ use super::{Rows, Value};
 use crate::app::egui_theme::Reset as R;
 use crate::app::App;
 use crate::blue_water_environment::Settings as Sky;
+use crate::tornado::TornadoQuality;
 use crate::ui as u;
 use crate::ui::kit::Tone;
 use crate::ui::{FogMode, PuddleQuality, VideoSettings};
@@ -18,6 +19,14 @@ fn percent(value: f32) -> String {
     format!("{:.0}%", value * 100.0)
 }
 
+fn tornado_label(quality: TornadoQuality) -> String {
+    match quality.bake_hz() {
+        Some(hz) => format!("{hz} Hz"),
+        None if quality == TornadoQuality::OFF => "Off".to_owned(),
+        None => "Realtime".to_owned(),
+    }
+}
+
 // r_drawfog 0 stays for the console and the Shitter preset; the menu does not offer it.
 const FOGS: [FogMode; 3] = [FogMode::LegacyDrawFog1, FogMode::LegacyDrawFog2, FogMode::Volumetric];
 const FOG_LABELS: [&str; 3] = ["Legacy 1", "Legacy 2", "Volumetric"];
@@ -28,8 +37,12 @@ impl App {
         let v = &self.video;
         let d = VideoSettings::default();
 
-        // Studio has no Weather page, so its conditions and cloud shaping stay here.
-        if self.studio_graphics_native() { self.condition_rows(rows); }
+        // Studio has no Weather page, so its clouds and mist stay here; its Weather track owns precipitation.
+        if self.studio_graphics_native() {
+            rows.section("Conditions");
+            self.cloud_row(rows);
+            self.mist_rows(rows);
+        }
         if v.ponlai_clouds {
             rows.section("Clouds");
             let s = &v.blue_water_environment;
@@ -61,7 +74,7 @@ impl App {
         rows.preset_key(R::FoliageWind);
         rows.slider(act(|app, value| if let Value::Number(n) = value { app.set_wind_visuals(n) }),
             "Wind visuals",
-            "What the wind carries: dust specks, gust wisps, blades torn off Fluid Ninja and Hybrid grass, and sand, dirt, gravel and leaves off ground the map marks as such. Stronger wind lifts more. 0% turns it all off. Snow, sand and acid rain show no specks or wisps; rain and snow keep loose ground down. Wind speed and direction are on the Weather page.",
+            "What the wind carries: blades torn off Fluid Ninja and Hybrid grass, and sand, dirt, gravel and leaves off ground the map marks as such. Stronger wind lifts more. 0% turns it all off. Rain and snow keep loose ground down. Wind speed and direction are on the Weather page.",
             "r_windVisuals", v.wind_visuals, 0.0, 1.0, 0.01);
         rows.display_last(&percent(v.wind_visuals));
         rows.reset_by(&percent(d.wind_visuals), reset_env(u::ENV_ROW_WIND_VISUALS));
@@ -73,12 +86,11 @@ impl App {
         rows.reset_by(["Standard", "High"][PUDDLES.iter().position(|p| *p == d.puddle_quality).unwrap_or(1)],
             reset_env(u::ENV_ROW_PUDDLE_WATER));
         self.flake_strategy_rows(rows);
-        if self.has_tornado() {
-            const TORNADO: [(&str, &str); 3] = [("0", "Off"), ("1", "Fast"), ("2", "Full")];
-            rows.cvar_choice("Tornado", "The map's tornado. Full works out all of its cloud on every frame; Fast looks much the same at a fraction of the cost. A server's wind and its sound stay when off.",
-                "r_tornado", &TORNADO, TORNADO[usize::from(self.video.tornado.min(2))].0);
-            rows.reset_by(TORNADO[usize::from(d.tornado.min(2))].1, act(|app, _| app.set_baked_field(|v| v.tornado = VideoSettings::default().tornado)));
-        }
+        rows.cvar_slider("Tornado Quality",
+            "How often the tornado's cloud and lighting are baked. The funnel keeps moving between updates. Realtime raymarches the full storm every frame. Off keeps server wind and sound.",
+            "r_tornadoQuality", v.tornado_quality.value(), 0.0, 1.0, 0.2);
+        rows.display_last(&tornado_label(v.tornado_quality));
+        rows.reset_by(&tornado_label(d.tornado_quality), act(|app, _| app.set_baked_field(|v| v.tornado_quality = Default::default())));
 
         if self.studio_graphics_native() { self.condition_tuning_rows(rows); }
         ("Environment quality".to_owned(), "Cloud, fog, wind and weather rendering methods and their cost.".to_owned())

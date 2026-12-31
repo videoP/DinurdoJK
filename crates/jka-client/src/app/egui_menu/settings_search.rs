@@ -28,7 +28,8 @@ fn category(item: SearchItem) -> &'static str {
         match section {
             VideoSection::Display => "Display & graphics",
             VideoSection::Geometry => "Geometry",
-            VideoSection::Lighting => "Lighting",
+            VideoSection::Lighting => "Light quality",
+            VideoSection::Relighting => "Relighting",
             VideoSection::EnvironmentLooks => "Looks & profiles",
             VideoSection::Materials => "Material rendering",
             VideoSection::Effects => "Effects",
@@ -176,6 +177,8 @@ impl App {
         let &(_, item) = results.get(index)?;
         let target = if item.section == Some(VideoSection::Lighting) {
             self.lighting_search_target(item.label)
+        } else if item.section == Some(VideoSection::Relighting) {
+            self.relighting_search_target(item.label)
         } else if item.section == Some(VideoSection::Sun) {
             self.sky_search_target(item.label)
         } else { item.label };

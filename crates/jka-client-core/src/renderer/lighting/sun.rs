@@ -245,10 +245,29 @@ impl Renderer {
         self.authored_sun()
     }
 
+    /// The player placed the sun, by hour or by hand: its strength is the one above the air. The map's own sun
+    /// (else) is as strong as its author lit the ground.
+    fn sun_above_air(&self) -> bool { self.sky_sun_custom && self.relight_sun_color_mode != 1 }
+
+    /// The one rule for how strong a sun of this height and hue is on the ground, whatever sky draws it.
+    fn sun_through_air(sun: &DirectionalSun) -> f32 {
+        crate::renderer::environment::ponlai::day_curve::sun_at_sea(f64::from(-sun.direction[1]), sun.color.map(f64::from))
+    }
+
+    /// `direction` is light travel, so positive Y is below the horizon. Fades across it instead of popping.
+    fn sun_risen(sun: &DirectionalSun) -> f32 { (-sun.direction[1] / 0.035).clamp(0.0, 1.0) }
+
+    /// `active_sun` as it reaches the ground, for what is not lit by the relit sun: rain, fog, spray, grass.
+    pub(in crate::renderer) fn ground_sun(&self) -> DirectionalSun {
+        let mut sun = self.active_sun();
+        if self.sun_above_air() { sun.intensity *= Self::sun_risen(&sun) * Self::sun_through_air(&sun); }
+        sun
+    }
+
     /// The one sun color (visual and lighting), by r_relightSunColorMode:
     /// Authored = the map's q3map_sun hue (and position, in `active_sun`), Custom = r_sunColor. Automatic is
-    /// the map hue for Vanilla; native skies keep r_sunColor as their visual
-    /// input and tint illumination in `relit_sun`. No map sun -> r_sunColor.
+    /// the map hue while the map keeps its own light under its own sky; the atmosphere takes r_sunColor as its
+    /// input and tints illumination in `relit_sun`. No map sun -> r_sunColor.
     pub(in crate::renderer) fn resolved_sun_color(&self) -> [f32; 3] {
         let authored = self.world.as_ref().and_then(|w| w.sun).map(|s| {
             let peak = s.color.into_iter().fold(0.0f32, f32::max);
@@ -256,7 +275,7 @@ impl Renderer {
         });
         match self.relight_sun_color_mode {
             1 => authored.unwrap_or(self.sun_color),
-            0 if self.sky_backend == 0 => authored.unwrap_or(self.sun_color),
+            0 if self.sky_backend == 0 && !self.atmosphere_lights_world() => authored.unwrap_or(self.sun_color),
             _ => self.sun_color,
         }
     }
@@ -280,7 +299,7 @@ impl Renderer {
     /// The installed Ponlai snapshot already computed upstream's atmospheric
     /// key hue. Keep the host intensity, direction, and horizon fade unchanged.
     pub(in crate::renderer) fn ponlai_solar_tint(&self, sun: &mut DirectionalSun) {
-        if self.sky_backend != 2 || sun.direction[1] >= 0.0 { return; }
+        if (self.sky_backend != 2 && !self.atmosphere_lights_world()) || sun.direction[1] >= 0.0 { return; }
         if let Some(light) = self.ponlai_relight.light().filter(|light| !light.night) {
             sun.color = light.color.to_array();
         }
@@ -292,23 +311,22 @@ impl Renderer {
     pub(in crate::renderer) fn relit_sun(&self) -> DirectionalSun {
         let mut sun = if self.sun_override { self.active_sun() } else { self.authored_sun() };
         if self.sun_override {
-            // Both sky backends share the sun's horizon. `direction` is
-            // light travel, so positive Y is below the horizon.
-            // Fade across the horizon instead of instantaneously popping.
-            sun.intensity *= (-sun.direction[1] / 0.035).clamp(0.0, 1.0) * self.sun_light_scale;
-            // active_sun already carries the resolved color. Automatic on a
-            // native sky lights with that sky's own solar hue.
-            if self.relight_sun_color_mode == 0 && self.sky_backend != 0 {
+            sun.intensity *= Self::sun_risen(&sun) * self.sun_light_scale;
+            // active_sun already carries the resolved color. Automatic lights
+            // with the atmosphere's solar hue, whichever skybox is drawn.
+            let atmosphere = self.atmosphere_lights_world();
+            if self.relight_sun_color_mode == 0 && atmosphere {
                 if let Some(light) = self.ponlai_relight.light().filter(|l| !l.night) {
                     sun.color = light.color.to_array();
                 }
             }
             let peak = sun.color.into_iter().fold(0.0f32, f32::max);
             if peak > 1e-8 { sun.color = sun.color.map(|c| c.max(0.0) / peak); }
-            // The hue alone made a sun at the horizon as strong as at noon: the air dims it too, and the weather's haze.
-            if self.sky_backend == 2 {
-                sun.intensity *= crate::renderer::environment::ponlai::day_curve::sun_at_sea(
-                    f64::from(-sun.direction[1]), sun.color.map(f64::from)) * self.ponlai_relight.sun_haze() * self.blue_water_environment.ponlai_exposure.exp2();
+            // The hue alone made a sun at the horizon as strong as at noon: the air dims it too. The atmosphere takes the
+            // map's own sun through its air as well (`PonlaiRelight::fill`), and adds its weather's haze.
+            if self.sun_above_air() || atmosphere { sun.intensity *= Self::sun_through_air(&sun); }
+            if atmosphere {
+                sun.intensity *= self.ponlai_relight.sun_haze() * self.blue_water_environment.ponlai_exposure.exp2();
             }
             // Snow weather shifts the relit sun, so the map and the snow share it.
             sun = self.snow_shift_sun(sun);
@@ -340,7 +358,7 @@ impl Renderer {
                 light.direction = (-toward_moon).to_array();
                 light.color = [0.70, 0.82, 1.0];
                 light.intensity = self.blue_water_environment.effective_moon_intensity() * (255.0 / crate::blue_water_environment::Settings::SUN_REFERENCE_INTENSITY);
-                if self.sky_backend == 2 {
+                if self.atmosphere_lights_world() {
                     light.intensity *= crate::renderer::environment::ponlai::day_curve::moon_at_sea(f64::from(toward_moon.y));
                 }
             }
@@ -399,19 +417,19 @@ impl Renderer {
     }
 
     /// Sun swap for the entity lightgrid: strips the map's baked sun share out of
-    /// each probe sample and lights entities with `active_sun()` instead. None
-    /// when neither relighting nor the legacy switch is on, classic entity
-    /// lighting isn't selected, or the map has no authored sun.
+    /// each probe sample and lights entities with the relit one instead. None
+    /// when neither relighting nor (in classic entity lighting) the legacy
+    /// switch is on, or the map's sun is unknown.
     pub(in crate::renderer) fn entity_sun_relight(&self) -> Option<EntitySunRelight> {
-        if !(self.sun_override || self.entity_sun_lighting)
-            || self.dynamic_model_renderer.entity_ambient_lighting
-                != EntityAmbientLightingMode::BspLightgridClassic
+        // Relit, light volumes too: skin, props and effects read the grid beside them.
+        if !self.sun_override && !(self.entity_sun_lighting
+            && self.dynamic_model_renderer.entity_ambient_lighting == EntityAmbientLightingMode::BspLightgridClassic)
         {
             return None;
         }
         let world = self.world.as_ref()?;
-        let map_sun = world.sun?;
-        let map_toward_sun = world.entity_light_grid.as_ref()?.map_toward_sun()?;
+        let grid = world.entity_light_grid.as_ref()?;
+        let map_toward_sun = grid.map_toward_sun()?;
         let sun = self.relit_celestial();
         let toward_sun = Vec3::from_array(sun.direction).normalize_or_zero() * -1.0;
         if toward_sun == Vec3::ZERO {
@@ -421,7 +439,11 @@ impl Renderer {
         // (a strongly tinted map sun) from exploding the ratio; the probe's
         // baked share is ~0 in that channel too, so the floor costs nothing.
         let radiance = |sun: &DirectionalSun| Vec3::from_array(sun.color) * sun.intensity;
-        let baked = radiance(&map_sun);
+        // What the map's sun gives the probes, so that the relit one reaches models as strong as it does the map.
+        let baked = match grid.sun_level() {
+            Some(level) => Vec3::from_array(level),
+            None => radiance(&world.sun.or_else(|| world.sun_bake.shadow_direction())?),
+        };
         let floor = (baked.max_element() * 0.05).max(1e-4);
         let gain = (radiance(&sun) / baked.max(Vec3::splat(floor))).min(Vec3::splat(16.0));
         Some(EntitySunRelight {
@@ -431,14 +453,43 @@ impl Renderer {
         })
     }
 
+    /// A map without a q3map_sun: find the sun in the models' light, so that relighting can take it out. The probes
+    /// mostly show it themselves; else it is the one detected in the lightmaps, once it is. Once per map; the
+    /// volume is rewritten in place.
+    pub(in crate::renderer) fn sync_detected_entity_sun(&mut self) {
+        if !self.sun_override { return; }
+        let Some(world) = self.world.as_mut().filter(|world| world.unsunned_irradiance.is_some()) else { return; };
+        let Some(grid) = world.entity_light_grid.as_mut() else { return; };
+        let probed = grid.dominant_sun();
+        let Some(sun) = probed.or_else(|| world.sun_bake.shadow_direction()) else { return; };
+        let Some((mut volume, intensity)) = world.unsunned_irradiance.take() else { return; };
+        grid.estimate_sun_weights(sun.direction, sun.color);
+        grid.write_sun_fractions(&mut volume, intensity);
+        let gpu = &world._static_light_grid;
+        let size = gpu._irradiance_volume_texture.size();
+        self.queue.write_texture(gpu._irradiance_volume_texture.as_image_copy(), &volume,
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4 * size.width), rows_per_image: Some(size.height) }, size);
+        let view = gpu.irradiance_volume_view.clone();
+        // The graded copy holds the old fractions: `sync_entity_map_grade` makes a new one.
+        if world.static_sun.weather_light.map_grade.drop_volume() {
+            self.dynamic_model_renderer.set_irradiance_view(&self.device, view);
+        }
+        world.static_sun.weather_light.model_light.invalidate();
+        let [yaw, pitch] = sun.q3_angles();
+        println!("[BAKED SUN] models: the map's sun is at yaw {yaw:.0}, pitch {pitch:.0} ({}), level {:.0?}",
+            if probed.is_some() { "light grid" } else { "lightmaps" }, grid.sun_level().unwrap_or_default());
+    }
+
     /// The original probes remain immutable. Model preparation samples this
     /// one cached replacement in either relighting mode, without relighting
     /// every player's sampled probe again on every frame.
     pub(in crate::renderer) fn sync_entity_lightgrid_relight(&mut self) {
         let relight = if self.sun_override { self.entity_sun_relight() } else { None };
+        let sky_gain = self.classic_model_sky_gain();
         if self.sun_bake_deferred && relight.is_some() { return; }
         if let Some(grid) = self.world.as_mut().and_then(|world| world.entity_light_grid.as_mut()) {
             grid.sync_sun_relight(relight.map(|light| (light.map_toward_sun, light.toward_sun, light.gain)));
+            grid.sky_gain = sky_gain;
         }
     }
 }

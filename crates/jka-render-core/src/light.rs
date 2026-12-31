@@ -67,6 +67,23 @@ impl ClassicEntityLight {
         self.sun_direction = toward_sun;
     }
 
+    /// A relit sky on what is left of the map's light, as on its lightmaps: `ambient` is the gain, `sun` what a side
+    /// facing the relit sun has more of it. `share` is how much of the light follows the sky; None: as much of it
+    /// as came from the map's sun.
+    pub fn apply_sky_gain(&mut self, ambient: [f32; 3], sun: [f32; 3], share: Option<f32>) {
+        let baked = light_luminance(self.baked_sun);
+        let share = share.unwrap_or_else(|| {
+            let all = light_luminance(self.ambient) + light_luminance(self.directed) + baked;
+            (2.0 * baked / all.max(1e-4)).clamp(0.0, 1.0)
+        });
+        for c in 0..3 {
+            self.sun_directed[c] += self.ambient[c] * sun[c] * share;
+            let gain = 1.0 + (ambient[c] - 1.0) * share;
+            self.ambient[c] *= gain;
+            self.directed[c] *= gain;
+        }
+    }
+
     /// `r_snowWeatherLight` for entities, matching the BSP `weather_light_tint` (weather_light.slang):
     /// every term keeps its luminance but takes the sky hue (luminance-normalized), and
     /// the map's sun loses `map_sun_cut` of itself to the falling snow or sand. None: the

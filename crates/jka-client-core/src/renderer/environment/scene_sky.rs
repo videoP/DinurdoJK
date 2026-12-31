@@ -82,15 +82,15 @@ impl SceneSky {
 }
 
 impl Renderer {
-    /// Ponlai's sky lights the scene: selected, and its first capture filtered.
+    /// Ponlai's sky is the one the water stands under: selected, and its first capture filtered.
     pub(in crate::renderer) fn ponlai_lights_scene(&self) -> bool {
-        self.sky_backend == 2 && self.ponlai_relight.environment().is_some()
+        self.ponlai_sky_selected() && self.ponlai_relight.environment().is_some()
     }
 
     /// How much of the sky the clouds cover, 0..1: over the map's own sky, or Ponlai's. The relit sun is the engine's
     /// and not Ponlai's key, so nothing else puts it behind Ponlai's clouds.
     pub(in crate::renderer) fn overlay_cloud_cover(&self) -> f32 {
-        if !self.ponlai_clouds_enabled || !self.ponlai_capture_requested() { return 0.0; }
+        if !self.ponlai_clouds_enabled || !self.ponlai_display_requested() { return 0.0; }
         let settings = &self.blue_water_environment;
         settings.ponlai_cloud_cover[usize::from(settings.ponlai_weather.min(6))].clamp(0.0, 1.0)
     }
@@ -120,7 +120,7 @@ impl Renderer {
     /// Something on this map reads the scene's sky.
     pub(in crate::renderer) fn scene_sky_wanted(&self) -> bool {
         self.world.as_ref().is_some_and(|world| self.ocean_enabled && !world.ocean_surfaces.is_empty())
-            || (self.sea_haze_wanted() && !self.map_water.is_empty()) || self.tornado.shown() || (self.sun_override && !self.live_rivers.is_empty())
+            || (self.ocean_settings.sea_haze && !self.map_water.is_empty()) || self.tornado.shown() || (self.sun_override && !self.live_rivers.is_empty())
     }
 
     /// Resolves this frame's sky and light. After Ponlai's display took the frame's camera: `clouds` says that it

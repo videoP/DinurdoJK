@@ -26,6 +26,9 @@ use std::hash::Hasher;
 use std::sync::{atomic::{AtomicBool, Ordering}, mpsc};
 use std::time::Instant;
 
+#[path = "model_light_probes.rs"]
+pub(in crate::renderer) mod model_light_probes;
+
 const DISK: (&str, &str) = ("relighting", "skyshare");
 const DISK_VERSION: &[u8] = b"overcast-sky-share-v4 smooth auto-normals";
 
@@ -58,6 +61,7 @@ pub(in crate::renderer) struct WeatherLightSky {
     /// Their own colors.
     pub(in crate::renderer) vertex_colors: Vec<[f32; 4]>,
     pub(in crate::renderer) map_grade: ponlai_map_grade::MapGrade,
+    pub(in crate::renderer) model_light: model_light_probes::ModelLight,
     /// The trace found no sky surfaces: the map is all indoors.
     pub(in crate::renderer) skyless: bool,
     pipeline: Option<wgpu::ComputePipeline>,
@@ -114,6 +118,11 @@ impl WeatherLightSky {
     /// The surface shader must leave the lightmap alone (`surface_weather_light_in_lightmap`).
     pub(in crate::renderer) fn in_lightmap(&self) -> bool {
         self.baked.as_ref().is_some_and(|baked| baked.inputs.weather.active())
+    }
+
+    /// Counts the rewrites of the copy, 0 without one.
+    pub(in crate::renderer) fn lightmap_revision(&self) -> u64 {
+        self.baked.as_ref().map_or(0, |baked| baked.revision)
     }
 
     /// Set while the copy holds the map grade, which the grass on it has to show too.

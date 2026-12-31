@@ -1,6 +1,7 @@
-//! `r_rollingFog`: fog that lies on the promoted ocean, rolls in over the shore and trails off inland. Drawn like the
-//! lava's fog (lava_fog.rs): a march over a layer at sea level at half the screen's size, laid over the scene along its
-//! depth edges (rolling_fog.slang), before the effects that write no depth. A map of the coast, built once per map on a worker, says how far each place is from the shore,
+//! `r_rollingFog`: fog that lies on the promoted ocean, rolls in over the shore and trails off inland. As with the
+//! ground fog (ground_fog.rs) its shape is written into a small texture first; a few slices of each view ray then add it
+//! up at half the screen's size, laid over the scene along its depth edges (rolling_fog.slang), before the effects that
+//! write no depth. A map of the coast, built once per map on a worker, says how far each place is from the shore,
 //! which way the land is, and what stands or lies over it, so that no fog gets into rooms.
 use super::{
     bind, color_pass, depth, entry, linear_sampler, pipeline, pipeline_onto, sampler, texture, uniform, uniform_buffer, CloudView,
@@ -16,9 +17,17 @@ use std::sync::{mpsc, Arc};
 
 const SOURCE: &str = include_str!(concat!(env!("DJK_SHADER_DIR"), "/djk_slang/effects/rolling_fog.slang"));
 const GRADE: &str = include_str!("../../shader_modules/slang/tidewater/djk_shared/tw_water_grade.slang");
-const BINDINGS: &[u32] = &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+const LAYER_BINDINGS: &[u32] = &[2, 3, 4, 5, 6];
+const BINDINGS: &[u32] = &[0, 1, 2, 3, 6, 7, 8, 9, 11];
 const LAY_BINDINGS: &[u32] = &[1, 10];
 const PICTURE: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+const LAYER: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+/// The layer texture, as in the shader: texels a side of a level, metres a texel of the finest, and how much coarser
+/// each is than the last. The coarsest reaches as far as the fog is drawn.
+const LAYER_SIDE: u32 = 384;
+const LAYER_TEXEL: f32 = 0.75;
+const LAYER_RATIO: f32 = 4.25;
+const LEVELS: usize = 3;
 /// Ponlai's sea fog: `fogTop` 35 m and `fogWidth` 25 m.
 const HEIGHT: f32 = 45.0;
 /// Its `visibility` is a mean 500 m; the banks here are the thick part of it.
@@ -42,6 +51,10 @@ const SIDE: usize = 512;
 /// Land narrower than about twice this (piers, posts, rocks) does not hold the fog back, metres.
 const SPECK: f32 = 4.0;
 const FAR: f32 = 1000.0;
+/// Cells along the sea's bounds that are not trusted: the walls of the sky box stand there.
+const RIM: usize = 4;
+/// Metres past the bounds at which all is open sea, as far out as one can look.
+const OPEN: f32 = 100.0;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -53,6 +66,7 @@ struct Params {
     sun: [f32; 4],
     sky: [f32; 4],
     atlas: [f32; 4],
+    levels: [[f32; 4]; LEVELS],
 }
 
 struct Coast {
@@ -70,12 +84,14 @@ enum CoastSlot {
 }
 
 struct Pipelines {
+    layer: wgpu::RenderPipeline,
     march: wgpu::RenderPipeline,
     lay: wgpu::RenderPipeline,
 }
 
 struct Gpu {
     key: TargetKey,
+    layer_layout: wgpu::BindGroupLayout,
     layout: wgpu::BindGroupLayout,
     lay_layout: wgpu::BindGroupLayout,
     pipelines: Slot<Pipelines>,
@@ -85,6 +101,7 @@ struct Gpu {
     params: wgpu::Buffer,
     grade: wgpu::Buffer,
     noise: wgpu::TextureView,
+    layer: wgpu::TextureView,
     lut: wgpu::TextureView,
     no_atlas: wgpu::TextureView,
     repeat: wgpu::Sampler,
@@ -103,6 +120,8 @@ pub(in crate::renderer) struct RollingFog {
     age: f32,
     phase: f32,
     plane: f32,
+    /// The sky shown is the map's painted one.
+    painted_sky: bool,
 }
 
 /// The sea the fog comes from: the widest promoted one.
@@ -116,6 +135,16 @@ fn front(age: f32) -> f32 {
     let t = (age / ARRIVAL).clamp(0.0, 1.0);
     let arrived = FROM + (REACH - FROM) * t * (2.0 - t);
     arrived - EBB * (0.5 - 0.5 * ((age - ARRIVAL).max(0.0) / TIDE * std::f32::consts::TAU).cos())
+}
+
+/// The squares of the layer texture around the eye, render x and z in metres: corner and texel size. They move by whole
+/// texels, or the billows would shimmer.
+fn levels(eye: [f32; 2]) -> [[f32; 4]; LEVELS] {
+    std::array::from_fn(|i| {
+        let texel = LAYER_TEXEL * LAYER_RATIO.powi(i as i32);
+        let corner = eye.map(|v| ((v / texel).round() - 0.5 * LAYER_SIDE as f32) * texel);
+        [corner[0], corner[1], texel, 0.0]
+    })
 }
 
 impl RollingFog {
@@ -189,27 +218,37 @@ impl RollingFog {
             roll: [front(self.age), self.phase.fract(), (self.phase + 0.5).fract(), self.phase.floor()],
             to_sun: light.to_sun.extend(0.0).to_array(),
             sun: light.sun.extend(0.0).to_array(),
-            sky: light.sky.extend(0.0).to_array(),
+            sky: light.sky.extend(f32::from(self.painted_sky)).to_array(),
             atlas: atlas.map_or([0.0; 4], |(_, [x, y, mip])| [*x, *y, *mip, 1.0]),
+            levels: levels([camera.x / UNITS, camera.z / UNITS]),
         }));
+        let layer = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Rolling fog layer"), layout: &gpu.layer_layout, entries: &[
+                wgpu::BindGroupEntry { binding: 2, resource: gpu.params.as_entire_binding() },
+                bind(3, coast),
+                bind(4, &gpu.noise),
+                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::Sampler(&gpu.repeat) },
+                wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::Sampler(&gpu.clamp) },
+            ],
+        });
         let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("Rolling fog"), layout: &gpu.layout, entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: gpu.view.as_entire_binding() },
                 bind(1, depth),
                 wgpu::BindGroupEntry { binding: 2, resource: gpu.params.as_entire_binding() },
                 bind(3, coast),
-                bind(4, &gpu.noise),
-                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::Sampler(&gpu.repeat) },
                 wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::Sampler(&gpu.clamp) },
                 bind(7, atlas.map_or(&gpu.no_atlas, |(view, _)| view)),
                 wgpu::BindGroupEntry { binding: 8, resource: gpu.grade.as_entire_binding() },
                 bind(9, &gpu.lut),
+                bind(11, &gpu.layer),
             ],
         });
         let lay = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("Rolling fog lay"), layout: &gpu.lay_layout, entries: &[bind(1, depth), bind(10, picture)],
         });
         for (label, target, load, pipeline, group) in [
+            ("Rolling fog layer", &gpu.layer, wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), &pipelines.layer, &layer),
             ("Rolling fog march", picture, wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), &pipelines.march, &group),
             ("Rolling fog", scene, wgpu::LoadOp::Load, &pipelines.lay, &lay),
         ] {
@@ -252,12 +291,13 @@ fn coast(source: &Source, slot: usize, sea: &OceanSurface, field: &CpuField) -> 
     let origin = [sea.minimum[0] - MARGIN, sea.minimum[1] - MARGIN];
     let size = extent.map(|v| ((v / cell).ceil() as usize).clamp(4, SIDE));
     let open = source.sea_mask(slot, sea.plane_height, [origin[0] + 0.5 * cell, origin[1] + 0.5 * cell], size, cell)?;
-    // The map ends with its water: past an open edge the sea goes on, past a coast the land.
-    let inside = |v: usize, a: usize| {
+    // The map ends with its water. The cells past it repeat its edge, so that no coast is made up there.
+    let bounds = [0, 1].map(|a| {
         let at = |bound: f32| ((bound - origin[a]) / cell) as usize;
-        let (low, high) = (at(sea.minimum[a]) + 1, at(sea.maximum[a]).saturating_sub(1).min(size[a] - 1));
-        v.clamp(low.min(high), high)
-    };
+        let high = at(sea.maximum[a]).saturating_sub(RIM).min(size[a] - 1);
+        [(at(sea.minimum[a]) + RIM).min(high), high]
+    });
+    let inside = |v: usize, a: usize| v.clamp(bounds[a][0], bounds[a][1]);
     let mut wet: Vec<f32> = (0..size[0] * size[1])
         .map(|i| f32::from(open[inside(i / size[0], 1) * size[0] + inside(i % size[0], 0)])).collect();
     let metres = cell / UNITS;
@@ -283,14 +323,23 @@ fn coast(source: &Source, slot: usize, sea: &OceanSurface, field: &CpuField) -> 
     };
     let texels = (0..shore.len()).map(|i| {
         let (x, z) = (i % size[0], i / size[0]);
+        let past = x.abs_diff(inside(x, 0)).max(z.abs_diff(inside(z, 1)));
         let at = |x: usize, z: usize| slope[z * size[0] + x];
         let rise = Vec2::new(at((x + 1).min(size[0] - 1), z) - at(x.saturating_sub(1), z),
             at(x, (z + 1).min(size[1] - 1)) - at(x, z.saturating_sub(1)));
         // Weak where two shores pull either way: the fog stands there.
         let inland = -(rise / (2.0 * metres)).clamp_length_max(1.0);
-        [shore[i], cover_at(origin[0] + (x as f32 + 0.5) * cell, origin[1] + (z as f32 + 0.5) * cell), inland.x, inland.y]
+        let cover = if past > 0 { 0.0 } else { cover_at(origin[0] + (x as f32 + 0.5) * cell, origin[1] + (z as f32 + 0.5) * cell) };
+        [seaward(shore[i], past as f32 * metres), cover, inland.x, inland.y]
     }).collect();
     Ok(Coast { origin, size, cell, texels })
+}
+
+/// The distance to the shore `past` metres beyond the map: only sky is seen there, and the sea is to reach its horizon.
+/// The map's own distances are taken before this, so no fog comes ashore from there.
+fn seaward(shore: f32, past: f32) -> f32 {
+    let t = (past / OPEN).clamp(0.0, 1.0);
+    shore + (FAR - shore) * t * t * (3.0 - 2.0 * t)
 }
 
 /// Mean over `reach` cells to every side, edges repeated.
@@ -325,6 +374,7 @@ impl Renderer {
         let Some(slot) = widest(&world.ocean_surfaces) else { return false };
         let key = (self.scene_format(), self.msaa_samples);
         let seconds = self.snow_wind_seconds();
+        self.rolling_fog.painted_sky = !self.ponlai_lights_scene();
         let wind = self.weather_wind.sanitize().at(seconds);
         self.rolling_fog.prepare(&self.device, &self.queue, &mut self.pipeline_jobs, key, &self.ponlai_grade_lut_view, source, slot,
             &world.ocean_surfaces[slot], field, eye, wind, seconds)
@@ -352,9 +402,12 @@ fn distances(cells: &[bool], width: usize, target: bool) -> Vec<f32> {
 
 impl Gpu {
     fn new(device: &wgpu::Device, queue: &wgpu::Queue, key: TargetKey, lut: &wgpu::TextureView) -> Self {
+        let layer_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("Rolling fog layer"), entries: &[uniform(2), texture(3), texture(4), sampler(5), sampler(6)],
+        });
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Rolling fog"), entries: &[
-                uniform(0), depth(1, key.1 > 1), uniform(2), texture(3), texture(4), sampler(5), sampler(6), texture(7), uniform(8),
+                uniform(0), depth(1, key.1 > 1), uniform(2), texture(3), sampler(6), texture(7), uniform(8), texture(11),
                 entry(9, wgpu::BindingType::Texture {
                     sample_type: wgpu::TextureSampleType::Float { filterable: true },
                     view_dimension: wgpu::TextureViewDimension::D3, multisampled: false,
@@ -365,11 +418,17 @@ impl Gpu {
             label: Some("Rolling fog lay"), entries: &[depth(1, key.1 > 1), texture(10)],
         });
         Self {
-            key, layout, lay_layout, pipelines: Slot::Pending, picture: None, lut: lut.clone(),
+            key, layer_layout, layout, lay_layout, pipelines: Slot::Pending, picture: None, lut: lut.clone(),
             view: uniform_buffer(device, "Rolling fog view", size_of::<CloudView>()),
             params: uniform_buffer(device, "Rolling fog", size_of::<Params>()),
             grade: uniform_buffer(device, "Rolling fog grade", size_of::<[[f32; 4]; 15]>()),
             noise: noise_texture(device, queue),
+            layer: device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("Rolling fog layer"),
+                size: wgpu::Extent3d { width: LAYER_SIDE * LEVELS as u32, height: LAYER_SIDE, depth_or_array_layers: 1 },
+                mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: LAYER,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT, view_formats: &[],
+            }).create_view(&Default::default()),
             no_atlas: plane_texture(device, "Rolling fog without a sky", [1, 1]).create_view(&Default::default()),
             repeat: linear_sampler(device, wgpu::AddressMode::Repeat), clamp: linear_sampler(device, wgpu::AddressMode::ClampToEdge),
         }
@@ -385,7 +444,7 @@ impl Gpu {
                     self.pipelines = Slot::Failed;
                 }
                 None => {
-                    let [layout, lay_layout] = [&self.layout, &self.lay_layout].map(|layout| {
+                    let [layer_layout, layout, lay_layout] = [&self.layer_layout, &self.layout, &self.lay_layout].map(|layout| {
                         device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                             label: Some("Rolling fog"), bind_group_layouts: &[Some(layout)], immediate_size: 0,
                         })
@@ -394,6 +453,10 @@ impl Gpu {
                     jobs.request(job, "rolling fog", move || {
                         let source = &SOURCE.replace("// DJK_WATER_GRADE", GRADE);
                         Ok::<_, String>(Pipelines {
+                            layer: pipeline(&device, PassDesc {
+                                source, entries: ["rolling_fog_vs", "rolling_fog_layer_fs"], bindings: LAYER_BINDINGS, layout: &layer_layout,
+                                vertices: &[], format: LAYER, blend: None, cull: None, samples: 1,
+                            })?,
                             march: pipeline_onto(&device, PassDesc {
                                 source, entries: ["rolling_fog_vs", "rolling_fog_fs"], bindings: BINDINGS, layout: &layout,
                                 vertices: &[], format: PICTURE, blend: None, cull: None, samples,
@@ -433,6 +496,24 @@ mod tests {
         speck[40] = 0.0;
         blur(&mut speck, 9, 1);
         assert!(speck[40] > 0.5);
+    }
+
+    #[test]
+    fn past_the_map_all_is_open_sea() {
+        assert_eq!(seaward(-300.0, 0.0), -300.0);
+        assert_eq!(seaward(-300.0, OPEN), FAR);
+        // The coast map holds that much of it.
+        assert!(OPEN < MARGIN / UNITS);
+    }
+
+    #[test]
+    fn the_layer_moves_by_whole_texels_and_reaches_the_range() {
+        let (here, there) = (levels([10.0, -20.0]), levels([10.2, -20.0]));
+        for (a, b) in here.iter().zip(&there) {
+            let moved = (b[0] - a[0]) / a[2];
+            assert!((moved - moved.round()).abs() < 1e-3);
+        }
+        assert!(0.5 * LAYER_SIDE as f32 * here[LEVELS - 1][2] > RANGE / UNITS);
     }
 
     #[test]

@@ -62,8 +62,8 @@ impl crate::renderer::Renderer {
         let _=self.device.poll(wgpu::PollType::Poll);
         match pending.ticket.try_take(){
             Ok(None)=>{},
-            Ok(Some(sun))=>{let p=self.ponlai_shadow_pending.take().unwrap();if let Err(e)=self.request_ponlai_cached_sky(p.cache_root,p.request,sun){eprintln!("[PONLAI] shadow request: {e}");}},
-            Err(e)=>{self.ponlai_shadow_pending=None;eprintln!("[PONLAI] shadow snapshot: {e}");}
+            Ok(Some(sun))=>{let p=self.ponlai_shadow_pending.take().unwrap();if let Err(e)=self.request_ponlai_cached_sky(p.cache_root,p.request,sun){self.ponlai_selection.failed=true;eprintln!("[PONLAI] shadow request: {e}");}},
+            Err(e)=>{self.ponlai_shadow_pending=None;self.ponlai_selection.failed=true;eprintln!("[PONLAI] shadow snapshot: {e}");}
         }
     }
     /// Called by a future environment producer with a complete immutable scene
@@ -114,15 +114,49 @@ pub(in crate::renderer) struct Selection {
     live_job: Option<PipelineJobKey>,
     live_active: bool,
     live_failed: bool,
+    /// No capture was started: a map without sky, no shadow pipelines, no casters...
+    failed: bool,
 }
 impl Selection {
     pub(in crate::renderer) fn active(&self)->bool { self.observed.is_some() }
+    pub(in crate::renderer) fn live_active(&self)->bool { self.live_active }
 }
+/// Face size of a capture that only lights the map: its light comes from the bake's own panoramas,
+/// so faces nobody sees stay small.
+const LIGHT_FACE_SIZE:u32=256;
+/// The live sky's screen while it only lights the map.
+const LIGHT_VIEW:[u32;2]=[64,64];
 const QUIET: std::time::Duration = std::time::Duration::from_millis(350);
 impl crate::renderer::Renderer {
-    pub(in crate::renderer) fn ponlai_capture_requested(&self) -> bool {
+    /// The skybox shown is Ponlai's.
+    pub(in crate::renderer) fn ponlai_sky_selected(&self) -> bool {
+        self.sky_backend == 2 && !self.sky_fractal_override && self.fast_sky == 0
+    }
+    /// Ponlai's sky, or its clouds over another one, are on screen.
+    pub(in crate::renderer) fn ponlai_display_requested(&self) -> bool {
         (self.ponlai_clouds_enabled || (self.sky_backend == 2 && !self.sky_fractal_override))
             && self.fast_sky == 0 && !crate::renderer::collision_world_only()
+    }
+    /// The map is relit: Ponlai's atmosphere lights it, whichever skybox is drawn.
+    fn atmosphere_wanted(&self) -> bool {
+        self.sun_override && matches!(self.relighting_mode, 1 | 2) && !crate::renderer::collision_world_only()
+    }
+    /// The one test for where the relit sun, moon and sky light come from: Ponlai's atmosphere, whichever
+    /// skybox is drawn. False without relighting (the map keeps its own light), on a map without sky, and
+    /// where the atmosphere cannot be captured: then the map's own sky colour lights it. Settings and capture
+    /// state only: the lightmap composer asks while it holds `world`.
+    pub(in crate::renderer) fn atmosphere_lights_world(&self) -> bool {
+        self.atmosphere_wanted() && !(self.ponlai_relight.environment().is_none()
+            && (self.ponlai_relight.failed() || self.ponlai_selection.failed
+                || self.ponlai_host.as_ref().is_some_and(Host::failed)))
+    }
+    pub(in crate::renderer) fn ponlai_capture_requested(&self) -> bool {
+        self.ponlai_display_requested() || self.atmosphere_wanted()
+    }
+    /// The captured cube was made to be seen, not only for its light.
+    pub(in crate::renderer) fn ponlai_cube_shows_sky(&self) -> bool {
+        self.ponlai_cached_sky.as_ref().is_some_and(|sky| sky.live() || sky.cube()
+            .is_some_and(|cube| cube.key.size > LIGHT_FACE_SIZE || cube.key.size >= sky_face_size(self.picmip)))
     }
 
     pub(in crate::renderer) fn tick_ponlai_selection(&mut self, eye:glam::Vec3, shader_time:f32) {
@@ -132,24 +166,28 @@ impl crate::renderer::Renderer {
         }
         // A live dome belongs only to the full Ponlai sky. Release it when
         // switching to a cached cloud layer so motion refreshes can resume.
-        if self.ponlai_selection.live_active && (self.sky_backend != 2 || self.sky_fractal_override) {
-            self.end_ponlai_live();
+        if self.ponlai_selection.live_active && !self.ponlai_sky_selected() {
+            if !self.atmosphere_wanted() { self.end_ponlai_live(); } else { self.release_ponlai_live_dome(); }
         }
-        if self.world.is_none() || !eye.is_finite() { return; }
+        if !eye.is_finite() { return; }
+        let Some(world)=self.world.as_ref() else { return; };
+        // Nothing for the atmosphere to light, and no sky of its own to show.
+        if !world.has_sky && !self.ponlai_display_requested() { self.ponlai_selection.failed=true; return; }
         let env=self.blue_water_environment;
         // The Moon editor's position (Blue Water's model), as upstream MOON elevation/turn.
         let (moon_elevation,moon_azimuth)=self.blue_water_moon_angles();
         let (moon_up,moon_turn)=super::ponlai::day_cycle::moon_placement(crate::renderer::lighting::sun::moon_vector(moon_elevation,moon_azimuth).to_array().map(f64::from));
         let wind=self.weather_wind.sanitize();
         let sun=self.active_sun();
-        let condition=crate::blue_water_environment::effective_ponlai_weather(env.ponlai_weather,!self.ponlai_clouds_enabled);
+        let clouds=self.ponlai_clouds_enabled&&self.ponlai_display_requested();
+        let condition=crate::blue_water_environment::effective_ponlai_weather(env.ponlai_weather,!clouds);
         let w=usize::from(condition);
-        let key=SelectionKey {hour:self.ponlai_hour.to_bits(),moon:env.moon_phase.to_bits(),clouds:self.ponlai_clouds_enabled,
+        let key=SelectionKey {hour:self.ponlai_hour.to_bits(),moon:env.moon_phase.to_bits(),clouds,
             weather:condition,wind:[wind.speed.to_bits(),wind.direction.to_bits()],cover:env.ponlai_cloud_cover[w].to_bits(),
             density:env.ponlai_tune.density[w].to_bits(),cirrus:env.ponlai_tune.cirrus[w].to_bits(),
             fog:u8::from(env.ponlai_day_fog),
             moon_at:[(moon_up*100.).round() as i32,(moon_turn*100.).round() as i32],
-            size:sky_face_size(self.picmip),
+            size:if clouds||self.ponlai_sky_selected(){sky_face_size(self.picmip)}else{sky_face_size(self.picmip).min(LIGHT_FACE_SIZE)},
             tune:ponlai_tune(&env.ponlai_tune,w).digest(),
             sun:sun.direction.map(|v|(-v).to_bits()), sun_color:sun.color.map(f32::to_bits),
             sun_intensity:sun.intensity.to_bits(),moon_intensity:env.effective_moon_intensity().to_bits(),night_sky:env.night_sky.to_bits(),sun_size:env.sun_size.to_bits(),moon_size:env.moon_size.to_bits(),
@@ -161,6 +199,7 @@ impl crate::renderer::Renderer {
         }
         // The wind carries the shown clouds every frame, also while a changed setting's capture is
         // pending and under the live sky, whose cloud maps follow them.
+        let drawn=self.ponlai_sky_selected();
         if let Some(host)=self.ponlai_host.as_mut(){
             // The mean wind, as Blue Water's clouds take it: gusts blow at the ground, and applied
             // to the clouds they made the whole sky speed up and slow down every few seconds.
@@ -170,7 +209,7 @@ impl crate::renderer::Renderer {
             // Calm air: no drift, so hold the cloud clock instead of regenerating a full
             // settled capture every few seconds (only clouds.evolve would differ).
             let calm=!(wind.speed>0.0);
-            let live=self.sky_backend==2 && !self.sky_fractal_override && (self.sun_bake_deferred || self.ponlai_selection.live_active);
+            let live=drawn && (self.sun_bake_deferred || self.ponlai_selection.live_active);
             host.set_unseen(self.sky_visibility.hidden());
             let refresh=!live && !self.sun_bake_deferred && self.ponlai_selection.submitted==Some(key) && self.ponlai_shadow_pending.is_none();
             if let Err(e)=host.animate(&self.device,&mut self.ponlai_cached_sky,f64::from(shader_time),env.cloud_freeze||calm,velocity,env.cloud_panorama_rays,u32::from(env.ponlai_motion_cycles),refresh,live){eprintln!("[PONLAI] cloud motion: {e}");}
@@ -184,7 +223,7 @@ impl crate::renderer::Renderer {
         if !first && now.duration_since(self.ponlai_selection.observed.unwrap().1)<QUIET { return; }
         match self.prepare_ponlai_bsp_shadow() {
             Ok(false)=>return,
-            Err(e)=>{self.ponlai_selection.submitted=Some(key);eprintln!("[PONLAI] shadow preparation failed: {e}");return;},
+            Err(e)=>{self.ponlai_selection.submitted=Some(key);self.ponlai_selection.failed=true;eprintln!("[PONLAI] shadow preparation failed: {e}");return;},
             Ok(true)=>{},
         }
         self.ponlai_selection.submitted=Some(key);
@@ -260,6 +299,8 @@ impl crate::renderer::Renderer {
     fn submit_ponlai_capture(&mut self,key:SelectionKey,eye:glam::Vec3,shader_time:f32) {
         use super::ponlai::bsp_shadow;
         let eye=*self.ponlai_selection.anchor.get_or_insert(eye);
+        // Until the capture is on its way.
+        self.ponlai_selection.failed=true;
         let Some((casters,ground,lo,hi))=self.ponlai_casters(eye) else {eprintln!("[PONLAI] map has no eligible static BSP casters");return;};
         let transform=match bsp_shadow::engine_metres(ground){Ok(t)=>t,Err(e)=>{eprintln!("[PONLAI] {e}");return;}};
         self.ponlai_selection.ground=Some(ground);
@@ -269,25 +310,32 @@ impl crate::renderer::Renderer {
         let size=key.size;let wind_speed=f32::from_bits(key.wind[0]);
         match self.begin_ponlai_environment_capture(self.ponlai_cache_root.clone(),input,&weather,eye,ground,centre,
             extent*2.,0.,true,2048,shader_time,&casters){
-            Ok(true)=>{eprintln!("[PONLAI] queued frozen sky at {:.2} h, {}x{} faces, clouds={} {:?}, moon {:.1}/{:.1} deg, wind {:.1} m/s, {} caster batches",
+            Ok(true)=>{self.ponlai_selection.failed=false;eprintln!("[PONLAI] queued frozen sky at {:.2} h, {}x{} faces, clouds={} {:?}, moon {:.1}/{:.1} deg, wind {:.1} m/s, {} caster batches",
                 self.ponlai_hour,size,size,key.clouds,sky,f64::from(key.moon_at[0])/100.,f64::from(key.moon_at[1])/100.,wind_speed/crate::ocean::OCEAN_UNITS_PER_METER,casters.len())},
-            Ok(false)=>self.ponlai_selection.submitted=None,
+            Ok(false)=>{self.ponlai_selection.failed=false;self.ponlai_selection.submitted=None;},
             Err(e)=>eprintln!("[PONLAI] capture request failed: {e}"),
         }
     }
 
     fn end_ponlai_live(&mut self){
         self.ponlai_selection.live_active=false;
-        if let Some(sky)=self.ponlai_cached_sky.as_mut(){if let Err(e)=sky.set_live(&self.device,None,None,[0.;4]){eprintln!("[PONLAI] live sky: {e}");}}
+        self.release_ponlai_live_dome();
+    }
+    /// The display goes back to its cube.
+    fn release_ponlai_live_dome(&mut self){
+        if let Some(sky)=self.ponlai_cached_sky.as_mut().filter(|sky|sky.live()){if let Err(e)=sky.set_live(&self.device,None,None,[0.;4]){eprintln!("[PONLAI] live sky: {e}");}}
     }
     /// The live sky (live.rs) while the time of day changes (a held relight slider or
     /// r_skyTimeScale): it starts once a cube is shown, draws this frame's camera and clock, and
     /// hands back to the cube once the capture for the held clock is shown. Call before the BSP
-    /// sky's camera update, with the frame's camera and render size.
+    /// sky's camera update, with the frame's camera and render size. Under another skybox only its
+    /// periodic bake runs, which lights the map; nothing of it is drawn.
     pub(in crate::renderer) fn tick_ponlai_live(&mut self,camera:&crate::renderer::Camera,width:u32,height:u32){
         use super::ponlai::{bsp_display::LiveViews,generation,live::{Live,LiveCamera},bsp_shadow};
         let shown=self.ponlai_cached_sky.as_ref().is_some_and(|d|d.cube().is_some());
-        let enabled=self.sky_backend==2&&self.fast_sky==0&&!self.sky_fractal_override&&shown&&!self.ponlai_selection.live_failed;
+        let drawn=self.ponlai_sky_selected();
+        let enabled=(drawn||self.atmosphere_wanted())&&shown&&!self.ponlai_selection.live_failed;
+        let [width,height]=if drawn{[width,height]}else{LIGHT_VIEW};
         if !self.ponlai_selection.live_active{
             if !(enabled&&self.sun_bake_deferred){return;}
             self.ponlai_selection.live_active=true;
@@ -308,6 +356,8 @@ impl crate::renderer::Renderer {
             }
         }
         let Some(key)=self.ponlai_selection.last_key else{return;};
+        // A clear sky's bake needs no cloud maps kept up between bakes.
+        if !drawn&&!key.clouds&&self.ponlai_selection.live.as_ref().is_some_and(|live|!live.bake_due()){return;}
         let ground=match self.ponlai_selection.ground{Some(g)=>g,None=>match self.ponlai_casters(camera.position){Some((_,g,_,_))=>{self.ponlai_selection.ground=Some(g);g},None=>return}};
         let request=(||->Result<_,String>{
             let transform=bsp_shadow::engine_metres(ground)?;
@@ -328,15 +378,16 @@ impl crate::renderer::Renderer {
         let pre=request.view.pre_exposure;
         let Some(live)=self.ponlai_selection.live.as_mut() else{return;};
         let out=match live.frame(&self.device,&self.queue,&request,&live_camera,&Host::sun_maps(&sun)){Ok(o)=>o,Err(e)=>{eprintln!("[PONLAI] live frame: {e}");return;}};
-        let views=LiveViews{sky:out.sky.clone(),cloud:out.cloud.clone(),down:out.down.clone()};
+        let views=LiveViews{sky:out.sky.clone(),cloud:out.cloud.clone(),down:out.down.clone(),irradiance:out.irradiance.clone()};
         if out.baked{
             self.ponlai_relight.install_live(&self.device,&self.queue,super::ponlai_relight::Source{environment:out.environment,seen:out.seen,read:out.panorama_read as f32},&request.look);
         }
+        if !drawn{return;}
         if let Some(sky)=self.ponlai_cached_sky.as_mut(){
             if let Err(e)=sky.set_live(&self.device,Some((views,(1./pre) as f32)),Some(&request.look),tint){eprintln!("[PONLAI] live sky: {e}");}
         }
         // The clouds (and the sea's haze) are captured, not live: capture them again for this light.
-        let sea_haze=self.ocean.is_some()&&self.ocean_settings.tidewater.ponlai_haze;
+        let sea_haze=self.ocean.is_some()&&self.ocean_settings.sea_haze;
         if !self.sun_bake_deferred||!(request.look.has_clouds||sea_haze){return;}
         let (Some(host),Some(sky))=(self.ponlai_host.as_ref(),self.ponlai_cached_sky.as_ref()) else{return;};
         let Some(seconds)=host.live_due(sky,request.look.sun_dir) else{return;};

@@ -224,7 +224,10 @@ impl Renderer {
     /// r_waterCaustics for the beds of every water but Tidewater's, whose receivers have it in their own
     /// caustics.
     pub(in crate::renderer) fn shared_bed_caustics(&self) -> f32 {
-        if self.ocean_enabled && self.ocean_settings.backend == 4 { 0.0 } else { self.ocean_settings.caustics }
+        let ocean = &self.ocean_settings;
+        if self.ocean_enabled && ocean.backend == 4 { return 0.0; }
+        // Frozen lakes (r_waterFrozen) focus less light, as the frozen sea does.
+        ocean.caustics * if self.ocean_enabled && ocean.backend == 3 { ocean.tidewater.ice_caustics() } else { 1.0 }
     }
 
     /// The map water's light compiled into the world shaders (water_caustics.slang):

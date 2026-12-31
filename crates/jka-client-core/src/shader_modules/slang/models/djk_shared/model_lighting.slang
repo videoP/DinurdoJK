@@ -48,14 +48,11 @@ float4 lit_color(float3 normal, float3 world_position, float4 tex_in) {
     let brightness = model_brightness();
     let reflected = tex_in.rgb * model_brightness() * model_water_caustic_light(world_position, normal);
     if (entity_lighting.values.x == 2u) {
-        let probe = model_irradiance_sample(world_position, normal);
-        let sky_gain = sky_world_model_gain_with_share(normal, world_position, probe.a);
-        return float4(tex_in.rgb * brightness * (sky_gain
-            * probe.rgb * (entity_lighting.sky_world[6].w > 0.0 ? float3(1.0) : twModelAmbient(world_position, normal))
+        return float4(tex_in.rgb * brightness * (model_irradiance_volume_light(world_position, normal)
             + model_indirect_probe_light(world_position, normal)) + reflected, tex_in.a);
     }
-    let sky_gain = sky_world_model_gain(normal, world_position);
-    return float4(tex_in.rgb * brightness * sky_gain + reflected, tex_in.a);
+    // Classic light has the relit sky and sun already (sample_entity_classic_light).
+    return float4(tex_in.rgb * brightness + reflected, tex_in.a);
 }
 
 float4 studio_light_sample(uint index, float3 position) {
@@ -98,72 +95,18 @@ float4 studio_light_color(float4 base, float4 albedo, float3 normal, float3 posi
     return float4(base.rgb + albedo.rgb * radiance, base.a);
 }
 
-float model_sky_authored_sun_share(float3 world_position, float3 n) {
-    if (entity_lighting.values.x != 2u || entity_irradiance_info.volume_enabled_pad.x < 0.5) {
-        return 0.0;
-    }
-    let probe = (mul(entity_irradiance_info.light_from_world, float4(world_position, 1.0))).xyz;
-    let falloff = max(entity_irradiance_info.falloff_intensity.xyz, float3(0.0001));
-    let weights = clamp((float3(1.0) - 2.0 * abs(probe)) / (2.0 * falloff),
-        float3(0.0), float3(1.0));
-    if (min(min(weights.x, weights.y), weights.z) <= 0.0) { return 0.0; }
-    let resolution = float3(djk_dims_entity_irradiance_volume());
-    let cells = resolution / float3(1.0, 2.0, 3.0);
-    let stp = clamp((probe + float3(0.5)) * cells, float3(0.5), cells - float3(0.5));
-    let uvw = stp / resolution;
-    let neg = select(n < float3(0.0), float3(0.5), float3(0.0));
-    let x = entity_irradiance_volume.SampleLevel(entity_irradiance_sampler, uvw + float3(0.0, neg.x, 0.0), 0.0).a;
-    let y = entity_irradiance_volume.SampleLevel(entity_irradiance_sampler, uvw + float3(0.0, neg.y, 1.0 / 3.0), 0.0).a;
-    let z = entity_irradiance_volume.SampleLevel(entity_irradiance_sampler, uvw + float3(0.0, neg.z, 2.0 / 3.0), 0.0).a;
-    let w = n*n;
-    return clamp((x*w.x+y*w.y+z*w.z)*2.0,0.0,1.0);
+float model_sun_fraction(float3 uvw) {
+    return entity_irradiance_volume.SampleLevel(entity_irradiance_sampler, uvw, 0.0).a;
+}
+
+// How far a probe stands in the map's sun, by its sunniest side: all of a model's sides follow the sky, not only
+// those that faced the old sun.
+float model_sun_faces(float3 uvw, float3 side) {
+    return max(max(model_sun_fraction(uvw + float3(0.0, side.x, 0.0)), model_sun_fraction(uvw + float3(0.0, side.y, 1.0 / 3.0))),
+        model_sun_fraction(uvw + float3(0.0, side.z, 2.0 / 3.0)));
 }
 
 #include "weather_light.slang"
-
-float3 sky_world_model_gain_with_share(float3 normal, float3 world_position, float authored_share) {
-    let direct = entity_lighting.sky_world[6];
-    if (direct.w <= 0.0) { return float3(1.0); }
-    let n = normal * rsqrt(max(dot(normal, normal), 1e-12));
-    let w = n * n;
-    let ambient = select(bool3(n.x >= 0.0), entity_lighting.sky_world[0].rgb, entity_lighting.sky_world[1].rgb) * w.x
-        + select(bool3(n.y >= 0.0), entity_lighting.sky_world[2].rgb, entity_lighting.sky_world[3].rgb) * w.y
-        + select(bool3(n.z >= 0.0), entity_lighting.sky_world[4].rgb, entity_lighting.sky_world[5].rgb) * w.z;
-    let incidence = max(dot(n, entity_lighting.sky_world[7].xyz), 0.0);
-    var visibility = 1.0;
-    if (incidence > 0.0 && any(direct.rgb > float3(0.0))) {
-        visibility = model_celestial_visibility(twModelShadow(world_position, n), n);
-    }
-    let ambient_gain = ambient * twModelAmbient(world_position,n);
-    let direct_gain = direct.rgb * incidence * visibility * twModelDirect(world_position,n);
-    var full_gain = clamp(ambient_gain + direct_gain, float3(0.0), float3(4.0));
-#if !DJK_MODEL_GLASS
-    // Weather light (weather_light.slang): the gain takes the sky hue. Its sun is the relit one,
-    // which the host has dimmed. Classic light already has the hue (apply_weather_light),
-    // so its gain stays neutral.
-    let weather_light = entity_lighting.weather_light;
-    if (weather_light.w > 0.5) {
-        var hue = float3(1.0);
-        var weather_light_share = 1.0;
-        if (entity_lighting.values.x == 2u) {
-            hue = weather_light.rgb;
-            let sky_share = authored_share < 0.0 ? model_sky_authored_sun_share(world_position, n) : authored_share;
-            weather_light_share = lerp(1.0, clamp(sky_share, 0.0, 1.0), clamp(weather_light.w - 1.0, 0.0, 1.0));
-        }
-        full_gain = clamp(weather_light_tint(ambient_gain + direct_gain, hue, weather_light_share, 0.0), float3(0.0), float3(4.0));
-    }
-#endif
-    var share = 1.0;
-    if (entity_lighting.sky_world[7].w > 0.5) {
-        share = authored_share;
-        if (authored_share < 0.0) { share = model_sky_authored_sun_share(world_position, n); }
-    }
-    return lerp(float3(1.0), full_gain, direct.w * share);
-}
-
-float3 sky_world_model_gain(float3 normal, float3 world_position) {
-    return sky_world_model_gain_with_share(normal, world_position, -1.0);
-}
 
 float model_celestial_cascade(float3 world, float3 normal, int index) {
     
@@ -228,7 +171,7 @@ float4 model_irradiance_sample(float3 world_position, float3 normal_in) {
     let face_y = entity_irradiance_volume.SampleLevel(entity_irradiance_sampler, uvw + float3(0.0, neg_offset.y, 1.0 / 3.0), 0.0);
     let face_z = entity_irradiance_volume.SampleLevel(entity_irradiance_sampler, uvw + float3(0.0, neg_offset.z, 2.0 / 3.0), 0.0);
 
-    let remove = clamp(entity_lighting.sky_world[6].w, 0.0, 1.0);
+    let remove = entity_lighting.sky_world[6].w > 0.0 ? entity_lighting.sky_world[3].w : 0.0;
     let rgb_x = face_x.rgb * (1.0 - face_x.a * remove);
     let rgb_y = face_y.rgb * (1.0 - face_y.a * remove);
     let rgb_z = face_z.rgb * (1.0 - face_z.a * remove);
@@ -236,10 +179,39 @@ float4 model_irradiance_sample(float3 world_position, float3 normal_in) {
 
     let rgb = max((rgb_x * nn.x + rgb_y * nn.y + rgb_z * nn.z)
                * entity_irradiance_info.falloff_intensity.w, float3(0.0));
-    let share = clamp((face_x.a*nn.x + face_y.a*nn.y + face_z.a*nn.z)*2.0, 0.0, 1.0);
+    var share = 0.0;
+    if (entity_lighting.sky_world[6].w > 0.0) {
+        let sun = max(max(face_x.a, face_y.a), face_z.a);
+        share = clamp(max(sun, model_sun_faces(uvw, float3(0.5) - neg_offset)) * 2.0, 0.0, 1.0);
+    }
     return float4(rgb, share);
 }
 
+// The light volume with the map's own sun replaced by the relit one, and the rest of its light under the relit sky as
+// the map's lightmaps have it (model_sky_light.slang).
 float3 model_irradiance_volume_light(float3 world_position, float3 normal_in) {
-    return model_irradiance_sample(world_position, normal_in).rgb;
+    let probe = model_irradiance_sample(world_position, normal_in);
+    let light = probe.rgb * twModelAmbient(world_position, normal_in);
+    let direct = entity_lighting.sky_world[6];
+    if (direct.w <= 0.0) { return light; }
+    let n = normal_in * rsqrt(max(dot(normal_in, normal_in), 1e-12));
+    let w = n * n;
+    let ambient = select(bool3(n.x >= 0.0), entity_lighting.sky_world[0].rgb, entity_lighting.sky_world[1].rgb) * w.x
+        + select(bool3(n.y >= 0.0), entity_lighting.sky_world[2].rgb, entity_lighting.sky_world[3].rgb) * w.y
+        + select(bool3(n.z >= 0.0), entity_lighting.sky_world[4].rgb, entity_lighting.sky_world[5].rgb) * w.z;
+    let extra = float3(entity_lighting.sky_world[0].w, entity_lighting.sky_world[1].w, entity_lighting.sky_world[2].w);
+    var facing = float3(max(dot(n, entity_lighting.sky_world[7].xyz), 0.0));
+    if (facing.x > 0.0 && any(direct.rgb + extra > float3(0.0))) {
+        facing *= model_celestial_visibility(twModelShadow(world_position, n), n) * twModelDirect(world_position, n);
+    }
+    let share = entity_lighting.sky_world[7].w > 0.5 ? probe.a : 1.0;
+    var gain = clamp(ambient + extra * facing, float3(0.0), float3(4.0));
+#if !DJK_MODEL_GLASS
+    // Weather light (weather_light.slang): the gain takes the sky hue. The relit sun is dimmed by the host.
+    let weather_light = entity_lighting.weather_light;
+    if (weather_light.w > 0.5) {
+        gain = weather_light_tint(gain, weather_light.rgb, lerp(1.0, probe.a, clamp(weather_light.w - 1.0, 0.0, 1.0)), 0.0);
+    }
+#endif
+    return light * lerp(float3(1.0), gain, clamp(direct.w, 0.0, 1.0) * share) + direct.rgb * (facing * share);
 }

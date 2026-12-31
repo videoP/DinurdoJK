@@ -265,9 +265,6 @@ impl Renderer {
             self.weather
                 .atmosphere
                 .rebuild_render_pipeline(scene_format, samples);
-            self.weather
-                .wind_visuals
-                .rebuild_render_pipelines(scene_format, samples);
             self.weather.ground_debris.rebuild_render_pipeline(scene_format, samples);
             self.grass_renderer
                 .rebuild_pipeline(&self.device, scene_format, samples);
@@ -690,6 +687,9 @@ pub(in crate::renderer) fn material_uniform(
     }
     if source.weather_ground_overlay {
         out.header[3] |= crate::material_flags::MATERIAL_FLAG_WEATHER_GROUND_OVERLAY;
+    }
+    if source.under_lightmap {
+        out.header[3] |= crate::material_flags::MATERIAL_FLAG_UNDER_LIGHTMAP;
     }
     if source.seabed && !(source.thermal_lava || source.acid_slime || source.water || source.water_overlay) {
         out.header[3] |= crate::material_flags::MATERIAL_FLAG_SEABED;

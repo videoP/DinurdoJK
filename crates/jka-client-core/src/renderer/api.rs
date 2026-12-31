@@ -417,8 +417,7 @@ pub struct PostEffects {
     pub blue_water_environment: crate::blue_water_environment::Settings,
     pub ponlai_clouds: bool,
     pub weather_wind: crate::ocean::AtmosphericWind,
-    pub wind_visuals: f32,
-    /// `r_windVisuals` in every weather: `wind_visuals` is 0 in snow and acid rain.
+    /// `r_windVisuals`: flying grass and loose ground.
     pub wind_debris: f32,
     pub rain: bool,
     pub rain_intensity: RainIntensity,
@@ -804,6 +803,8 @@ pub enum RenderCommand {
     SetOceanEnabled(bool),
     /// Phase-1 render-only clipmap continuation at qualifying BSP sky walls.
     SetOceanSkyExtend(u8),
+    /// Continued water goes every way (true) or only where the map's water leads.
+    SetOceanSkyFill(bool),
     SetOceanSettings(crate::ocean::OceanSettings),
     /// The map ocean's physics waves (jaPRO `BG_SailingSea`) drawn by
     /// Tidewater; None restores its own sea.

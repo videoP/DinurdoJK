@@ -15,14 +15,6 @@ float3 ponlaiRainLight(float3 view, float skyBias) {
     return behind + sky * 0.25 + key * forward;
 }
 
-float3 rainGridFaces(float3 uvw, float3 n) {
-    let negative = select(n < 0.0, float3(0.5), float3(0.0));
-    let squared = n * n;
-    return light_volume.SampleLevel(light_sampler, uvw + float3(0.0, negative.x, 0.0), 0.0).rgb * squared.x
-        + light_volume.SampleLevel(light_sampler, uvw + float3(0.0, negative.y, 1.0 / 3.0), 0.0).rgb * squared.y
-        + light_volume.SampleLevel(light_sampler, uvw + float3(0.0, negative.z, 2.0 / 3.0), 0.0).rgb * squared.z;
-}
-
 // Not in RainDrops.ts: rain under a lamp takes the lamp's light and rain in the dark stays dark
 // (r_rainLightGrid). Water scatters mostly forward, so light from behind the drop counts more.
 float3 rainLight(float3 world, float3 view, float skyBias) {
@@ -35,13 +27,23 @@ float3 rainLight(float3 world, float3 view, float skyBias) {
     light_cells.GetDimensions(width, height, depth);
     let cells = float3(width, height, depth);
     let uvw = clamp((p + 0.5) * cells, 0.5, cells - 0.5) / cells;
-    // Cells inside walls are black: divide by the lit part.
+    // Probes in a wall hold their neighbours' light; far inside one there is none.
     let lit = light_cells.SampleLevel(light_sampler, uvw, 0.0).a;
     let atlas = uvw / float3(1.0, 2.0, 3.0);
-    var light = (rainGridFaces(atlas, view) * 0.65 + rainGridFaces(atlas, -view) * 0.35)
-        * (light_volume_info.falloff_intensity.w / max(lit, 0.1));
+    var map_sun = 0.0;
+    var light = (grid_faces(atlas, view, map_sun) * 0.65 + grid_faces(atlas, -view, map_sun) * 0.35)
+        * light_volume_info.falloff_intensity.w;
     if (rain.grid.z > 0.5) light *= light;
+    var sun = float3(0.0);
+    if (relit_sky_on()) {
+        let share = relit_share(atlas, map_sun);
+        let toSun = dot(view, rain.sky[7].xyz);
+        let facing = toSun > 0.0 ? 0.65 * toSun : -0.35 * toSun;
+        light *= relit_gain(relit_side(view) * 0.65 + relit_side(-view) * 0.35, facing, share);
+        sun = relit_sun(facing, share);
+    }
     // The weather light on the world around the drop (weather_light_tint); drops fall in the open, so all of it.
+    // The relit sun lies on top of it, dimmed by the host.
     let packed = uint(rain.grid.w);
     if (packed != 0u) {
         let hue = float3(packed & 255u, (packed >> 8u) & 255u, (packed >> 16u) & 255u);
@@ -49,7 +51,7 @@ float3 rainLight(float3 world, float3 view, float skyBias) {
         light = hue * (dot(light, luminance) / max(dot(hue, luminance), 1.0));
     }
     let tint = rain.color.rgb / max(max(rain.color.r, rain.color.g), max(rain.color.b, 0.001));
-    return lerp(open, light * tint * rain.grid.y + open * 0.06, smoothstep(0.02, 0.2, lit));
+    return lerp(open, (light + sun) * tint * rain.grid.y + open * 0.06, smoothstep(0.02, 0.2, lit));
 }
 
 DropOut ponlaiStreak(RainParticle drop, uint vertex) {

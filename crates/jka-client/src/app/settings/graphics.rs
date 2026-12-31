@@ -469,31 +469,14 @@ impl App {
         let noon_intensity = authored.map_or(defaults.sun_intensity, |sun| sun.2);
         let noon_yaw = authored.map_or(defaults.sun_yaw, |sun| sun.0);
         let arc = relighting_celestial_arc(hour, noon_yaw);
-        // The relit sun follows the sky that draws it: under the Ponlai sky (r_skyBackend 2) its
-        // height is upstream DayCycle.ts `sunElevation` (noon 52 degrees,
-        // asin(sin 52 cos((h - 12) / 24 tau))), so an hour shows upstream's sky for that hour; the
-        // map's arc keeps the yaw. Otherwise the artistic arc (noon 60 degrees).
-        let (elevation, noon_elevation) = if self.video.sky_backend == 2 {
-            const NOON: f32 = 52.0;
-            ((NOON.to_radians().sin() * ((hour - 12.0) / 24.0 * std::f32::consts::TAU).cos()).asin().to_degrees(), NOON)
-        } else {
-            (arc.sun_elevation, 60.0)
-        };
-        let daylight = (elevation.to_radians().sin() / noon_elevation.to_radians().sin()).clamp(0.0, 1.0);
-        (arc.sun_yaw, elevation, noon_intensity * daylight)
+        // The strength above the air. The renderer dims a low sun, for every sky (`Renderer::sun_through_air`);
+        // dimming it here too left dusk unlit.
+        (arc.sun_yaw, arc.sun_elevation, noon_intensity)
     }
 
+    /// Above the air, as in `automatic_relighting_sun`.
     fn manual_sun_intensity(&self) -> f32 {
-        let noon = self.map_sun_editor_values().map_or(crate::ui::VideoSettings::default().sun_intensity, |sun| sun.2);
-        noon * (self.video.sun_pitch.to_radians().sin() / 60_f32.to_radians().sin()).clamp(0.0, 1.0)
-    }
-
-    /// The relit sun follows the sky that draws it (Ponlai's DayCycle sun, else the artistic arc):
-    /// a sky backend change reapplies the current hour.
-    pub(in crate::app) fn reapply_relighting_sun_for_sky(&mut self) {
-        if self.video.sky_sun_custom {
-            self.apply_relighting_celestial_time(self.relight_clock_effective.unwrap_or(self.video.relight_time));
-        }
+        self.map_sun_editor_values().map_or(crate::ui::VideoSettings::default().sun_intensity, |sun| sun.2)
     }
 
     /// Apply one point on the existing artistic sun/moon arc. The caller chooses
@@ -506,7 +489,6 @@ impl App {
         if self.video.sun_time_locks & crate::ui::VideoSettings::SUN_LOCK_PITCH != 0 {
             self.video.sun_pitch = pitch;
         }
-        // A hand-placed sun has no hour: its brightness follows its elevation.
         self.video.sun_intensity = if self.video.sun_time_locks & crate::ui::VideoSettings::SUN_LOCK_PITCH != 0 {
             intensity
         } else {
@@ -518,8 +500,8 @@ impl App {
         self.sun_custom_initialized = true;
     }
 
-    /// Both Sky padlocks closed: the map's sun and moon. Relighting goes back
-    /// off unless another sun or moon change still needs it.
+    /// Both Sky padlocks closed: the map's sun and moon, with relighting left as it is
+    /// ("World lighting" on Relighting alone turns it on or off).
     pub(in crate::app) fn lock_sun_to_map(&mut self) {
         let d = crate::ui::VideoSettings::default();
         let map = self.map_sun_editor_values();
@@ -538,16 +520,9 @@ impl App {
         if let Some((yaw, pitch, intensity, _)) = map {
             (v.sun_yaw, v.sun_pitch, v.sun_intensity) = (yaw, pitch, intensity);
         }
-        let sky = &v.blue_water_environment;
-        let still_edited = v.sun_lighting != d.sun_lighting || v.relight_sun_color_mode == 2
-            || sky.moon_phase != d.blue_water_environment.moon_phase || sky.moon_intensity_custom;
-        if v.sun_override && !still_edited {
-            self.set_relighting_mode(0);
-        } else {
-            self.sync_post_effects();
-            self.mark_config_dirty();
-            self.publish_ui();
-        }
+        self.sync_post_effects();
+        self.mark_config_dirty();
+        self.publish_ui();
     }
 
     /// Open the time padlock (closing the position one): the sun and moon
@@ -577,7 +552,6 @@ impl App {
         self.video.blue_water_environment.moon_custom = false;
         self.video.sun_time_locks |= follow;
         self.apply_relighting_celestial_time(hour);
-        self.enable_sky_relighting();
         self.sync_post_effects();
         self.mark_config_dirty();
         self.publish_ui();
@@ -587,7 +561,6 @@ impl App {
     /// where they are until a slider moves them.
     pub(in crate::app) fn unlock_sun_position(&mut self) {
         self.hold_sun_position();
-        self.enable_sky_relighting();
         self.sync_post_effects();
         self.mark_config_dirty();
         self.publish_ui();
@@ -853,24 +826,30 @@ impl App {
     /// Set the player's own wind; doing so selects custom wind.
     pub(in crate::app) fn set_weather_wind(&mut self, wind: crate::ocean::AtmosphericWind) {
         self.video.weather_wind = wind.sanitize();
-        self.video.weather_wind_custom = true;
+        self.video.weather_wind_source = crate::ui::WindSource::Custom;
         self.apply_weather_wind();
     }
 
-    pub(in crate::app) fn set_weather_wind_custom(&mut self, custom: bool) {
-        self.video.weather_wind_custom = custom;
+    pub(in crate::app) fn set_weather_wind_source(&mut self, source: crate::ui::WindSource) {
+        self.video.weather_wind_source = source;
         self.apply_weather_wind();
     }
 
     fn apply_weather_wind(&mut self) {
+        self.push_weather_wind();
+        self.mark_config_dirty();
+        self.publish_ui();
+    }
+
+    /// Hand the effective wind to the renderer.
+    pub(in crate::app) fn push_weather_wind(&mut self) {
         // OceanSettings retains the simulation-facing copy, but Weather is the
         // only authored/UI source. Keep every ocean instance on the same wind.
-        self.video.ocean_settings.wind = self.effective_weather_wind();
+        self.applied_wind = Some(self.effective_weather_wind());
+        self.normalize_ocean_settings();
         self.sync_post_effects();
         self.render_command(RenderCommand::SetOceanSettings(self.effective_ocean_settings()));
         self.publish_authored_oceans();
-        self.mark_config_dirty();
-        self.publish_ui();
     }
 
     pub(in crate::app) fn set_weather_wind_speed(&mut self, value: f32) {
@@ -909,13 +888,6 @@ impl App {
         let legacy_snow = self.world_effects.snow_override();
         let legacy_atmosphere = self.world_effects.atmosphere_override();
         let weather_wind = self.effective_weather_wind();
-        // Dust and gust wisps have no place in snow or acid rain.
-        let weather = self.effective_weather_type();
-        let wind_visuals = if matches!(weather, crate::world_effects::WeatherType::Snow | crate::world_effects::WeatherType::AcidRain) {
-            0.0
-        } else {
-            self.video.wind_visuals
-        };
         let effective = self.video.effective_relighting();
         let effects = PostEffects {
             view_projection: self.video.view_projection,
@@ -1002,7 +974,6 @@ impl App {
         blue_water_environment: effective.blue_water_environment,
             ponlai_clouds: self.video.ponlai_clouds,
             weather_wind,
-            wind_visuals,
             wind_debris: self.video.wind_visuals,
             rain: legacy_rain.is_some(),
             rain_intensity: legacy_rain.map_or(self.video.rain_intensity, |rain| rain.intensity),
@@ -1958,6 +1929,7 @@ impl App {
         settings.lake.wake_strength = if settings.interaction {
             settings.interaction_strength.clamp(0.0, 10.0)
         } else { 0.0 };
+        settings.tidewater.frozen = self.effective_frozen();
         // A map (jaPRO) ocean drives Tidewater's simulation: one FFT for every pool, so the
         // map's waves are the shared waves.
         if let (Some(ocean), Some(sea)) = (self.authored_oceans.first(), self.drawn_sailing_sea()) {
@@ -2055,7 +2027,6 @@ impl App {
         } else {
             Vec::new()
         };
-        let mut map_wind_changed = false;
         if let Some(session) = &self.game_session {
             // jaPRO sailing prediction runs the server's own analytic ocean;
             // push each changed CS_SAILING_OCEANS string into the native BG state.
@@ -2073,7 +2044,6 @@ impl App {
                 let bytes = session.client_game.configstring(CS_WEATHER + index as u16);
                 if bytes != self.sailing_weather_states[index].as_deref() {
                     self.sailing_weather_states[index] = bytes.map(<[u8]>::to_vec);
-                    map_wind_changed = true;
                     if let Some(bytes) = bytes {
                         jka_movement::sailing_apply_weather_state(index, bytes);
                     }
@@ -2102,10 +2072,6 @@ impl App {
             self.publish_authored_oceans();
             // Tidewater takes the map ocean through the shared settings.
             self.render_command(RenderCommand::SetOceanSettings(self.effective_ocean_settings()));
-            map_wind_changed = true;
-        }
-        if map_wind_changed && !self.video.weather_wind_custom {
-            self.sync_post_effects();
         }
         self.publish_sailing_sea();
         if let Some(net) = &self.net {
@@ -2201,6 +2167,7 @@ impl App {
                 self.set_fog_strength(self.video.fog_strength + direction as f32 * 0.5);
             }
             ui::ENV_ROW_CLOUDS => {
+                self.video.clouds_auto = false;
                 self.video.ponlai_clouds = !self.video.ponlai_clouds;
                 self.sync_post_effects();
                 self.mark_config_dirty();
@@ -2374,7 +2341,10 @@ fn relighting_celestial_arc(hour: f32, noon_sun_yaw: f32) -> RelightingCelestial
     let sun_yaw = (noon_sun_yaw + (time - 12.0) * 15.0).rem_euclid(360.0);
     // Sunrise 06:00, solar noon 12:00, sunset 18:00, midnight below horizon.
     // Blue Water uses a sky azimuth convention rotated +90 degrees from Q3 yaw.
-    let sun_elevation = 60.0 * ((time - 6.0) * std::f32::consts::PI / 12.0).sin();
+    // The height is Ponlai's, whose atmosphere lights the map under every skybox: upstream DayCycle.ts
+    // `sunElevation`, asin(sin 52 cos((h - 12) / 24 tau)).
+    const NOON: f32 = 52.0;
+    let sun_elevation = (NOON.to_radians().sin() * ((time - 12.0) / 24.0 * std::f32::consts::TAU).cos()).asin().to_degrees();
     RelightingCelestialArc {
         sun_yaw,
         sun_elevation,
@@ -2399,7 +2369,7 @@ mod relighting_clock_tests {
     fn midnight_moon_visible_noon_sun_visible_and_day_wraps() {
         let noon = relighting_celestial_arc(12.0, 70.0);
         assert!((noon.sun_yaw - 70.0).abs() < 0.01);
-        assert!((noon.sun_elevation - 60.0).abs() < 0.01);
+        assert!((noon.sun_elevation - 52.0).abs() < 0.01);
         assert!(noon.moon_elevation < 0.0);
         let midnight = relighting_celestial_arc(24.0, 70.0);
         assert!(midnight.sun_elevation < 0.0);

@@ -107,6 +107,11 @@ fn cloud_freeze_applies_live_and_retired_sky_choices_are_refused() {
     assert!(app.set_console_cvar("r_blueCloudFreeze", "2").is_err());
     assert!(app.set_console_cvar("r_skyBackend", "1").is_err());
     assert!(app.set_console_cvar("r_clouds", "1").is_err());
+    app.set_console_cvar("r_clouds", "auto").unwrap();
+    app.set_console_cvar("r_we", "heavyrain").unwrap();
+    app.sync_weather_override();
+    assert_eq!(app.video.blue_water_environment.ponlai_weather, 5);
+    assert_eq!(app.console_cvar_value("r_clouds").as_deref(), Some("auto"));
     app.set_console_cvar("r_clouds", "2").unwrap();
     assert!(app.video.ponlai_clouds);
     app.flush_config();

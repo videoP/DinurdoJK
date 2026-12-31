@@ -20,7 +20,11 @@ impl App {
     /// Edit the ocean settings.
     pub(in crate::app) fn edit_shared_ocean(&mut self, edit: impl FnOnce(&mut OceanSettings)) {
         let mut settings = self.video.ocean_settings;
+        let sea = |o: &OceanSettings| [o.waves.height, o.waves.choppiness, o.waves.direction, o.tidewater.fetch, o.tidewater.whitecaps];
+        let before = sea(&settings);
         edit(&mut settings);
+        // A hand-set sea replaces the automatic one.
+        if sea(&settings) != before { settings.tidewater.auto_sea = false; }
         self.video.ocean_settings = settings;
         self.commit_ocean_settings();
     }
@@ -119,8 +123,8 @@ impl App {
         if mode == R::MAP && !map_image {
             rows.note("This map's water has no environment image: it reflects the sky.", Tone::Dim);
         }
-        if o.backend == 4 && o.tidewater.frozen > 0.0 {
-            rows.note("The frozen sea covers its reflections.", Tone::Dim);
+        if self.effective_frozen() > 0.0 {
+            rows.note("The ice covers the water's reflections.", Tone::Dim);
         }
         if mode != R::MAP {
             rows.choice(act(|app, value| if let Value::Index(k) = value { app.edit_shared_ocean(|o| o.reflections.resolution = k.min(2) as u8) }),
@@ -157,20 +161,11 @@ impl App {
         rows.set_default(Some(Value::Bool(true)));
     }
 
-    /// One switch per kind of water: on by default over the Tidewater ocean, off over the other water.
     pub(super) fn sea_haze_row(&self, rows: &mut Rows) {
-        const HELP: &str = "Tidewater's marine air haze and sun rays above water, over every water. Off automatically when map or native fog is active.";
-        let backend = self.video.ocean_settings.backend;
-        if self.video.ocean && backend == 4 {
-            rows.switch(act(|app, value| if let Value::Bool(on) = value { app.edit_shared_ocean(|o| o.tidewater.ponlai_haze = on) }),
-                "Sea haze", "Haze over the sea, under any sky. The Ponlai sky brings its own; other skies get Tidewater's marine air haze and sun rays, which turn off while map or native fog is active.",
-                "r_tidewaterPonlaiHaze", self.video.ocean_settings.tidewater.ponlai_haze);
-            rows.set_default(Some(Value::Bool(true)));
-        } else {
-            rows.switch(act(|app, value| if let Value::Bool(on) = value { app.edit_shared_ocean(|o| o.sea_haze = on) }),
-                "Sea haze", HELP, "r_seaHaze", self.video.ocean_settings.sea_haze);
-            rows.set_default(Some(Value::Bool(false)));
-        }
+        rows.switch(act(|app, value| if let Value::Bool(on) = value { app.edit_shared_ocean(|o| o.sea_haze = on) }),
+            "Sea haze", "Blends distant water into the horizon. Shared by all water types and skyboxes.",
+            "r_seaHaze", self.video.ocean_settings.sea_haze);
+        rows.set_default(Some(Value::Bool(false)));
     }
 
     fn caustics_row(&self, rows: &mut Rows, water: Water) {
@@ -393,7 +388,9 @@ impl App {
         if tidewater {
             let wind_mps = self.effective_weather_wind().speed / OCEAN_UNITS_PER_METER;
             rows.choice(act(|app, value| if let Value::Index(k) = value {
-                    if let Some(p) = TidewaterSettings::CONDITIONS.get(k) {
+                    if k == TidewaterSettings::CONDITIONS.len() {
+                        app.edit_shared_ocean(|o| o.tidewater.auto_sea = true);
+                    } else if let Some(p) = TidewaterSettings::CONDITIONS.get(k) {
                         // Batch both settings into the existing shared wind setter:
                         // one coherent ocean snapshot plus weather/sky publication.
                         TidewaterSettings::apply_conditions(&mut app.video.ocean_settings, k);
@@ -401,14 +398,16 @@ impl App {
                         app.set_weather_wind_speed(p.wind * OCEAN_UNITS_PER_METER);
                     }
                 }),
-                "Sea state", "Tidewater Calm, Breezy, Choppy and Storm waves. Sets the weather's wind, wave height and chop plus fetch and whitecaps. Leaves headings and clarity alone.",
-                "", &["Calm", "Breezy", "Choppy", "Storm"], TidewaterSettings::conditions_index(o, wind_mps));
+                "Sea state", "Tidewater Calm, Breezy, Choppy and Storm waves. Sets the weather's wind, wave height and chop plus fetch and whitecaps. Automatic leaves the wind alone and sets the rest from it, between Calm and Storm, as it changes, with the swell running downwind. Leaves clarity alone.",
+                "r_tidewaterAutoSea", &["Calm", "Breezy", "Choppy", "Storm", "Automatic"],
+                if o.tidewater.auto_sea { TidewaterSettings::CONDITIONS.len() } else { TidewaterSettings::conditions_index(o, wind_mps) });
             // No default preset reset: archived shared settings can describe a custom sea.
             rows.set_default(None);
         }
         if !tidewater {
             tw!("Wave height (m)", "How far lake waves reach above and below the still water; 0 is flat. Above the default, taller waves are also longer and faster. Lakes only: the ocean keeps its own wave height. With Source shader hints on, each pool's shader scales it, up to 1 m.",
                 "r_lakeWaveHeight", lake.wave_height; 0.0, crate::ocean::LakeSettings::MAX_WAVE_HEIGHT, 0.01);
+            self.frozen_rows(rows);
             return;
         }
         let max_height = TidewaterSettings::height_for_swell(2.0).min(60.0);
@@ -422,7 +421,7 @@ impl App {
             tw!("Fetch (km)", "Distance the wind has blown over open water: longer fetch, longer and higher waves.", "r_tidewaterFetch", tidewater.fetch; 5.0, 2000.0, 1.0);
             rows.logarithmic_last();
             tw!("Choppiness", "Shared horizontal displacement strength. Tidewater maps the shared default to 0.9 and caps its own chop at 1.6.", "r_blueWaterChoppiness", waves.choppiness; 0.0, 4.0, 0.01);
-            tw!("Swell direction", "Shared ocean swell heading. The local wind sea follows Weather; the long swell follows this heading unless map authoring overrides it.", "r_blueWaterDirection", waves.direction; -180.0, 180.0, 1.0);
+            tw!("Swell direction", "Shared ocean swell heading. The local wind sea follows Weather; the long swell follows this heading unless map authoring overrides it. Sea state Automatic sets it downwind.", "r_blueWaterDirection", waves.direction; -180.0, 180.0, 1.0);
             tw!("Whitecaps", "More whitecaps form at less compression and last longer. Independent of post-simulation foam brightness/gain.", "r_tidewaterWhitecaps", tidewater.whitecaps; 0.0, 1.0, 0.01);
             tw!("Calm streaks", "Smooth lanes along the wind where the fine ripples fade out. 1 is the original Tidewater strength; 0 removes them (no cost).", "r_tidewaterSlicks", tidewater.slicks; 0.0, 1.0, 0.05);
             tw!("Wind foam lines", "Long thin lines of foam drawn out by the wind, thicker as it rises. Needs about 5 m/s. 0 removes them (no cost).", "r_tidewaterWindFoam", tidewater.wind_foam; 0.0, 2.0, 0.05);
@@ -443,18 +442,36 @@ impl App {
             tw!("Breaker strength", "Scale the height of breaking waves and the energy of the wash. Zero disables surf.", "r_tidewaterShoreStrength", tidewater.shore_strength; 0.0, 3.0, 0.05);
             tw!("Foam gain", "Shared post-simulation foam strength. Changes visible coverage without regenerating the spectrum.", "r_oceanFoamGain", foam_gain; 0.0, 16.0, 0.05);
         }
-        tw!("Frozen ocean", "0 off (no cost). Above 0, slush covers the whole sea, calms the waves and darkens the water below; the value is how much of it carries pancake floes, in patches (1 everywhere).", "r_tidewaterFrozen", tidewater.frozen; 0.0, 1.0, 0.05);
-        if o.tidewater.frozen > 0.0 {
-            tw!("Floe size", "Pancake floe size over the original study (1: 0.3-1.6 m floes repeating every 6 m; 3: 1-5 m, every 18 m).", "r_tidewaterFrozenFloeScale", tidewater.floe_scale; 0.25, 10.0, 0.05);
-        }
+        self.frozen_rows(rows);
         if waves {
             rows.switch(act(|app, value| if let Value::Bool(on) = value { app.edit_shared_ocean(|o| o.tidewater.map_authoring = on) }),
-                "Map-authored sea state", "Let the first real map/server-authored ocean override wave headings and multiply wave height, chop and whitecaps without changing the saved shared controls.",
+                "Map-authored sea state", "Use the first authored ocean's swell direction and scale wave height, chop and whitecaps. Wind direction always follows Weather.",
                 "r_tidewaterMapAuthoring", o.tidewater.map_authoring);
             rows.set_default(Some(Value::Bool(d.tidewater.map_authoring)));
             if o.tidewater.map_authoring && !self.authored_oceans.is_empty() {
                 rows.note("Map sea state active. Displayed sliders are saved shared values; the map modifies the effective Tidewater sea.", Tone::Dim);
             }
+        }
+    }
+
+    /// r_waterFrozen, shared by lakes and Tidewater. Padlocked it follows `r_we snow`.
+    fn frozen_rows(&self, rows: &mut Rows) {
+        let o = &self.video.ocean_settings;
+        let locked = o.tidewater.frozen < 0.0;
+        let shown = self.effective_frozen();
+        rows.slider(act(|app, value| if let Value::Number(n) = value { app.edit_shared_ocean(|o| o.tidewater.frozen = n) }),
+            "Frozen water", "Slush covers lakes and the Tidewater ocean and calms them; the value is how much of it carries pancake floes, in patches (1 everywhere). Locked, the water freezes while it snows (r_we snow). Unlock to set your own; 0 is off (no cost).",
+            "r_waterFrozen", shown, 0.0, 1.0, 0.05);
+        rows.display_last(&if shown > 0.0 { format!("{shown:.2}") } else { "Off".to_owned() });
+        rows.lock_last(act(|app, value| if let Value::Bool(on) = value {
+            let frozen = if on { crate::ocean::FROZEN_BY_WEATHER } else { app.effective_frozen() };
+            app.edit_shared_ocean(|o| o.tidewater.frozen = frozen)
+        }), locked);
+        if shown > 0.0 {
+            rows.slider(act(|app, value| if let Value::Number(n) = value { app.edit_shared_ocean(|o| o.tidewater.floe_scale = n) }),
+                "Floe size", "Pancake floe size over the original study (1: 0.3-1.6 m floes repeating every 6 m; 3: 1-5 m, every 18 m).",
+                "r_waterFrozenFloeScale", o.tidewater.floe_scale, 0.25, 10.0, 0.05);
+            rows.set_default(Some(Value::Number(crate::ocean::OceanSettings::default().tidewater.floe_scale)));
         }
     }
 

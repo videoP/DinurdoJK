@@ -166,8 +166,6 @@ pub enum ScreenShader {
     /// Drops and splashes.
     Rain,
     Snow,
-    /// Motes and wisps.
-    WindVisuals,
     /// Sand, dirt, gravel and leaves off the map's ground.
     GroundDebris,
     Atmosphere,
@@ -230,7 +228,6 @@ impl ScreenShader {
             ShadowCaster => (slang!("lighting/shadow"), &[&[0], SURFACE]),
             Rain => (slang!("sky_weather/rain"), &[CAMERA, &[0, 1, 2, 3, 4, 5, 6]]),
             Snow => (slang!("sky_weather/snow"), &[CAMERA, &[0, 1]]),
-            WindVisuals => (slang!("sky_weather/wind_visuals"), &[CAMERA, &[0, 1, 2, 3]]),
             GroundDebris => (slang!("sky_weather/ground_debris"), &[CAMERA, &[0, 1, 2, 3, 4, 5]]),
             Atmosphere => (slang!("sky_weather/atmosphere"), &[CAMERA, &[0]]),
             RainGlass => (slang!("sky_weather/rain_glass"), &[&[0, 1, 2, 3, 4, 5]]),

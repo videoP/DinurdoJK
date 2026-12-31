@@ -1,5 +1,6 @@
-// Sea fog that rolls in over the shore (r_rollingFog), marched in the manner of lava_fog.slang. It lies on the sea,
-// comes ashore with a ragged front and trails off inland. Height, light and droplet phase are Ponlai's sea fog
+// Sea fog that rolls in over the shore (r_rollingFog). It lies on the sea, comes ashore with a ragged front and
+// trails off inland. Its billows are a flat pattern, so rolling_fog_layer_fs writes them into a small texture once a
+// frame, and the fog over a place falls off with height by a polynomial, so a few long slices of the ray add it up exactly. Height, light and droplet phase are Ponlai's sea fog
 // (vendor/ponlai haze-look.json `seaFog`, haze-light `hazeDropletPhase`).
 // Lengths are metres unless named otherwise.
 
@@ -15,8 +16,9 @@ struct RollingFog {
     float4 roll;   // x how far inland the front is, y z the flow's two phases, w their cycle count
     float4 to_sun;
     float4 sun;    // rgb
-    float4 sky;    // rgb mean sky light, used where atlas.w is 0
+    float4 sky;    // rgb mean sky light, used where atlas.w is 0; w 1 under a painted sky, which nothing grades
     float4 atlas;  // xy texel size, z top mip, w 1 with an atlas
+    float4 levels[3]; // squares of the layer texture around the eye: xy corner (m), z texel (m)
 };
 
 [[vk::binding(0, 0)]] ConstantBuffer<CloudView> view;
@@ -35,6 +37,7 @@ struct RollingFog {
 [[vk::binding(8, 0)]] ConstantBuffer<DjkWaterGrade> water_grade;
 [[vk::binding(9, 0)]] Texture3D<float4> water_grade_lut;
 [[vk::binding(10, 0)]] Texture2D<float4> picture; // the march, at half the screen's size each way
+[[vk::binding(11, 0)]] Texture2D<float4> layer_texture; // r banks, g billows, b wisps; the levels side by side
 // DJK_WATER_GRADE
 
 static const float M = 0.0254; // metres per map unit
@@ -49,11 +52,16 @@ static const float TOPPLE = 0.8;
 // Width of the front, and how far its tongues reach past each other.
 static const float FRONT = 22.0;
 static const float TONGUES = 34.0;
-static const float CONTACT = 1.0;
-static const float STEP_BIAS = 80.0; // map units
-static const int STEPS = 16;
-// Share of a step that the noise is blurred over. Below 1 the billows stay crisp from afar.
-static const float CRISP = 0.4;
+static const float STEP_BIAS = 200.0; // map units
+static const int SLICES = 8;
+// Metres at which the air has taken all but a third of the fog's own look, and the sea's horizon shows instead.
+static const float FADE = 1100.0;
+// As in rolling_fog.rs: texels a side of a level, and how much coarser each is than the last.
+static const float LAYER_SIDE = 384.0;
+static const float LAYER_RATIO = 4.25;
+static const float WHITEST = 0.62; // linear
+// Share of a slice that the billows are blurred over. Below 1 they stay crisp from afar.
+static const float CRISP = 0.07;
 
 struct FogOut { float4 position : SV_Position; };
 
@@ -99,41 +107,94 @@ float2 flowing(float2 at, float2 inland, float scale, float width) {
     return lerp(b, a, share);
 }
 
-// Density (1/m) at a render position, the height of the fog there, and how far it is on a billow's crest (0..1).
-// `width` is what the noise is blurred over.
-float3 fog_at(float3 p, float width) {
-    float h = max((p.y - fog.shape.x) * M, 0.0);
+// One texel of the layer: the billows where it lies, as fine as it can hold.
+[shader("fragment")]
+float4 rolling_fog_layer_fs(FogOut input) : SV_Target0 {
+    int index = int(input.position.x / LAYER_SIDE);
+    float4 level = fog.levels[index];
+    float2 at = level.xy + (input.position.xy - float2(float(index) * LAYER_SIDE, 0.0)) * level.z;
+    float2 inland = coast_map.SampleLevel(fog_clamp, (at / M - fog.window.xy) * fog.window.zw, 0.0).ba;
+    return float4(flowing(at, inland, BANK_SCALE, level.z).r, flowing(at, inland, BILLOW_SCALE, level.z), 1.0);
+}
+
+float3 layer_level(float2 at, int index) {
+    float4 level = fog.levels[index];
+    float2 texel = clamp((at - level.xy) / level.z, 0.5, LAYER_SIDE - 0.5);
+    return layer_texture.SampleLevel(fog_clamp, float2((texel.x + float(index) * LAYER_SIDE) / (3.0 * LAYER_SIDE), texel.y / LAYER_SIDE), 0.0).rgb;
+}
+
+// Banks, billows and wisps at a place (m), blurred over `width`. Each level gives way to the next well inside its edge.
+float3 layer_at(float2 at, float width) {
+    float2 away = abs(at - view.camera.xz * M);
+    float half_side = 0.5 * LAYER_SIDE * fog.levels[0].z;
+    float wanted = max(max(away.x, away.y) / (0.6 * half_side), width / (1.5 * fog.levels[0].z));
+    float level = clamp(log2(max(wanted, 1.0)) / log2(LAYER_RATIO), 0.0, 2.0);
+    int index = min(int(level), 1);
+    float next = saturate((level - float(index)) * 3.0);
+    if (next <= 0.0) { return layer_level(at, index); }
+    if (next >= 1.0) { return layer_level(at, index + 1); }
+    return lerp(layer_level(at, index), layer_level(at, index + 1), next);
+}
+
+// The falloff k * k * (3 - 2 * k), added up from the top (k = 0) down.
+float fallen(float k) { return k * k * k * (1.0 - 0.5 * k); }
+
+struct Slice {
+    float amount; // optical depth
+    float density; // 1/m where its fog is
+    float top;    // of the fog here, metres over the sea
+    float height; // where in it the slice's fog is
+    float crest;  // how far it is on a billow's crest, 0..1
+};
+
+// The fog on a piece of the ray around render position `p`, `run` metres long, that goes from height `from` to `to`.
+// `width` is what the billows are blurred over.
+Slice slice_at(float3 p, float from, float to, float run, float width) {
+    Slice none = { 0.0, 0.0, 0.0, 0.0, 0.0 };
     float4 coast = coast_map.SampleLevel(fog_clamp, (p.xz - fog.window.xy) * fog.window.zw, 0.0);
     float inland = -coast.r;
-    if (inland > fog.roll.x + FRONT + 0.5 * TONGUES) { return float3(0.0); }
-    // Under a roof, or in the ground.
-    float open = coast.g < 0.3 ? 1.0 : smoothstep(coast.g - 1.0, coast.g, h);
-    if (open <= 0.0) { return float3(0.0); }
+    if (inland > fog.roll.x + FRONT + 0.5 * TONGUES) { return none; }
+    // None under a roof, or in the ground.
+    float foot = coast.g < 0.3 ? 0.0 : coast.g - 0.5;
+    float low = max(min(from, to), foot);
+    float high = max(max(from, to), foot);
+    if (high <= foot && foot > 0.0) { return none; }
 
-    float2 at = p.xz * M - coast.ba * (h * TOPPLE);
-    float bank = smoothstep(0.2, 0.8, flowing(at, coast.ba, BANK_SCALE, width).r);
+    float3 shape = layer_at(p.xz * M - coast.ba * (0.5 * (low + high) * TOPPLE), width);
+    float bank = smoothstep(0.2, 0.8, shape.r);
     float cover = 1.0 - smoothstep(-FRONT, FRONT, inland - fog.roll.x + (0.5 - bank) * TONGUES);
-    if (cover <= 0.0) { return float3(0.0); }
+    if (cover <= 0.0) { return none; }
     // Thick over the sea, lower and thinner the farther it has come over land.
     float landed = smoothstep(-90.0, 70.0, inland);
-    float top = fog.shape.y * lerp(1.0, 0.3, landed) * lerp(0.55, 1.1, bank) * lerp(0.35, 1.0, cover);
-    if (h >= top) { return float3(0.0); }
-    float2 billow = flowing(at, coast.ba, BILLOW_SCALE, width);
-    float crest = smoothstep(0.25, 0.75, billow.r);
-    top *= lerp(0.5, 1.0, crest);
-    float k = saturate(1.0 - h / top);
-    float wisps = lerp(1.0, 1.7 * smoothstep(0.2, 0.8, billow.g), lerp(0.35, 0.9, landed));
-    float density = cover * open * k * k * (3.0 - 2.0 * k) * wisps * lerp(1.0, 0.4, landed) * lerp(0.6, 1.2, bank);
-    return float3(density * fog.shape.z, top, crest);
+    float crest = smoothstep(0.25, 0.75, shape.g);
+    float top = fog.shape.y * lerp(1.0, 0.3, landed) * lerp(0.55, 1.1, bank) * lerp(0.35, 1.0, cover) * lerp(0.5, 1.0, crest);
+    if (low >= top) { return none; }
+    float wisps = lerp(1.0, 1.7 * smoothstep(0.2, 0.8, shape.b), lerp(0.35, 0.9, landed));
+    float thick = fog.shape.z * cover * wisps * lerp(1.0, 0.4, landed) * lerp(0.6, 1.2, bank);
+
+    // Along a slope the fog is what lies between the two heights; along the level it is the same all the way.
+    float climb = abs(to - from);
+    float height = 0.5 * (low + min(high, top));
+    float k = saturate(1.0 - height / top);
+    float share = k * k * (3.0 - 2.0 * k);
+    float filled = climb > 0.1 ? top * (fallen(saturate(1.0 - low / top)) - fallen(saturate(1.0 - high / top))) / climb : share;
+    Slice o = { thick * filled * run, thick * share, top, height, crest };
+    return o;
 }
 
 float lobe(float g, float nu) { return (1.0 - g * g) / (12.566370614 * pow(max(1.0 + g * g - 2.0 * g * nu, 1e-4), 1.5)); }
 
 float3 sky_light() {
     if (fog.atlas.w < 0.5) { return fog.sky.rgb; }
-    // `twSampleUpSky`: the roughest level of the atlas, straight up.
-    float2 uv = float2(16.0 * 1.5 + 6.0 * 3.0 * 16.0, 4.0 * (exp2(fog.atlas.z) - 16.0) + 16.0 * 0.5) * fog.atlas.xy;
-    return sky_atlas.SampleLevel(fog_clamp, uv, 0.0).rgb;
+    // `twSampleUpSky`'s level, the atlas at its roughest: six faces, three to a row, up in the middle of the first.
+    // Fog is lit from the horizon as much as from above, which is most of its light at sunrise.
+    float2 corner = float2(6.0 * 3.0 * 16.0, 4.0 * (exp2(fog.atlas.z) - 16.0));
+    float3 around = float3(0.0);
+    for (int i = 0; i < 4; i++) {
+        around += sky_atlas.SampleLevel(fog_clamp, (corner + 16.0 * float2((i & 1) != 0 ? 2.5 : 0.5, (i >> 1) != 0 ? 1.5 : 0.5)) * fog.atlas.xy, 0.0).rgb;
+    }
+    float3 up = sky_atlas.SampleLevel(fog_clamp, (corner + 16.0 * float2(1.5, 0.5)) * fog.atlas.xy, 0.0).rgb;
+    return 0.5 * up + 0.125 * around;
 }
 
 [shader("fragment")]
@@ -163,31 +224,36 @@ float4 rolling_fog_fs(FogOut input) : SV_Target0 {
     sky = lerp(sky, float3(dot(sky, float3(0.2126, 0.7152, 0.0722))), 0.5);
 
     float level = length(ray.xz);
-    float grow = pow((end + STEP_BIAS) / (start + STEP_BIAS), 1.0 / float(STEPS));
+    float grow = pow((end + STEP_BIAS) / (start + STEP_BIAS), 1.0 / float(SLICES));
     float edge = start + STEP_BIAS;
     float through = 1.0;
+    float alpha = 0.0;
     float3 light = float3(0.0);
-    for (int i = 0; i < STEPS; i++) {
+    for (int i = 0; i < SLICES; i++) {
         float stride = edge * (grow - 1.0);
-        float t = edge - STEP_BIAS + 0.5 * stride;
+        float near = edge - STEP_BIAS;
         edge *= grow;
-        float3 p = eye + ray * t;
-        float3 here = fog_at(p, max(CRISP * stride * level * M, 0.3));
-        if (here.x <= 0.0) { continue; }
-        float tau = here.x * stride * M * smoothstep(0.0, CONTACT, (reach - t) * M);
-        float h = max((p.y - fog.shape.x) * M, 0.0);
-        float out_tau = here.x * max(here.y - h, 0.0) / max(fog.to_sun.y, 0.05);
+        float t = near + 0.5 * stride;
+        float2 heights = max((eye.y + ray.y * float2(near, near + stride) - fog.shape.x) * M, 0.0);
+        Slice here = slice_at(eye + ray * t, heights.x, heights.y, stride * M, max(CRISP * stride * level * M, 0.3));
+        if (here.amount <= 0.0) { continue; }
+        float out_tau = here.density * (here.top - here.height) / max(fog.to_sun.y, 0.05);
         float sun = dot(octaves, exp(-out_tau * float4(1.0, 0.5, 0.25, 0.125)));
         // The sky lights the top of the fog more than its foot, and a crest more than the folds around it.
-        float3 lit = (fog.sun.rgb * sun + sky * lerp(0.75, 1.15, saturate(h / max(here.y, 1.0)))) * lerp(0.72, 1.12, here.z);
-        float left = through * exp(-tau);
-        light += lit * (through - left);
+        float3 lit = (fog.sun.rgb * sun + sky * lerp(0.75, 1.15, saturate(here.height / max(here.top, 1.0)))) * lerp(0.72, 1.12, here.crest);
+        float left = through * exp(-here.amount);
+        // Far fog goes over into the horizon behind it, which has the air's haze already.
+        float far = t * M / FADE;
+        float shown = (through - left) * exp(-far * far);
+        light += lit * shown;
+        alpha += shown;
         through = left;
         if (through < 0.01) { break; }
     }
-    float alpha = 1.0 - through;
     if (alpha < 0.002) { return float4(0.0); }
     float3 shown = djkWaterGrade(light / alpha, float3(0.0), 1.0, fog_clamp);
+    // A painted sky ends at white, and the fog must stay below it.
+    if (fog.sky.w > 0.5) { shown = WHITEST * (1.0 - exp(-shown / WHITEST)); }
     return float4(shown * alpha, alpha);
 }
 
@@ -203,21 +269,35 @@ float4 rolling_fog_lay_fs(FogOut input) : SV_Target0 {
     uint width, height;
     picture.GetDimensions(width, height);
     int2 pixel = int2(input.position.xy);
-    float here = nearness(pixel);
     float2 at = float2(pixel) * 0.5;
     int2 base = int2(floor(at));
     float2 f = at - float2(base);
+    int2 last = int2(int(width), int(height)) - 1;
+    int2 cells[4];
+    float4 marched[4];
+    float4 least = float4(1.0e9);
+    float4 most = float4(0.0);
+    for (int i = 0; i < 4; i++) {
+        cells[i] = min(base + int2(i & 1, i >> 1), last);
+        marched[i] = picture.Load(int3(cells[i], 0));
+        least = min(least, marched[i]);
+        most = max(most, marched[i]);
+    }
+    if (most.a < 0.002) { discard; }
+    // Only where the four differ does it matter which of them lie at this pixel's depth.
+    float4 differ = most - least;
+    bool edge = max(max(differ.r, differ.g), max(differ.b, differ.a)) > 0.01;
+    float here = edge ? nearness(pixel) : 0.0;
     float4 sum = float4(0.0);
     float weights = 0.0;
     for (int i = 0; i < 4; i++) {
-        int2 o = int2(i & 1, i >> 1);
-        float share = (o.x == 1 ? f.x : 1.0 - f.x) * (o.y == 1 ? f.y : 1.0 - f.y);
-        int2 cell = min(base + o, int2(int(width), int(height)) - 1);
-        float there = nearness(cell * 2);
-        // 1 where the distances agree within a few percent.
-        float apart = abs(here - there) / max(max(here, there), 1.0e-7);
-        float weight = (share + 0.02) / (0.02 + apart);
-        sum += picture.Load(int3(cell, 0)) * weight;
+        float weight = ((i & 1) != 0 ? f.x : 1.0 - f.x) * ((i >> 1) != 0 ? f.y : 1.0 - f.y);
+        if (edge) {
+            float there = nearness(cells[i] * 2);
+            // 1 where the distances agree within a few percent.
+            weight = (weight + 0.02) / (0.02 + abs(here - there) / max(max(here, there), 1.0e-7));
+        }
+        sum += marched[i] * weight;
         weights += weight;
     }
     sum /= weights;

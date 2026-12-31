@@ -195,7 +195,7 @@ impl Renderer {
 
     /// The sun on wet surfaces and drops. The relit sun arrives dimmed already.
     pub(in crate::renderer) fn rain_sun(&self) -> scene::DirectionalSun {
-        let mut sun = self.active_sun();
+        let mut sun = self.ground_sun();
         if !self.sun_override { sun.intensity *= 1.0 - self.weather_sun_cut(); }
         sun
     }
@@ -318,12 +318,6 @@ impl Renderer {
                 &self.device,
                 weather.rain.collision_view(),
                 &weather.rain.gpu.air_gap_view,
-                &weather.rain.gpu.wind_noise_view,
-                &weather.rain.gpu.wind_noise_sampler,
-            );
-            weather.wind_visuals.rebuild_field_bind_group(
-                &self.device,
-                weather.rain.collision_view(),
                 &weather.rain.gpu.wind_noise_view,
                 &weather.rain.gpu.wind_noise_sampler,
             );
@@ -466,7 +460,7 @@ impl Renderer {
                     };
                     if self.ocean_extension_active(slot)
                         && eye.y >= world.ocean_bottoms[slot]
-                        && eye.y - wave_offset <= ocean.plane_height && region.contains([eye.x, eye.z]) {
+                        && eye.y - wave_offset <= ocean.plane_height && self.ocean_sky_region(*region).contains([eye.x, eye.z]) {
                         surface = surface.max(ocean.plane_height);
                     }
                 }
@@ -474,31 +468,6 @@ impl Renderer {
         }
         self.camera_water_surface = surface;
         self.water_boxes = boxes;
-    }
-
-    pub(in crate::renderer) fn prepare_wind_visuals_frame(&mut self, frame_time: f32) {
-        if !self.weather.wind_visuals.active() {
-            return;
-        }
-        self.weather
-            .wind_visuals
-            .ensure_render_pipelines(&mut self.pipeline_jobs, &self.device);
-        // TaystJK/Raven weather particles are explicitly outside-only. Reuse the
-        // existing heightfield rather than introducing another indoor/outdoor cache.
-        self.ensure_weather_occlusion();
-        let occlusion = match &self.weather.rain.occlusion {
-            weather::WeatherOcclusionCache::Ready(info) => Some(*info),
-            weather::WeatherOcclusionCache::Pending(_)
-            | weather::WeatherOcclusionCache::Building(_)
-            | weather::WeatherOcclusionCache::Unavailable => None,
-        };
-        self.weather.wind_visuals.prepare(
-            &self.queue,
-            frame_time,
-            self.weather_wind,
-            occlusion,
-            self.ocean_enabled && self.camera_water_surface > NO_WATER_SURFACE,
-        );
     }
 
     pub(in crate::renderer) fn prepare_ground_debris_frame(&mut self, camera: &Camera, frame_time: f32) {
@@ -516,6 +485,12 @@ impl Renderer {
             occlusion,
             sun_intensity: self.rain_sun().intensity,
             encoded_light: self.jk2_legacy_color,
+            sky: self.relit_weather_sky().unwrap_or_default(),
+            open_sky: self.relit_model_sky_sides().filter(|_| self.model_light_volume_live()).map(|sides| {
+                // From above and from the horizon, whose lower half is ground.
+                let ambient = self.relight_ambient_target();
+                std::array::from_fn(|c| sides[2][c] * 0.6 + (sides[0][c] + sides[1][c] + sides[4][c] + sides[5][c]) * 0.05 + ambient[c])
+            }),
         };
         self.weather.ground_debris.prepare(&mut self.pipeline_jobs, &self.device, &self.queue, &frame);
     }
@@ -526,10 +501,13 @@ impl Renderer {
             .ensure_render_pipelines(&mut self.pipeline_jobs, &self.device);
         self.ensure_weather_occlusion();
         let sun = self.rain_sun();
-        // The grid still holds the map's full sun: dim it by about its share of open-air light.
+        self.weather.rain.relit_sky = self.relit_weather_sky().unwrap_or_default();
+        // Without a relit sun in its place the grid holds the map's full one: dim it by about its share of open-air light.
+        let sun_replaced = self.weather.rain.relit_sky[6][3] > 0.0 && self.weather.rain.relit_sky[3][3] > 0.5;
+        let sun_cut = if sun_replaced || self.model_light_volume_live() { 0.0 } else { self.weather_sun_cut() };
         // 24 bits fit a float exactly.
         let sky = if self.rain_weather_light_wanted() { (self.snow_ground_sky_rgb8() & 0xff_ffff) as f32 } else { 0.0 };
-        self.weather.rain.light_grid_look = [0.9 * (1.0 - 0.6 * self.weather_sun_cut()), f32::from(self.jk2_legacy_color), sky];
+        self.weather.rain.light_grid_look = [0.9 * (1.0 - 0.6 * sun_cut), f32::from(self.jk2_legacy_color), sky];
         let world = self.world.as_ref();
         self.weather.rain.ripple_surface = world.is_some_and(|w| !w.vanilla_rain_planes.is_empty())
             || (self.ocean_enabled && matches!(self.ocean_settings.backend, 3 | 4));

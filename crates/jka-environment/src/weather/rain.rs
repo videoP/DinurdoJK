@@ -163,8 +163,10 @@ struct RainRenderUniform {
     // Rain amount, pixel angle and game units per metre.
     ponlai: [f32; 4],
     veil: [f32; 4],
-    /// Light grid on, its scale, encoded light values, reserved.
+    /// Light grid on, its scale, encoded light values, weather light sky color.
     grid: [f32; 4],
+    /// `RainSystem::relit_sky`.
+    sky: [[f32; 4]; 8],
 }
 
 const RAIN_MAX_WATER_VOLUMES: usize = crate::ocean::optics::MAX_VOLUMES;
@@ -322,6 +324,8 @@ pub struct RainSystem {
     light_grid_ready: bool,
     /// Scale of the grid's light, and 1 where its values are display encoded.
     pub light_grid_look: [f32; 3],
+    /// The relit sky as models take it (`relit_model_sky`); zeros while the map is not relit.
+    pub relit_sky: [[f32; 4]; 8],
     /// `r_rainStreaks`: length of the reflection streaks on wet ground.
     pub streaks: f32,
     pub water_ripples: u8,
@@ -421,6 +425,7 @@ impl RainSystem {
             light_grid: true,
             light_grid_ready: false,
             light_grid_look: [1.0, 0.0, 0.0],
+            relit_sky: [[0.0; 4]; 8],
             streaks: 1.0,
             water_ripples: 1,
             ripple_surface: false,
@@ -1032,7 +1037,7 @@ impl RainSystem {
             &wgpu::TextureDescriptor {
                 label: Some("BSP rain exposure and puddle distribution"),
                 size: wgpu::Extent3d { width: built.info.width, height: built.info.height, depth_or_array_layers: 1 },
-                mip_level_count: 1,
+                mip_level_count: if built.field.has_water() { 2 } else { 1 },
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format: wgpu::TextureFormat::Rgba16Float,
@@ -1256,6 +1261,7 @@ impl RainSystem {
             color: [lit.x, lit.y, lit.z, 1.0],
             look: [f32::from(self.acid()), f32::from(camera_underwater), f32::from(self.fast_vertex), 0.85],
             grid: [f32::from(self.light_grid && self.light_grid_ready), self.light_grid_look[0], self.light_grid_look[1], self.light_grid_look[2]],
+            sky: self.relit_sky,
         };
         queue.write_buffer(&self.gpu.render_uniform_buffer, 0, bytemuck::bytes_of(&render));
     }

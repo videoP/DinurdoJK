@@ -505,6 +505,7 @@ impl DynamicModelRenderer {
             entity_sun_relight: None,
             classic_light_linear: false,
             entity_weather_light: None,
+            weather_in_volume: false,
             entity_map_grade: None,
             entity_dlights: Vec::new(),
             studio_lights: Vec::new(),
@@ -1416,8 +1417,19 @@ impl DynamicModelRenderer {
         if weather_light == self.entity_weather_light {
             return;
         }
-        let packed = weather_light.as_ref().map_or([0.0; 4], |o| [o.hue[0], o.hue[1], o.hue[2], 1.0 + o.contribution]);
         self.entity_weather_light = weather_light;
+        self.write_weather_light(queue);
+    }
+
+    pub(in crate::renderer) fn set_weather_in_volume(&mut self, queue: &wgpu::Queue, in_volume: bool) {
+        if in_volume == self.weather_in_volume { return; }
+        self.weather_in_volume = in_volume;
+        self.write_weather_light(queue);
+    }
+
+    fn write_weather_light(&self, queue: &wgpu::Queue) {
+        let packed = self.entity_weather_light.as_ref().filter(|_| !self.weather_in_volume)
+            .map_or([0.0; 4], |o| [o.hue[0], o.hue[1], o.hue[2], 1.0 + o.contribution]);
         queue.write_buffer(&self.entity_lighting_buffer, super::types::ENTITY_WEATHER_LIGHT_OFFSET,
             bytemuck::bytes_of(&packed));
     }

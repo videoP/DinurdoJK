@@ -100,13 +100,14 @@ pub(in crate::renderer) struct CoralLight<'a> {
 #[derive(PartialEq)]
 pub(super) struct CoralLightKey {
     grid: Option<EntityLightGridStamp>,
+    sky: Option<crate::scene::ModelSkyGain>,
     weather: Option<EntityWeatherLight>,
     grade: Option<EntityMapGrade>,
     linear: bool,
 }
 impl CoralLight<'_> {
     pub(super) fn key(&self) -> CoralLightKey {
-        CoralLightKey { grid: self.grid.map(ClassicEntityLightGrid::ambient_stamp), weather: self.weather.cloned(), grade: self.grade, linear: self.linear }
+        CoralLightKey { grid: self.grid.map(ClassicEntityLightGrid::ambient_stamp), sky: self.grid.and_then(|grid| grid.sky_gain), weather: self.weather.cloned(), grade: self.grade, linear: self.linear }
     }
     /// At `position` (engine units).
     pub(super) fn ambient(&self, position: Vec3) -> [u8; 4] {

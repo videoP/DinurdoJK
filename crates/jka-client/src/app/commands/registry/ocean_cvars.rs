@@ -36,7 +36,7 @@ video_scalar_cvars! { SCALAR_DEFINITIONS, commit_ocean_settings;
     }
     APP_R_SEAHAZE {
         name: "r_seaHaze", default: "0", range: "0|1",
-        description: "Tidewater's marine air haze and sun shafts over lakes and stock water too. The Tidewater ocean has its own switch (r_tidewaterAB 128). Off while map fog or a sky's own aerial haze is active. Applies live.",
+        description: "Atmospheric haze over distant water. Shared by all water types and skyboxes. Applies live.",
         kind: CvarType::Bool, field: ocean_settings.sea_haze, archive: 39268
     }
     APP_R_SEABED {
@@ -150,13 +150,13 @@ video_scalar_cvars! { SCALAR_DEFINITIONS, commit_ocean_settings;
         kind: CvarType::Float { min: 0.0, max: 2.0 }, field: ocean_settings.tidewater.spray, archive: 39276
     }
     APP_R_TIDEWATERFROZEN {
-        name: "r_tidewaterFrozen", default: "0",
-        range: "0..1", description: "Tidewater frozen ocean (GLSL Studies pancake ice). 0 off, compiled out of the water shader. Above 0, grease-ice slush covers the whole sea, calms it (short waves, wind sea, chop and whitecaps) and dims the light under the water (no sun shafts or caustics there). The value is the pancake floe coverage: floes gather in patches that grow with it, 1 everywhere. Applies live.",
-        kind: CvarType::Float { min: 0.0, max: 1.0 }, field: ocean_settings.tidewater.frozen, archive: 38206
+        name: "r_waterFrozen", default: "-1",
+        range: "-1..1", description: "Frozen water on lakes and the Tidewater ocean (GLSL Studies pancake ice). -1 follows the weather: frozen while it snows (r_we snow). 0 off, compiled out of the water shaders. Above 0, grease-ice slush covers the water and calms it; the value is the pancake floe coverage, in patches, 1 everywhere. The ocean also darkens below. Applies live.",
+        kind: CvarType::Float { min: -1.0, max: 1.0 }, field: ocean_settings.tidewater.frozen, archive: 38206
     }
     APP_R_TIDEWATERFROZENFLOESCALE {
-        name: "r_tidewaterFrozenFloeScale", default: "3",
-        range: "0.25..10", description: "Tidewater frozen ocean: pancake floe size over the GLSL Studies original (1: 0.3-1.6 m floes in a 6 m repeating tile; 3: 1-5 m floes, 18 m tile). Applies live.",
+        name: "r_waterFrozenFloeScale", default: "3",
+        range: "0.25..10", description: "Frozen water (r_waterFrozen): pancake floe size over the GLSL Studies original (1: 0.3-1.6 m floes in a 6 m repeating tile; 3: 1-5 m floes, 18 m tile). Applies live.",
         kind: CvarType::Float { min: 0.25, max: 10.0 }, field: ocean_settings.tidewater.floe_scale, archive: 38207
     }
     APP_R_TIDEWATERSHOREBREAK {
@@ -176,7 +176,7 @@ video_scalar_cvars! { SCALAR_DEFINITIONS, commit_ocean_settings;
     }
     APP_R_TIDEWATERMAPAUTHORING {
         name: "r_tidewaterMapAuthoring", default: "1",
-        range: "0|1", description: "Tidewater: use the first real map/server-authored ocean's heading, amplitude, wind chop and foam. Does not overwrite archived controls.",
+        range: "0|1", description: "Use the first authored ocean's swell direction, amplitude, chop and foam. Wind direction follows Weather.",
         kind: CvarType::Bool, field: ocean_settings.tidewater.map_authoring, archive: 38194
     }
     APP_R_TIDEWATERSOURCEHINTS {
@@ -186,7 +186,7 @@ video_scalar_cvars! { SCALAR_DEFINITIONS, commit_ocean_settings;
     }
     APP_R_TIDEWATERAB {
         name: "r_tidewaterAB", default: "0",
-        range: "0..65535", description: "Tidewater A/B bits (0 = all on): 1 caustic/light-map producers off, 2 horizon extension off, 4 seabed refraction trace off, 8 waterline off (in every water), 16 half-size caustics in high waves off, 32 shafts off, 64 marine snow off, 128 unused (r_tidewaterPonlaiHaze), 256 lens droplets off (in every water). ShoreBreak cost attribution: 512 break-zone mesh detail off (r_tidewaterBreakDetail 0), 1024 back-face exit pass off, 2048 lip ribbon off, 4096 whitewater spray off. ShoreBreak LODs off (full detail everywhere): 8192 lip ribbon distance LOD, 16384 crest light-column distance LOD, 32768 back-face exit pass over all water within 50 m instead of only the shore field's.",
+        range: "0..65535", description: "Tidewater A/B bits (0 = all on): 1 caustic/light-map producers off, 2 horizon extension off, 4 seabed refraction trace off, 8 waterline off (in every water), 16 half-size caustics in high waves off, 32 shafts off, 64 marine snow off, 128 unused (r_seaHaze), 256 lens droplets off (in every water). ShoreBreak cost attribution: 512 break-zone mesh detail off (r_tidewaterBreakDetail 0), 1024 back-face exit pass off, 2048 lip ribbon off, 4096 whitewater spray off. ShoreBreak LODs off (full detail everywhere): 8192 lip ribbon distance LOD, 16384 crest light-column distance LOD, 32768 back-face exit pass over all water within 50 m instead of only the shore field's.",
         kind: CvarType::Int { min: 0, max: 65535 }, field: ocean_settings.tidewater.ab, archive: 38199
     }
     APP_R_TIDEWATERSHAFTSSTRENGTH {
@@ -269,11 +269,6 @@ video_scalar_cvars! { SCALAR_DEFINITIONS, commit_ocean_settings;
         range: "0|1", description: "Tidewater sea reflection: 0 Tidewater's own, 1 Ponlai's (Water.ts: averaged over the wave slopes too small to see, darkened band at the horizon). Applies live.",
         kind: CvarType::Bool, field: ocean_settings.tidewater.ponlai_reflection, archive: 38203
     }
-    APP_R_TIDEWATERPONLAIHAZE {
-        name: "r_tidewaterPonlaiHaze", default: "1",
-        range: "0|1", description: "Haze over the Tidewater sea, under any sky: the Ponlai sky's own, or Tidewater's marine air haze and sun rays under another sky (off there while map or native fog is active). Applies live.",
-        kind: CvarType::Bool, field: ocean_settings.tidewater.ponlai_haze, archive: 38196
-    }
     APP_R_TIDEWATERPONLAIGLINT {
         name: "r_tidewaterPonlaiGlint", default: "0",
         range: "0|1", description: "Tidewater sun and moon glint: 0 Tidewater's own, 1 Ponlai's (Water.ts: Beckmann sun glint, softer colorless moon glint). Applies live.",
@@ -329,9 +324,31 @@ video_scalar_cvars! { SCALAR_DEFINITIONS, commit_ocean_settings;
         range: "0..1", description: "Lakes / ponds: how far the waves reach above and below the still water, in metres. Above the default, taller waves are also longer and faster. Lakes only; the ocean has r_blueWaterHeight. With source shader hints on, each pool's shader scales it, up to 1. 0 is flat. Applies live.",
         kind: CvarType::Float { min: 0.0, max: 1.0 }, field: ocean_settings.lake.wave_height, archive: 39280
     }
+    APP_R_TIDEWATERAUTOSEA {
+        name: "r_tidewaterAutoSea", default: "0",
+        range: "0|1", description: "Tidewater: sea state follows the wind, between the Calm and Storm presets. While 1 it sets r_blueWaterDirection, r_blueWaterHeight, r_blueWaterChoppiness, r_tidewaterFetch and r_tidewaterWhitecaps; setting those from the console has no effect. Applies live.",
+        kind: CvarType::Bool, field: ocean_settings.tidewater.auto_sea, archive: 39281
+    }
 }
 
 app_cvars! {
+    APP_R_TIDEWATERPONLAIHAZE {
+        runtime: CvarDef::new("r_tidewaterPonlaiHaze", "0", "0|1", "Legacy alias of r_seaHaze.",
+            CvarType::Bool, CvarFlags::NONE, LatchScope::None,
+            |app: &App| CvarScalar::cvar_value(app.video.ocean_settings.sea_haze),
+            |app, value| {
+                app.video.ocean_settings.sea_haze = CvarScalar::from_cvar_value(value)?;
+                app.commit_ocean_settings();
+                Ok(())
+            }),
+        config: CvarBinding {
+            load_video: Some(|_, _, value, context| {
+                if let Some(on) = parse_bool(value) { context.legacy_tidewater_haze = on; }
+            }),
+            ..CvarBinding::NONE
+        },
+        implementations: []
+    }
     APP_R_TIDEWATERWATERCOLOR {
         runtime: CvarDef::new("r_tidewaterWaterColor", "0.55265677 0.77858996 0.83945704", "r g b (0..1)",
             "Tidewater water color: linear RGB transmission through 5m at clarity 1; white transmits, darker channels are absorbed. Scattering and wave crest colors follow it.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
@@ -491,7 +508,7 @@ app_cvars! {
     }
     APP_R_BLUEWATERDIRECTION {
         runtime: CvarDef::new("r_blueWaterDirection", "", "-180.0..=180.0",
-            "Direction waves travel, in degrees from +X toward world +Z.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
+            "Direction the swell travels, in degrees from +X toward map +Y.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
             |app: &App| CvarValue::String(app.video.ocean_settings.waves.direction.to_string()),
             |app, value| App::cvar_set_blue_water_direction(app, APP_R_BLUEWATERDIRECTION.entry.name, &value.to_string()))
             .with_text_setter(App::cvar_set_blue_water_direction, None),
@@ -676,6 +693,23 @@ app_cvars! {
                 if app.ocean_sky_extend != mode {
                     app.ocean_sky_extend = mode;
                     app.render_command(RenderCommand::SetOceanSkyExtend(mode));
+                }
+                Ok(())
+            }),
+        config: CvarBinding::NONE,
+        implementations: []
+    }
+    APP_R_OCEANSKYFILL {
+        runtime: CvarDef::new("r_oceanSkyFill", "1", "0|1",
+            "Where water continued under the sky goes, on every water type: 0 as the map's water leads (its outline, then straight out from edges that touch sky); 1 every direction.",
+            CvarType::Int { min: 0, max: 1 }, CvarFlags::NONE, LatchScope::None,
+            |app: &App| CvarValue::Int(app.ocean_sky_fill as i32),
+            |app, value| {
+                let CvarValue::Int(mode) = value else { unreachable!() };
+                let everywhere = mode != 0;
+                if app.ocean_sky_fill != everywhere {
+                    app.ocean_sky_fill = everywhere;
+                    app.render_command(RenderCommand::SetOceanSkyFill(everywhere));
                 }
                 Ok(())
             }),

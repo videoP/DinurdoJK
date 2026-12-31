@@ -697,7 +697,7 @@ use world::detail_textures::{
     required_auto_detail_indices, AUTO_DETAIL_ENABLED_BIT, AUTO_DETAIL_TEXTURE_FILES,
 };
 use world::draw::{
-    average_skybox_color, claim_ocean_clipmap, draw_world_batch, draw_world_batch_secondary, secondary_batch_range, inspector_index_range,
+    average_skybox_color, skybox_ground_color, claim_ocean_clipmap, draw_world_batch, draw_world_batch_secondary, secondary_batch_range, inspector_index_range,
     ocean_suppresses_batch, hidden_bsp_model_surface,
 };
 pub use world::pipelines::audit_world_program;
@@ -1258,6 +1258,8 @@ struct Renderer {
     ocean_sky_extend: bool,
     /// Mesh-free far-plane continuation, live only in r_oceanSkyExtend 2.
     ocean_sky_infinite: bool,
+    /// r_oceanSkyFill 1: continued water goes every way (`SkyExtension::filled`).
+    ocean_sky_fill: bool,
     /// Bit per ocean slot: the sky-extension ocean may draw from the camera's
     /// current PVS cluster (see `refresh_ocean_extension_gate`).
     ocean_extension_mask: crate::ocean::OceanSlotMask,

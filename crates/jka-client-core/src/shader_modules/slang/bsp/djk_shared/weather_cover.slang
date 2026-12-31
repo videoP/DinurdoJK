@@ -19,6 +19,17 @@ float weather_lip_exposure(float fine, float4 heights, float2 f, float surface) 
     return min(1.0, max(fine, lip * (mean + 3.0 * max(0.0, dot(w, open * open) - mean * mean))));
 }
 
+// On a big map a cell is far wider than the 8 units aimed for, and the spread filter below only reaches
+// level floors, so a shelter line over sloping ground showed the cells as square steps. Blend whole cells
+// there: too soft an edge looks better than steps.
+static const float WEATHER_COARSE_CELL = 12.0;
+float weather_coarse_slope(float local, float4 heights, float2 f, float surface, float ny, float pitch) {
+    let slope = 1.0 - smoothstep(0.93, 0.99, ny);
+    if (pitch <= WEATHER_COARSE_CELL || slope <= 0.0) return local;
+    let w = float4(1.0 - f.y, 1.0 - f.y, f.y, f.y) * float4(1.0 - f.x, f.x, 1.0 - f.x, f.x);
+    return lerp(local, dot(w, 1.0 - smoothstep(float4(6.0), float4(24.0), heights - surface)), slope);
+}
+
 float weather_surface_exposure(Texture2D<float4> field, float4 a, float4 b, float4 c, float4 d,
                                float2 f, float y, float pitch, float ny, uint width) {
     let surface = y + weather_slope_slack(ny, pitch);
@@ -123,6 +134,30 @@ bool weather_sheltered(Texture2D<float4> field, float3 world, float2 min_xz, flo
     return weather_block_exposure(field, world, min_xz, inverse_extent) == 0.0;
 }
 
+// 0 inside a body of water, 1 outside, blended between the wide cells of the mask.
+// The conditional stays outside the function: slang_entry_cache.rs cannot index one inside a body.
+#ifndef DJK_NO_WEATHER_MELT
+float weather_dry(float3 world, float2 min_xz, float2 inverse_extent) {
+    // Only weather snow and sand use this test. Rain and sky light still
+    // reach water. Mip 1 holds two bottom/top pairs: test each cell, then blend.
+    uint width, height, levels;
+    rain_surface_map.GetDimensions(0u, width, height, levels);
+    let uv = (world.xz - min_xz) * inverse_extent;
+    if (levels > 1u && all(uv > float2(0.0)) && all(uv < float2(1.0))) {
+        let last = int2(width / 2u, height / 2u) - int2(1);
+        let q = uv * float2(last + int2(1)) - 0.5;
+        let f = frac(q);
+        float4 dry;
+        for (int i = 0; i < 4; i++) {
+            let water = rain_surface_map.Load(int3(clamp(int2(floor(q)) + int2(i & 1, i >> 1), int2(0), last), 1));
+            dry[i] = (water.x <= world.y && world.y <= water.y) || (water.z <= world.y && world.y <= water.w) ? 0.0 : 1.0;
+        }
+        return smoothstep(0.0, 1.0, lerp(lerp(dry.x, dry.y, f.x), lerp(dry.z, dry.w, f.x), f.y));
+    }
+    return 1.0;
+}
+#endif
+
 // For a wall or sloping receiver, sample the same adaptive columns as the
 // full quadratic kernel on a bilinear footprint. Compare before filtering.
 float weather_rain_tap(Texture2D<float4> field, float4 a, float4 b, float4 c, float4 d,
@@ -191,11 +226,14 @@ WeatherField weather_read_receiver(Texture2D<float4> field, float3 world, float2
             result.exposure = floor_and_grain.x;
         } else if (baked) {
             let slack = weather_slope_slack(normal_y, max(pitch.x, pitch.y));
-            let local = weather_rain_exposure(field, s00, s10, s01, s11, f, world.y, slack, width);
+            let local = weather_coarse_slope(weather_rain_exposure(field, s00, s10, s01, s11, f, world.y, slack, width),
+                float4(s00.x, s10.x, s01.x, s11.x), f, world.y + slack, normal_y, max(pitch.x, pitch.y));
             let amount = weather_spread_amount(field, p, int2(width, height), world, local);
             result.exposure = amount + 0.45 * amount * (1.0 - amount) * (floor_and_grain.y - 0.5);
         } else {
-            let local_exposure = weather_surface_exposure(field, s00, s10, s01, s11, f, world.y, max(pitch.x, pitch.y), normal_y, width);
+            let cell = max(pitch.x, pitch.y);
+            let local_exposure = weather_coarse_slope(weather_surface_exposure(field, s00, s10, s01, s11, f, world.y, cell, normal_y, width),
+                float4(s00.x, s10.x, s01.x, s11.x), f, world.y + weather_slope_slack(normal_y, cell), normal_y, cell);
             result.exposure = weather_spread(field, p, int2(width, height), world, local_exposure);
         }
     }

@@ -882,8 +882,6 @@ pub fn hit(l: &Layout, v: &SettingsView, p: [f32; 2]) -> Option<Hit> {
                     Control::Color { lock: Some(true), .. } => Hit::Row(i),
                     Control::Dropdown { .. } | Control::Color { .. } if on(il.control) => Hit::Dropdown(i),
                     Control::Slider { lock: Some(_), .. } if il.parts.get(2).is_some_and(|b| on(*b)) => Hit::Lock(i),
-                    // A locked slider follows its master: track and value box are inert.
-                    Control::Slider { lock: Some(true), .. } => Hit::Row(i),
                     // The value box beside the track takes a typed value; a
                     // click there must not drag the slider to its end.
                     Control::Slider { .. } if il.parts.get(1).is_some_and(|b| on(*b)) => Hit::Value(i),
@@ -1561,8 +1559,10 @@ fn draw_control(p: &mut Painter, v: &SettingsView, il: &ItemLayout, i: usize, co
             if let (Some(locked), Some(rect), None) = (*lock, il.parts.get(2).copied(), *span) {
                 padlock(p, rect, locked, enabled, v.hover == Some(Hit::Lock(i)));
             }
+            // A locked slider looks idle but still answers: using it unlocks it.
+            let usable = enabled;
             let enabled = enabled && *lock != Some(true);
-            let active = enabled && (v.drag == Some(i) || v.hover == Some(Hit::Slider(i)));
+            let active = usable && (v.drag == Some(i) || v.hover == Some(Hit::Slider(i)));
             let f = fraction.clamp(0.0, 1.0);
             p.fill(track, c.field);
             p.outline(inset(track, -1.0, -1.0), 1.0, alpha(c.faint, 0.35));
@@ -1583,7 +1583,7 @@ fn draw_control(p: &mut Painter, v: &SettingsView, il: &ItemLayout, i: usize, co
             match v.number_edit.as_ref().filter(|(at, _)| *at == i) {
                 Some((_, field)) => p.number_field(value, field, size::SMALL + 0.5),
                 None => {
-                    let typing = enabled && v.hover == Some(Hit::Value(i));
+                    let typing = usable && v.hover == Some(Hit::Value(i));
                     p.fill(value, alpha(c.field, 0.7));
                     p.outline(value, 1.0, if typing { alpha(c.cyan, 0.6) } else { alpha(c.faint, 0.3) });
                     p.text_center(value, text, size::SMALL + 0.5, if active || typing { c.bright } else { c.text });

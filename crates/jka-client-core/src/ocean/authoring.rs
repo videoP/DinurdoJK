@@ -110,6 +110,8 @@ mod foam_curve_tests {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AtmosphericWind {
     pub speed: f32,
+    /// Heading it blows toward, degrees from renderer +X toward renderer +Z. Renderer (x, z) is
+    /// JKA (x, -y): map and server angles are negated where they are read.
     pub direction: f32,
     pub gust: f32,
     pub shift: f32,
@@ -128,13 +130,19 @@ impl AtmosphericWind {
         self
     }
 
+    /// Unit heading in the XZ plane shared by weather particles and sea spray.
+    pub(super) fn direction_at(self, seconds: f32) -> [f32; 2] {
+        let shift = (seconds * 0.13).sin() * 0.7 + (seconds * 0.047 + 2.4).sin() * 0.3;
+        let angle = (self.direction + self.shift * shift).to_radians();
+        [angle.cos(), angle.sin()]
+    }
+
     /// Same continuous gust and shift functions as BG_DynamicWeatherWindVector.
     pub fn at(self, seconds: f32) -> [f32; 2] {
         let gust = (seconds * 0.83).sin() * 0.65 + (seconds * 1.71 + 1.9).sin() * 0.35;
-        let shift = (seconds * 0.13).sin() * 0.7 + (seconds * 0.047 + 2.4).sin() * 0.3;
-        let angle = (self.direction + self.shift * shift).to_radians();
+        let [x, z] = self.direction_at(seconds);
         let speed = self.speed * (1.0 + self.gust * gust);
-        [angle.cos() * speed, angle.sin() * speed]
+        [x * speed, z * speed]
     }
 
     /// How lively falling snow is, scaling its random motion: 1 at the default
@@ -245,7 +253,7 @@ impl AuthoredOcean {
                 }.sanitize(),
             };
             if let Some(w) = weather.first() {
-                ocean.wind = AtmosphericWind {speed:number(w,"windSpeed",180.0), direction:number(w,"windAngle",0.0),
+                ocean.wind = AtmosphericWind {speed:number(w,"windSpeed",180.0), direction:-number(w,"windAngle",0.0),
                     gust:number(w,"windGust",0.2),shift:number(w,"windShift",0.0)}.sanitize();
                 ocean.server_wind = true;
             }
@@ -334,7 +342,8 @@ pub fn parse_weather_wind(bytes: &[u8]) -> Option<AtmosphericWind> {
     let v: Vec<f32> = std::str::from_utf8(bytes).ok()?.split_whitespace()
         .map(str::parse).collect::<Result<_, _>>().ok()?;
     if v.len() != 11 || v.iter().any(|v| !v.is_finite()) { return None; }
-    Some(AtmosphericWind { direction: v[1].atan2(v[0]).to_degrees(), speed: v[2], gust: v[3], shift: v[4] }.sanitize())
+    // The wire vector is JKA (x, y).
+    Some(AtmosphericWind { direction: (-v[1]).atan2(v[0]).to_degrees(), speed: v[2], gust: v[3], shift: v[4] }.sanitize())
 }
 
 impl AuthoredOcean {
@@ -372,7 +381,7 @@ mod tests {
         let waves = ocean.waves;
         ocean.apply_weather(b"0 1 800 0.4 15 0.5 0.5 1 2 6000 14000").unwrap();
         assert_eq!(ocean.waves, waves);
-        assert_eq!(ocean.wind.direction, 90.0);
+        assert_eq!(ocean.wind.direction, -90.0);
         assert_eq!(ocean.wind.speed, 800.0);
         assert!(AuthoredOcean::parse(0, &wire[..wire.len() - 2]).is_none());
         assert!(ocean.apply_weather(b"1 0 NaN 0 0 0 0 0 0 0 0").is_none());

@@ -2434,6 +2434,7 @@ impl Renderer {
             tornado: Default::default(),
             ocean_sky_extend: true,
             ocean_sky_infinite: true,
+            ocean_sky_fill: true,
             ocean_extension_mask: 0,
             upstream_shore_source: None,
             ocean_visibility,

@@ -783,8 +783,7 @@ impl WaterCausticsBinding {
                 Pattern::Noise(noise) => {
                     if due {
                         clock.seconds += f64::from(std::mem::take(&mut clock.pending));
-                        // JKA (x, y) is renderer (x, -z).
-                        let (z, x) = (-wind.direction.to_radians()).sin_cos();
+                        let (z, x) = wind.direction.to_radians().sin_cos();
                         noise.encode(queue, encoder, [&generator.maps[0].levels[0], &generator.maps[1].levels[0]], clock.seconds, [x, z]);
                         generator.encode_map_mips(encoder);
                     }

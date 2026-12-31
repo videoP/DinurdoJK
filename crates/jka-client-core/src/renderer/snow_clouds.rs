@@ -4,7 +4,7 @@
 //! fog the lightmap under it, the smoke the light grid;
 //! over ground in weather light both take it. They are drawn inside the scene, before the effects that write
 //! no depth: drawn later, they would cover a saber blade with the fog behind it.
-use super::{sample_entity_classic_light, EntitySunRelight, Mat4, Vec3};
+use super::{models::types::EntityWeatherLight, sample_entity_classic_light, EntitySunRelight, Mat4, Vec3};
 use crate::scene::ClassicEntityLightGrid;
 use bytemuck::{Pod, Zeroable};
 
@@ -38,18 +38,26 @@ const LIGHT_DIRECTED: f32 = 0.6;
 pub(in crate::renderer) struct MapLightSource<'a> {
     pub grid: &'a ClassicEntityLightGrid,
     pub relight: Option<EntitySunRelight>,
+    /// The weather light of relit ground, as models take it.
+    pub weather: Option<&'a EntityWeatherLight>,
+    /// `classic_light_linear`: the grid's light is linear, not display bytes.
+    pub linear: bool,
 }
 
 /// Light of the map's light grid at a render position, as shown on screen (1 = a fully
 /// lit texture), and 1; all 0 where the grid knows nothing.
 fn map_light_at(source: &MapLightSource, at: Vec3) -> [f32; 4] {
-    let at = jka_render_core::coordinates::jka_position(at.to_array());
-    let Some(light) = sample_entity_classic_light(source.grid, at, source.relight) else { return [0.0; 4] };
+    let origin = jka_render_core::coordinates::jka_position(at.to_array());
+    let Some(mut light) = sample_entity_classic_light(source.grid, origin, source.relight) else { return [0.0; 4] };
+    if let Some(weather) = source.weather { light.apply_weather_light(weather.hue, weather.share(at.to_array()), weather.map_sun_cut); }
     let rgb: [f32; 3] = std::array::from_fn(|i| {
         ((light.ambient[i] + LIGHT_DIRECTED * (light.directed[i] + light.sun_directed[i])) / 255.0).clamp(0.0, 1.5)
     });
     // A probe in solid rock is black on every channel.
-    if rgb.iter().sum::<f32>() < 0.003 { [0.0; 4] } else { [rgb[0], rgb[1], rgb[2], 1.0] }
+    if rgb.iter().sum::<f32>() < 0.003 { return [0.0; 4]; }
+    // Its readers decode it.
+    let [r, g, b] = if source.linear { rgb.map(|c| c.powf(1.0 / 2.2)) } else { rgb };
+    [r, g, b, 1.0]
 }
 
 /// `CloudView` of the two shaders.

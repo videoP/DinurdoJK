@@ -40,6 +40,7 @@ struct CaptureSceneState {
     ocean_settings: crate::ocean::OceanSettings,
     ocean_enabled: bool,
     ocean_sky_mode: u8,
+    ocean_sky_fill: bool,
     upstream_shore_source: Option<Arc<crate::ocean::coast_bed::Source>>,
     authored_oceans: Vec<crate::ocean::authoring::AuthoredOcean>,
     sailing_sea: Option<Arc<jka_movement::SailingSea>>,
@@ -74,6 +75,7 @@ impl CaptureSceneState {
             ocean_settings: primary.ocean_settings,
             ocean_enabled: primary.ocean_enabled,
             ocean_sky_mode: if primary.ocean_sky_extend { if primary.ocean_sky_infinite { 2 } else { 1 } } else { 0 },
+            ocean_sky_fill: primary.ocean_sky_fill,
             upstream_shore_source: primary.upstream_shore_source.clone(),
             authored_oceans: primary.authored_ocean_definitions.clone(),
             sailing_sea: primary.sailing_sea.clone(),
@@ -138,6 +140,7 @@ impl CaptureSceneState {
         // Share only the CPU terrain cache, never mutable GPU fields.
         source.upstream_shore_source = self.upstream_shore_source.clone();
         source.set_ocean_sky_extend(self.ocean_sky_mode);
+        source.set_ocean_sky_fill(self.ocean_sky_fill);
         source.set_sailing_sea(self.sailing_sea.clone());
         source.set_authored_oceans(self.authored_oceans.clone());
         if let (Some(ocean), Some(time)) = (source.ocean.as_mut(), self.ocean_time) {

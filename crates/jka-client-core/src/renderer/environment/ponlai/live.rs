@@ -82,6 +82,8 @@ impl Live{
     }
     /// Start over as on a scene cut: the cloud maps again, a new haze history, a bake now.
     pub fn restart(&mut self){self.dome=None;self.dome_stops=None;self.haze_last=None;self.haze_valid=false;self.baked_at=None;}
+    /// The next frame bakes the sky (its light is due).
+    pub fn bake_due(&self)->bool{self.baked_at.is_none_or(|t|self.started.elapsed().as_secs_f64()-t>=SKY_INTERVAL)}
     /// Record and submit one live frame for `camera` from the state at this frame's clock.
     pub fn frame(&mut self,device:&wgpu::Device,queue:&wgpu::Queue,request:&Request,camera:&LiveCamera,sun:&SunMaps<'_>)->Result<Output<'_>,String>{
         let state=&request.state;let pre=request.view.pre_exposure;

@@ -1,5 +1,5 @@
-//! Setup > Video > Weather: Conditions (the Ponlai sky's weather, the one place it is picked) and
-//! the cloud and haze tuning of what it shows.
+//! Setup > Video > Weather: Conditions (precipitation, and the clouds that can follow it) and
+//! the cloud and haze tuning of what they show.
 use super::video::{act, VideoId};
 use super::{Rows, Value};
 use crate::app::egui_theme::Reset as R;
@@ -25,21 +25,20 @@ fn reset_env(row: usize) -> VideoId {
 }
 
 
-/// Clear, then `PONLAI_WEATHERS`: Clear is clouds off, every other condition draws its clouds.
-const CONDITIONS: [&str; 8] = ["Clear", PONLAI_WEATHERS[0], PONLAI_WEATHERS[1], PONLAI_WEATHERS[2],
-    PONLAI_WEATHERS[3], PONLAI_WEATHERS[4], PONLAI_WEATHERS[5], PONLAI_WEATHERS[6]];
-
-fn condition_index(v: &VideoSettings) -> usize {
-    if v.ponlai_clouds { 1 + usize::from(v.blue_water_environment.ponlai_weather.min(6)) } else { 0 }
+/// Automatic, Clear, then `PONLAI_WEATHERS`: Clear is clouds off, every other choice draws its clouds.
+fn cloud_index(v: &VideoSettings) -> usize {
+    if v.clouds_auto { 0 }
+    else if v.ponlai_clouds { 2 + usize::from(v.blue_water_environment.ponlai_weather.min(6)) }
+    else { 1 }
 }
 
 /// Storm brings its thunder.
-fn pick_condition(app: &mut App, value: Value) {
+fn pick_clouds(app: &mut App, value: Value) {
     let Value::Index(k) = value else { return };
-    app.set_cv("r_clouds", if k == 0 { "0" } else { "2" });
-    let weather = k.min(PONLAI_WEATHERS.len()).saturating_sub(1) as u8;
-    app.set_cv("r_thunderstorm", if weather == 5 { "1" } else { "0" });
-    app.edit_sky_environment(|s| s.ponlai_weather = weather);
+    app.set_cv("r_clouds", match k { 0 => "auto", 1 => "0", _ => "2" });
+    let picked = k.checked_sub(2).map(|w| w.min(PONLAI_WEATHERS.len() - 1) as u8);
+    app.set_cv("r_thunderstorm", if picked == Some(5) { "1" } else { "0" });
+    if let Some(weather) = picked { app.edit_sky_environment(|s| s.ponlai_weather = weather); }
 }
 
 impl App {
@@ -48,34 +47,39 @@ impl App {
         v.sky_backend == 2 && v.fast_sky == 0 && !v.sky_fractal_override
     }
 
-    /// Conditions drive the Ponlai sky and Ponlai clouds; nothing else reads them.
-    fn conditions_apply(&self) -> bool {
-        self.ponlai_sky_drawn() || (self.video.fast_sky == 0 && self.video.ponlai_clouds)
-    }
-
     fn shown_condition(&self) -> u8 {
         effective_ponlai_weather(self.video.blue_water_environment.ponlai_weather, !self.video.ponlai_clouds)
     }
 
-    /// The rain the conditions bring while the Weather type is Match conditions.
-    pub(in crate::app) fn condition_weather(&self) -> Option<WeatherType> {
-        if !self.conditions_apply() { return None; }
-        match self.shown_condition() {
-            4 => Some(WeatherType::Rain),
-            5 => Some(WeatherType::HeavyRain),
-            _ => None,
-        }
+    /// The Precipitation choice: what the map or server sets, or the player's own.
+    pub(super) fn precipitation_row(&self, rows: &mut Rows) {
+        let authored = format!("Map / server ({})", self.world_effects.authored_weather_type().label());
+        let labels: Vec<&str> = std::iter::once(authored.as_str()).chain(WeatherType::ALL.iter().map(|w| w.label())).collect();
+        let selected = self.video.weather_type
+            .and_then(|choice| WeatherType::ALL.iter().position(|w| *w == choice))
+            .map_or(0, |index| index + 1);
+        rows.dropdown(act(|app, value| if let Value::Index(k) = value {
+                let choice = k.checked_sub(1).and_then(|index| WeatherType::ALL.get(index).copied());
+                if (k == 0 || choice.is_some()) && choice != app.video.weather_type {
+                    app.environment_selected = u::ENV_ROW_RAIN;
+                    app.set_weather_choice(choice);
+                }
+            }),
+            "Precipitation",
+            "Rain, snow, sand and other falling or blowing weather. Map / server shows what the map or server sets (named in brackets); any other choice overrides it.",
+            "r_we", &labels, selected);
+        rows.reset_by(&authored, reset_env(u::ENV_ROW_RAIN));
     }
 
-    pub(super) fn condition_rows(&self, rows: &mut Rows) {
-        let s = &self.video.blue_water_environment;
-        let e = Sky::default();
+    pub(super) fn cloud_row(&self, rows: &mut Rows) {
         let hidden = self.video.fast_sky != 0;
-        rows.section("Conditions");
-        rows.dropdown(act(pick_condition), "Conditions",
-            "Sets the clouds, over any sky, and with the Ponlai sky its light and haze. Clear has no clouds; Sparse has only thin, high wisps. Rain and Storm bring rain while Weather type is Match conditions, and Storm turns Thunderstorm on.",
-            "r_ponlaiWeather", &CONDITIONS, condition_index(&self.video));
-        rows.set_default(Some(Value::Index(condition_index(&VideoSettings::default()))));
+        let follows = PONLAI_WEATHERS[usize::from(self.effective_weather_type().automatic_clouds())];
+        let automatic = format!("Automatic ({follows})");
+        let labels: Vec<&str> = [automatic.as_str(), "Clear"].into_iter().chain(PONLAI_WEATHERS).collect();
+        rows.dropdown(act(pick_clouds), "Clouds",
+            "Sets the clouds, over any sky, with their light and haze for the Ponlai sky and for relighting. Automatic picks them from the precipitation on screen, including what the server sets. Clear has no clouds; Sparse has only thin, high wisps. Picking Storm turns Thunderstorm on.",
+            "r_clouds", &labels, cloud_index(&self.video));
+        rows.set_default(Some(Value::Index(cloud_index(&VideoSettings::default()))));
         rows.preset_key(R::Environment(u::ENV_ROW_CLOUDS));
         rows.disable_last(hidden);
         if hidden {
@@ -83,6 +87,11 @@ impl App {
         } else if self.video.ponlai_clouds && !self.ponlai_sky_drawn() {
             rows.note("Clouds overlay the selected sky. Painted clouds in map textures remain visible.", Tone::Dim);
         }
+    }
+
+    pub(super) fn mist_rows(&self, rows: &mut Rows) {
+        let s = &self.video.blue_water_environment;
+        let e = Sky::default();
         if self.ponlai_sky_drawn() {
             rows.switch(act(|app, value| if let Value::Bool(on) = value { app.edit_sky_environment(|s| s.ponlai_day_fog = on) }),
                 "Sea mist", "A thin layer of mist lying on the sea, under a clear, sparse or fair sky.", "r_ponlaiDayFog", s.ponlai_day_fog);
@@ -201,7 +210,7 @@ impl App {
                 if $log { rows.logarithmic_last(); }
             };
         }
-        if !self.ponlai_sky_drawn() || !crate::blue_water_environment::PONLAI_DECKED.contains(&w) { return; }
+        if !(self.ponlai_sky_drawn() || self.video.sun_override) || !crate::blue_water_environment::PONLAI_DECKED.contains(&w) { return; }
         rows.section(&format!("{} haze", crate::blue_water_environment::PONLAI_WEATHERS[usize::from(self.shown_condition())]));
         if self.shown_condition() >= 3 {
             rows.note("Overcast, Rain, Storm and Fog share these haze settings.", Tone::Faint);

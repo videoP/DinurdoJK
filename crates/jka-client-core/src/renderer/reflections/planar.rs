@@ -47,7 +47,7 @@ impl Renderer {
                 && settings.reflections.on()
                 && settings.reflections.mode == crate::ocean::WaterReflections::PLANAR
                 // The slush hides the water's reflections.
-                && (settings.backend == 3 || settings.tidewater.frozen <= 0.0)
+                && settings.tidewater.frozen <= 0.0
         })
     }
 

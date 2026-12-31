@@ -260,10 +260,14 @@ pub(in crate::app) struct Rows {
     deferred: Vec<bool>,
     /// Sliders with a padlock: what the lock applies, and the cvar it
     /// writes when that is an `Id::Cvar` lock.
-    locks: Vec<Option<(Id, String)>>,
+    locks: Vec<Option<(Id, String, bool)>>,
 }
 
 impl Rows {
+    fn locked(&self, i: usize) -> bool {
+        matches!(self.locks.get(i), Some(Some((_, _, true))))
+    }
+
     /// The slider row with this action and cvar.
     fn slider_at(&self, (id, cvar): &(Id, String)) -> Option<usize> {
         (0..self.ids.len()).find(|&i| self.ids[i] == *id && self.cvars[i] == *cvar && self.ranges[i].is_some())
@@ -526,8 +530,8 @@ impl Rows {
     }
 
     /// Give the last slider or colour row a padlock. Locked, the value follows its master
-    /// and the slider is inert; `id` receives `Value::Bool(locked)` when the
-    /// padlock is clicked. Reset on the row relocks it (unless the row has
+    /// and `id` receives `Value::Bool(locked)` when the padlock is clicked.
+    /// Dragging or typing into a locked slider unlocks it first. Reset on the row relocks it (unless the row has
     /// its own reset routine, which then owns the lock).
     pub(in crate::app) fn lock_last(&mut self, id: impl Into<Id>, locked: bool) {
         self.set_lock(id.into(), "", locked);
@@ -558,7 +562,7 @@ impl Rows {
         let (Some(item), Some(slot)) = (self.items.last_mut(), self.locks.last_mut()) else { return };
         let ItemKind::Row { control: Control::Slider { lock, .. } | Control::Color { lock, .. }, .. } = &mut item.kind else { return };
         *lock = Some(locked);
-        *slot = Some((id, cvar.to_owned()));
+        *slot = Some((id, cvar.to_owned(), locked));
         item.values.resettable = true;
         item.values.default = "Locked".to_owned();
         if locked && matches!(item.kind, ItemKind::Row { control: Control::Color { .. }, .. }) {
@@ -1779,6 +1783,13 @@ impl App {
             return;
         }
         self.settings_apply_row(&rows, i, Value::Number(value));
+        // Opening a padlock can add or drop rows above the held slider.
+        if rows.locked(i) {
+            let held = (rows.ids[i], rows.cvars[i].clone());
+            if let Some(at) = self.settings_model().and_then(|(_, rows)| rows.slider_at(&held)) {
+                self.settings_page.drag = Some(at);
+            }
+        }
         self.publish_ui();
     }
 
@@ -1791,6 +1802,11 @@ impl App {
         else {
             return;
         };
+        // Leaving a locked slider's box as it opened must not unlock it.
+        let decimals = step_decimals(range.step);
+        if rows.locked(number.item) && number.text == format!("{:.decimals$}", range.current) {
+            return;
+        }
         let value = value.clamp(range.min.min(range.max), range.max.max(range.min));
         if value != range.current {
             self.settings_apply_row(rows, number.item, Value::Number(value));
@@ -2224,9 +2240,13 @@ impl App {
         self.egui_repaint_requested = true;
     }
 
-    /// Apply `value` to row `i`: `Id::Cvar` rows write their own cvar.
+    /// Apply `value` to row `i`: `Id::Cvar` rows write their own cvar. A
+    /// number for a locked slider opens its padlock first.
     fn settings_apply_row(&mut self, rows: &Rows, i: usize, value: Value) {
         let Some(&id) = rows.ids.get(i) else { return };
+        if matches!(value, Value::Number(_)) && rows.locked(i) {
+            self.settings_apply_lock(rows, i, false);
+        }
         if id != Id::Cvar {
             self.settings_apply(id, value);
             return;
@@ -2251,7 +2271,7 @@ impl App {
 
     /// Set row `i`'s padlock: locked (`true`) or free.
     fn settings_apply_lock(&mut self, rows: &Rows, i: usize, locked: bool) {
-        let Some((id, cvar)) = rows.locks.get(i).and_then(Option::as_ref) else { return };
+        let Some((id, cvar, _)) = rows.locks.get(i).and_then(Option::as_ref) else { return };
         if *id != Id::Cvar {
             self.settings_apply(*id, Value::Bool(locked));
         } else if !cvar.is_empty() {

@@ -183,7 +183,7 @@ impl Renderer {
     /// The sun every snow part is lit by: the relit sun (already shifted)
     /// with relighting on, else the scene sun shifted by the snow light.
     pub(in crate::renderer) fn snow_sun(&self) -> DirectionalSun {
-        if self.sun_override { self.relit_sun() } else { self.snow_shift_sun(self.active_sun()) }
+        if self.sun_override { self.relit_sun() } else { self.snow_shift_sun(self.ground_sun()) }
     }
 
     /// The sky every snow part is lit by: the relighting sky resolver
@@ -226,9 +226,10 @@ impl Renderer {
     /// Snow and sand weather for this frame. True when clouds are drawn.
     pub(in crate::renderer) fn prepare_snow_weather(
         &mut self, draw_world: bool, camera_position: Vec3, player_position: Option<Vec3>,
+        under_ocean: bool,
     ) -> bool {
         self.sync_snow_weather(draw_world, camera_position);
-        self.prepare_snow_clouds(draw_world, camera_position, player_position)
+        self.prepare_snow_clouds(draw_world, camera_position, player_position, under_ocean)
     }
 
     /// The world's lightmap pages show the present light: the map's own, or a relit one
@@ -239,7 +240,7 @@ impl Renderer {
     }
 
     /// The smoke sprites (snow, sand and acid rain) and the ground fog (snow and sand).
-    fn prepare_snow_clouds(&mut self, draw_world: bool, camera: Vec3, player: Option<Vec3>) -> bool {
+    fn prepare_snow_clouds(&mut self, draw_world: bool, camera: Vec3, player: Option<Vec3>, under_ocean: bool) -> bool {
         use super::snow_clouds::{CloudLight, GroundFog, MapLightSource, Smoke};
         let snowing = self.weather.snow.enabled && self.weather.snow.density_scale > 0.001;
         let acid = (self.weather.rain.enabled && self.weather.rain.acid() && self.weather.rain.acid_fumes)
@@ -256,6 +257,8 @@ impl Renderer {
         let (smoke, fog) = (acid_here || (here && state.smoke_dust_look.density > 0.0), here && state.ground_fog_density > 0.0);
         if !smoke { state.smoke = None; }
         if !fog { state.ground_fog = None; }
+        // Retain the sim across a dive, but don't draw it through the water.
+        let fog = fog && !under_ocean && !self.point_in_water(camera);
         // The client only tracks limbs while something uses them.
         jka_river::river_ninja::set_ground_fog_requested(fog);
         if !smoke && !fog { return false; }
@@ -278,12 +281,16 @@ impl Renderer {
             Some(color) => CloudLight { ambient: Vec3::splat(CHEAP_AMBIENT), color, ..light },
             None => light,
         };
-        // Ground in weather light is lit by the weather, and so are the clouds over it.
+        // Ground in weather light is lit by the weather, and so are the clouds over it. Relit, that is the map's
+        // light in the weather's hue, which follows the time of day.
         let weather_light = self.ninja_snow_volume.ground && self.ninja_snow_volume.weather_light != 0;
+        let weather = self.entity_weather_light().filter(|_| weather_light);
+        let linear = self.dynamic_model_renderer.classic_light_linear;
         let look = self.ninja_snow_volume.smoke_dust_look;
         let relight = self.entity_sun_relight();
         let map_light = self.world.as_ref().and_then(|world| world.entity_light_grid.as_ref())
-            .filter(|_| !weather_light).map(|grid| MapLightSource { grid, relight });
+            .filter(|_| !weather_light || self.sun_override)
+            .map(|grid| MapLightSource { grid, relight, weather: weather.as_ref(), linear });
         if smoke {
             // Acid fumes keep their own light and strength.
             let (density, map_light) = if acid.is_some() { (1.0, None) } else { (look.density, map_light) };

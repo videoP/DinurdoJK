@@ -92,8 +92,8 @@ pub(super) fn read(v: &VideoSettings, p: P) -> f32 {
             }
         }
         P::Wind => v.startup_weather_wind().speed / UNIT,
-        P::Gust => v.weather_wind.gust,
-        P::WindDirection => v.weather_wind.direction,
+        P::Gust => v.startup_weather_wind().gust,
+        P::WindDirection => v.startup_weather_wind().direction,
         P::Scatter => v.puddle_scatter,
         P::Snow => v.snow_flake_density,
         P::WindVisuals => v.wind_visuals,
@@ -204,7 +204,7 @@ impl App {
     /// only Environment clips change them.
     fn studio_owned_defaults(&self, v: &mut VideoSettings) {
         let d = VideoSettings::default();
-        // Sky page, except Sky mode (backend, fast sky, fractal), which stays
+        // Sky page, except Skybox (backend, fast sky, fractal), which stays
         // a profile choice. The relighting switch is decided per frame later.
         super::egui_settings::reset_sky_look(v, self.map_sun_editor_values());
         v.relighting_mode = d.relighting_mode;
@@ -229,7 +229,7 @@ impl App {
         v.rain = d.rain;
         v.rain_intensity = d.rain_intensity;
         v.weather_wind = d.weather_wind;
-        v.weather_wind_custom = d.weather_wind_custom;
+        v.weather_wind_source = d.weather_wind_source;
         v.wind_visuals = d.wind_visuals;
         v.rain_glass = d.rain_glass;
         v.rain_surface_beads = d.rain_surface_beads;
@@ -247,7 +247,7 @@ impl App {
         v.acid_rain_fog = d.acid_rain_fog;
         v.acid_rain_fumes = d.acid_rain_fumes;
         v.thunderstorm = d.thunderstorm;
-        v.tornado = d.tornado;
+        v.tornado_quality = d.tornado_quality;
         v.tornado_look = d.tornado_look;
         v.lightning_rate = d.lightning_rate;
         v.lightning_distance = d.lightning_distance;
@@ -279,6 +279,7 @@ impl App {
         waves.direction = default_waves.direction;
         waves.choppiness = default_waves.choppiness;
         v.ocean_settings.foam_gain = d.ocean_settings.foam_gain;
+        v.ocean_settings.tidewater.auto_sea = false;
         // Color grade.
         v.color_grade = d.color_grade;
         v.gamma = d.gamma;
@@ -344,10 +345,10 @@ impl App {
         for (clip, w) in self.studio_active_environment(time) {
             for c in &clip.curves {
                 if matches!(c.property, P::Wind | P::Gust | P::WindDirection)
-                    && !v.weather_wind_custom
+                    && v.weather_wind_source != crate::ui::WindSource::Custom
                 {
                     v.weather_wind = v.startup_weather_wind();
-                    v.weather_wind_custom = true;
+                    v.weather_wind_source = crate::ui::WindSource::Custom;
                 }
                 // Choices (weather, LUT, CRT...) switch at a fade's midpoint.
                 if c.property.discrete() && w < 0.5 {
@@ -392,8 +393,8 @@ impl App {
                     P::Shadow => v.sun_shadow_strength = x,
                     P::Cover => {
                         v.ponlai_clouds = true;
-                        let sky = &mut v.blue_water_environment;
-                        sky.ponlai_cloud_cover[sky.ponlai_weather.min(6) as usize] = x;
+                        // Every condition: Automatic clouds pick theirs after the curves.
+                        v.blue_water_environment.ponlai_cloud_cover = [x; 7];
                     }
                     P::Moon => v.blue_water_environment.moon_phase = x,
                     P::SunYaw => sun_angles[0] = Some(x.rem_euclid(360.)),
@@ -432,7 +433,7 @@ impl App {
                         };
                     }
                     P::Wind => {
-                        v.weather_wind_custom = true;
+                        v.weather_wind_source = crate::ui::WindSource::Custom;
                         v.weather_wind.speed = x * UNIT;
                     }
                     P::Gust => v.weather_wind.gust = x,
@@ -441,9 +442,18 @@ impl App {
                     P::Snow => v.snow_flake_density = x,
                     P::WindVisuals => v.wind_visuals = x,
                     P::RainGrade => v.rain_grade = x,
-                    P::Height => v.ocean_settings.waves.height = x,
-                    P::Chop => v.ocean_settings.waves.choppiness = x,
-                    P::Direction => v.ocean_settings.waves.direction = x,
+                    P::Height => {
+                        v.ocean_settings.waves.height = x;
+                        v.ocean_settings.tidewater.auto_sea = false;
+                    }
+                    P::Chop => {
+                        v.ocean_settings.waves.choppiness = x;
+                        v.ocean_settings.tidewater.auto_sea = false;
+                    }
+                    P::Direction => {
+                        v.ocean_settings.waves.direction = x;
+                        v.ocean_settings.tidewater.auto_sea = false;
+                    }
                     P::Foam => v.ocean_settings.foam_gain = x,
                     P::Fog => {
                         v.fog_strength = x;
@@ -494,6 +504,8 @@ impl App {
                 }
             }
         }
+        // Automatic clouds follow the Weather track, else the map's own weather.
+        v.follow_weather(v.weather_type.unwrap_or_else(|| self.world_effects.authored_weather_type()));
         // Sky sun angles replace the time-of-day arc; a Lighting sun
         // direction (below) is more explicit still and wins over both.
         if sun_angles.iter().any(Option::is_some) {

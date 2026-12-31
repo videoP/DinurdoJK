@@ -23,11 +23,11 @@ impl CausticSea {
         Self { fft: spectrum::OceanFft::new(Default::default()), wind: None }
     }
 
-    /// `wind` in map units and JKA degrees. The spectrum is only built again for another wind.
+    /// `wind` in map units and renderer degrees. The spectrum is only built again for another wind.
     fn set_wind(&mut self, wind: super::super::AtmosphericWind) {
         // As TidewaterSettings::resolved.
         let speed = (wind.speed / OCEAN_UNITS_PER_METER).clamp(0.5, 30.0);
-        let direction = (-wind.direction).rem_euclid(360.0);
+        let direction = wind.direction.rem_euclid(360.0);
         if self.wind == Some((speed, direction)) { return; }
         self.wind = Some((speed, direction));
         let (local, swell) = (spectrum::WaveSystem::local_default(), spectrum::WaveSystem::swell_default());

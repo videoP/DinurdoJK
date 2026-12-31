@@ -178,6 +178,7 @@ pub fn draw_batches_share_state(a: &DrawBatch, b: &DrawBatch) -> bool {
         && a.acid_slime == b.acid_slime
         && a.thermal_lava == b.thermal_lava
         && a.weather_ground_overlay == b.weather_ground_overlay
+        && a.under_lightmap == b.under_lightmap
         && a.seabed == b.seabed
         && a.pipeline == b.pipeline
         && a.foliage_wind == b.foliage_wind
@@ -695,6 +696,7 @@ pub fn auto4_audit_lines(map: &PreparedMap, world_program: impl Fn(&DrawBatch) -
                 b.thermal_lava,
                 b.seabed,
                 b.weather_ground_overlay,
+                b.under_lightmap,
             );
             programs.iter().position(|p| *p == id).unwrap_or_else(|| {
                 programs.push(id);

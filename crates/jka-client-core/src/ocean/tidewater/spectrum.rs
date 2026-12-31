@@ -253,7 +253,11 @@ impl OceanFft {
             let u = s.wind_speed.max(0.1);
             let alpha = 0.076 * (GRAVITY * fetch_m / (u * u)).powf(-0.22);
             let peak_omega = 22.0 * (u * fetch_m / (GRAVITY * GRAVITY)).powf(-0.33);
-            self.params.sys_a[i] = [s.scale, s.wind_direction * DEG2RAD, s.spread_blend, s.swell];
+            // FFT_Rows runs h0(K) as e^{i(K.x + wt)}, which travels toward -K: peak the spectrum at
+            // the half turn so the waves travel toward `wind_direction`. Upstream does not, and
+            // its waves run into the wind.
+            self.params.sys_a[i] = [s.scale, (s.wind_direction + 180.0).rem_euclid(360.0) * DEG2RAD,
+                s.spread_blend, s.swell];
             self.params.sys_b[i] = [alpha, peak_omega, s.peak_enhancement, s.short_waves_fade];
         }
         self.needs_spectrum = true;

@@ -817,6 +817,8 @@ pub(in crate::renderer) struct WorldGpu {
     /// it so a desert, sunset or night sky does not leave the clouds lit by the
     /// reference's hardcoded blue.
     pub(in crate::renderer) sky_average: [f32; 3],
+    /// The ground the skybox has painted (`skybox_ground_color`): Ponlai's colour under the horizon.
+    pub(in crate::renderer) sky_ground: Option<[f32; 3]>,
     /// `misc_skyportal` camera; when present the sky is a second world view.
     pub(in crate::renderer) sky_portal: Option<scene::SkyPortal>,
     /// Representative authored map skybox used by non-sky surfaces that need environment sampling (ocean).
@@ -941,6 +943,8 @@ pub(in crate::renderer) struct WorldGpu {
     pub(in crate::renderer) _static_light_grid: StaticLightGridGpu,
     /// CPU copy retained only for classic dynamic-entity lightgrid sampling.
     pub(in crate::renderer) entity_light_grid: Option<scene::ClassicEntityLightGrid>,
+    /// The light volume's texels and intensity while the map's sun is unknown (`sync_detected_entity_sun`).
+    pub(in crate::renderer) unsunned_irradiance: Option<(Vec<u8>, f32)>,
     pub(in crate::renderer) voxel_probe_gi: VoxelProbeGiGpu,
     pub(in crate::renderer) reflection_probes: ReflectionProbeGpuSet,
     pub(in crate::renderer) froxel_bind_group: Option<wgpu::BindGroup>,
