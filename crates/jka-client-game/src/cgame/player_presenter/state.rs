@@ -161,6 +161,7 @@ impl PlayerPresenter {
         self.studio_saber_tips.clear();
         self.vehicle_snaps.clear();
         self.vehicle_animations.clear();
+        self.vehicle_fx.clear();
         self.profile_bone_smooth_history = None;
         self.profile_body_pick = None;
         self.profile_highlight = Default::default();
@@ -199,6 +200,7 @@ impl PlayerPresenter {
         self.saber_models.clear();
         self.vehicle_animations.clear();
         self.vehicle_snaps.clear();
+        self.vehicle_fx.clear();
         // Replacing registries drops the old generation token; queued jobs from
         // the previous material mapping cannot populate the new caches.
         self.async_models = AssetRegistry::new("player model");
@@ -407,6 +409,7 @@ impl PlayerPresenter {
             vehicle_snaps: HashMap::new(),
             monster_holds: HashMap::new(),
             vehicle_animations: HashMap::new(),
+            vehicle_fx: Default::default(),
             entities: HashMap::new(),
             external_live_entities: HashSet::new(),
             local_body_owner: None,

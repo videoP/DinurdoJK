@@ -145,6 +145,8 @@ pub(in crate::renderer) struct ShadowResources {
     pub(in crate::renderer) water_caustics: super::water_caustics::WaterCausticsBinding,
     /// Promoted ocean seabed (group 3 bindings 42..=44).
     pub(in crate::renderer) seabed: super::seabed::SeabedBinding,
+    /// Tracks in deep snow (group 3 bindings 45..=49).
+    pub(in crate::renderer) deep_snow: crate::renderer::deep_snow::DeepSnowBinding,
     pub(in crate::renderer) caster_buffers: Vec<wgpu::Buffer>,
     pub(in crate::renderer) caster_bind_groups: Vec<wgpu::BindGroup>,
     pub(in crate::renderer) pipeline: wgpu::RenderPipeline,
@@ -673,6 +675,7 @@ pub(in crate::renderer) fn create_shadow_resources(
     let tidewater_receiver = TidewaterReceiverBinding::new(device);
     let water_caustics = super::water_caustics::WaterCausticsBinding::new(device);
     let seabed = super::seabed::SeabedBinding::new(device);
+    let deep_snow = crate::renderer::deep_snow::DeepSnowBinding::new(device);
     let receiver_bind_group = create_shadow_receiver_bind_group(
         device,
         receiver_layout,
@@ -690,6 +693,7 @@ pub(in crate::renderer) fn create_shadow_resources(
         &snow_melt_fallback,
         &snow_melt_fallback,
         &seabed,
+        &deep_snow,
     );
     /*let receiver_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("JKA cascaded sun shadow receiver bind group"),
@@ -773,6 +777,7 @@ pub(in crate::renderer) fn create_shadow_resources(
         receiver_bind_group,
         water_caustics,
         seabed,
+        deep_snow,
         tidewater_receiver,
         caster_buffers,
         caster_bind_groups,

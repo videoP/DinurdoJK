@@ -8,11 +8,11 @@ const SOLID:i32=1|0x1000;
 pub(super) const WATER:i32=4;
 const SURF_SKY:i32=0x2000;
 /// Speed of a spear as it leaves the gun, units per second (40 units are a metre).
-const LAUNCH_SPEED:f32=1100.0;
+const LAUNCH_SPEED:f32=800.0;
 /// How fast it comes onto the line of sight, per second.
 const CONVERGE:f32=30.0;
 /// Speed a spear loses to water, per second, and how hard it sinks there.
-const WATER_DRAG:f32=0.9;
+const WATER_DRAG:f32=2.2;
 const SINK:f32=70.0;
 const GRAVITY:f32=800.0;
 /// How deep the tip goes into what it hits.
@@ -21,9 +21,10 @@ const EMBED:f32=3.0;
 pub(super) const LINE:f32=800.0;
 /// Units of line per second that reeling takes in.
 const REEL:f32=230.0;
-/// Below this speed the shot is over and the line can be reeled in. So it can after this many seconds.
-const SPENT:f32=90.0;
-const SHOT_SECONDS:f32=0.7;
+/// Below this speed the spear no longer pierces: the shot is over, some 7 m out under water, and the line can be reeled
+/// in. So it can after this many seconds.
+const SPENT:f32=200.0;
+const SHOT_SECONDS:f32=0.8;
 /// The spear is back once its tail is this near the muzzle.
 const HOME:f32=20.0;
 /// How far the tip sticks out of a fish.
@@ -229,12 +230,12 @@ fn turn_towards(from:Vec3,to:Vec3,amount:f32)->Vec3{
 #[cfg(test)]
 mod tests{
     use super::*;
-    /// Water with a wall at x = 500.
+    /// Water with a wall at x = 200, within reach of a shot.
     struct Wall;
     impl TraceWorld for Wall{
         fn trace(&mut self,q:TraceQuery)->jka_movement::TraceResult{
             let mut r=jka_movement::TraceResult::clear(q.end);
-            let t=(500.0-q.start[0])/(q.end[0]-q.start[0]);
+            let t=(200.0-q.start[0])/(q.end[0]-q.start[0]);
             if (0.0..1.0).contains(&t){r.fraction=t;r.contents=1;r.normal=[-1.0,0.0,0.0];r.end=std::array::from_fn(|i|q.start[i]+(q.end[i]-q.start[i])*t);}
             r
         }
@@ -250,10 +251,10 @@ mod tests{
     fn a_miss_sticks_in_the_wall_until_it_is_reeled_in(){
         let mut events=Vec::new();let mut spear=shot(&mut events);
         for _ in 0..300{assert!(!spear.step(&mut Wall,GUN,false,0.01,&mut events));}
-        assert!(spear.stuck&&(spear.tip().x-500.0-EMBED).abs()<0.2);
+        assert!(spear.stuck&&(spear.tip().x-200.0-EMBED).abs()<0.2);
         assert!(spear.strike().is_none());
         let time=reel(&mut spear);
-        assert!((1.0..4.0).contains(&time),"{time}");
+        assert!((0.3..4.0).contains(&time),"{time}");
         assert!(spear.direction.x>0.9,"it comes back tail first");
     }
     #[test]

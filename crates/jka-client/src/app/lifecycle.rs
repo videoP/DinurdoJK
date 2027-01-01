@@ -552,6 +552,9 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             UserEvent::WaterSplashes(splashes) => self.play_water_splashes(&splashes),
+            UserEvent::VehicleWaterSounds(sounds) => {
+                if let Some(sound) = self.game_session.as_mut().and_then(|s| s.sound_presenter.as_mut()) { sound.vehicle_water_sounds(&sounds); }
+            }
             UserEvent::RenderStats(stats) => {
                 self.accumulate_perf_sample(&stats);
                 self.video.msaa_samples = stats.msaa_samples;
@@ -2332,6 +2335,11 @@ impl ApplicationHandler<UserEvent> for App {
         }
 
         if self.route_display_transition_input(&event) {
+            return;
+        }
+
+        // An open dialog outranks every page, menu and game bind.
+        if self.native_dialog_event(&event) {
             return;
         }
 

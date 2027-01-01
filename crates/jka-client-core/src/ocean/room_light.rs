@@ -110,23 +110,29 @@ fn texel_count(span: f32) -> usize { ((span / TEXEL_UNITS).ceil() as usize).clam
 
 fn build(device: &wgpu::Device, queue: &wgpu::Queue, grid: Option<&ClassicEntityLightGrid>, source: &Source,
     index: usize, surface: &super::OceanSurface) -> RoomLight {
-    let (minimum, maximum) = (surface.minimum, surface.maximum);
+    // The bounding box also covers walls, whose probes are dark.
+    bake(device, queue, grid, surface.minimum, surface.maximum, source.enclosed, source.fallback,
+        |at| source.masks.contains(index, at).then_some(surface.plane_height))
+}
+
+/// The light over water in `minimum..maximum` (xz) whose surface stands at `level`, None beside it.
+pub(super) fn bake(device: &wgpu::Device, queue: &wgpu::Queue, grid: Option<&ClassicEntityLightGrid>, minimum: [f32; 2],
+    maximum: [f32; 2], enclosed: bool, fallback: [f32; 3], level: impl Fn([f32; 2]) -> Option<f32>) -> RoomLight {
     let span = [0, 1].map(|axis| (maximum[axis] - minimum[axis]).max(1.0));
     let size = span.map(texel_count);
     let mut known = vec![None; size[0] * size[1]];
     for (i, texel) in known.iter_mut().enumerate() {
         let at = [0, 1].map(|axis| minimum[axis]
             + span[axis] * ([i % size[0], i / size[0]][axis] as f32 + 0.5) / size[axis] as f32);
-        // The bounding box also covers walls, whose probes are dark.
-        if !source.masks.contains(index, at) { continue; }
+        let Some(level) = level(at) else { continue };
         *texel = grid.and_then(|grid| grid.sample_classic_entity_light(
-            crate::scene::jka_position([at[0], surface.plane_height + ABOVE, at[1]])))
+            crate::scene::jka_position([at[0], level + ABOVE, at[1]])))
             // As `Renderer::water_light` reads the grid.
             .map(|light| std::array::from_fn(|c| ((light.ambient[c]
                 + light.directed[c] * light.direction[1].max(0.0)) / 255.0).clamp(0.0, 1.0)));
     }
-    let texels = spread(known, size, source.fallback);
-    let alpha = if source.enclosed { 3u32 << 30 } else { 0 };
+    let texels = spread(known, size, fallback);
+    let alpha = if enclosed { 3u32 << 30 } else { 0 };
     let packed: Vec<u32> = texels.iter().map(|texel| {
         let [r, g, b] = texel.map(|c| (c.clamp(0.0, 1.0) * 1023.0).round() as u32);
         r | g << 10 | b << 20 | alpha

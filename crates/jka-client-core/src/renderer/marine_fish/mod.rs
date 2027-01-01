@@ -49,18 +49,29 @@ pub enum DrawnBy {
     Claimant,
     /// Still the school's renderer, at this point if one is given: the claimant has not got the fish or its model yet.
     School(Option<[f32; 3]>),
+    /// The claimant's close-up model. Until the pipeline of those is compiled, which the claimant cannot know, the
+    /// school's renderer goes on at this point.
+    Model([f32; 3]),
 }
 pub use jka_render_core::draw::FishPick;
-/// The closest approach of segment `a`-`b` to segment `c`-`d`: how far along the first (0..1), and the distance.
-fn segment_gap(a:Vec3,b:Vec3,c:Vec3,d:Vec3)->(f32,f32) {
-    let (u,v,w)=(b-a,d-c,a-c);
-    let (uu,uv,vv,uw,vw)=(u.dot(u).max(1e-6),u.dot(v),v.dot(v).max(1e-6),u.dot(w),v.dot(w));
-    let det=uu*vv-uv*uv;
-    let s=if det>1e-4*uu*vv {((uv*vw-vv*uw)/det).clamp(0.0,1.0)} else {0.0};
-    let t=((uv*s+vw)/vv).clamp(0.0,1.0);
-    let s=((uv*t-uw)/uu).clamp(0.0,1.0);
-    (s,(a+u*s).distance(c+v*t))
+/// How far along `from`-`to` (0..1) the segment enters an ellipsoid around the origin with these half axes, if it does.
+fn enters(from:Vec3,to:Vec3,half:Vec3)->Option<f32> {
+    let (a,d)=(from/half,(to-from)/half);
+    let c=a.length_squared()-1.0;
+    if c<=0.0 {return Some(0.0);}
+    let (dd,ad)=(d.length_squared(),a.dot(d));
+    let root=ad*ad-dd*c;
+    if dd<1e-12||root<0.0 {return None;}
+    let t=(-ad-root.sqrt())/dd;
+    (0.0..=1.0).contains(&t).then_some(t)
 }
+/// How a fish that swims along `ahead` is turned.
+fn turned(ahead:Vec3)->Quat {
+    Quat::from_rotation_y(ahead.x.atan2(ahead.z))*Quat::from_rotation_x(-ahead.y.clamp(-1.0,1.0).asin())
+}
+/// A spear gun that has just gone off: where (render units), which way, and how many seconds ago.
+#[derive(Clone, Copy, Debug)]
+pub struct Alarm { pub at: Vec3, pub along: Vec3, pub age: f32 }
 /// What the schools react to this frame.
 pub(super) struct Life<'a> {
     /// The server's `sv_serverid`; None while unknown.
@@ -71,9 +82,12 @@ pub(super) struct Life<'a> {
     pub wave_height: f32,
     /// `r_picmip` of the loaded world; the packs outlive maps, so a change reads them again.
     pub picmip: u32,
-    /// Players the fish flee from.
-    pub scare: &'a [Vec3],
+    /// Players the fish flee from, and how many times further than usual they keep away.
+    pub scare: &'a [(Vec3, f32)],
+    pub alarm: Option<Alarm>,
     pub claims: &'a [FishClaim],
+    /// Whether the close-up fish models are drawn in this frame, or left out because their pipeline is not compiled.
+    pub models_drawn: bool,
     /// The way the sun shines under water; None without fish shadows.
     pub sunlight: Option<Vec3>,
     /// The sun's part of the light at a point, for shadows laid over the scene (`life_shadows.rs`); None in Tidewater,
@@ -182,7 +196,7 @@ impl MarineFish {
             }
         }
     }
-    /// The first fish between two points, each a capsule along the way it swims.
+    /// The first fish between two points, each an ellipsoid with the proportions of its species, turned the way it swims.
     fn strike(&self,claim:&FishClaim,from:Vec3,to:Vec3,density:f32,time:f64)->Option<(usize,usize,FishPick)> {
         let mut best:Option<(f32,(usize,usize,FishPick))>=None;
         let (middle,reach)=((from+to)*0.5,from.distance(to)*0.5);
@@ -190,7 +204,10 @@ impl MarineFish {
             if !p.near(middle) {continue;}
             for (gi,g) in p.groups[..p.enabled_groups(density)].iter().enumerate() {
                 let sp=SPECIES[g.sp];
-                if !claim.names.contains(&sp.name)||!matches!(self.packs[authored::pack_index(sp.model)],Reef::Ready(_)) {continue;}
+                let pack=authored::pack_index(sp.model);
+                let Reef::Ready(models)=&self.packs[pack] else {continue};
+                if !claim.names.contains(&sp.name) {continue;}
+                let body=models.fish[sp.model-authored::PACKS[pack].first].body;
                 let s=p.clock(gi,time);
                 let away=g.home+p.centre(g,s)-middle;
                 if away.x.hypot(away.z)>reach+(DRIFT+sp.length[1])*U+g.spread*1.5 {continue;}
@@ -203,9 +220,11 @@ impl MarineFish {
                     if point.distance_squared(middle)>(reach+size).powi(2) {continue;}
                     let velocity=(p.at(g,&f,s+0.1)-base)*10.0+f.rush;
                     let ahead=velocity.try_normalize().or(f.heading.try_normalize()).unwrap_or(Vec3::Z);
-                    let (along,gap)=segment_gap(from,to,point-ahead*size*0.38,point+ahead*size*0.38);
-                    // A little wider than the body, or the smallest fish could not be hit at all.
-                    if gap>size*0.16+0.09*U||best.as_ref().is_some_and(|b|b.0<=along) {continue;}
+                    let back=turned(ahead).inverse();
+                    let local=|at:Vec3|back*(at-point)-body.middle*size;
+                    // A centimetre more for the thickness of the spear.
+                    let Some(along)=enters(local(from),local(to),body.half*size+Vec3::splat(0.01*U)) else {continue};
+                    if best.as_ref().is_some_and(|b|b.0<=along) {continue;}
                     best=Some((along,(pi,i,FishPick{id:claim.id,species:sp.name,point:point.to_array(),
                         velocity:(ahead*velocity.length().max(0.01*U)).to_array(),length:f.length})));
                 }
@@ -341,10 +360,11 @@ impl MarineFish {
             let mut sun_share=None;
             p.groups[gi].seen=self.frame;
             for i in p.groups[gi].first..p.groups[gi].end {
-            let (base,mut at,escape)=p.advance(gi,i,s,dt,life.scare,fresh);
+            let (base,mut at,escape)=p.advance(gi,i,s,dt,life.scare,life.alarm,fresh);
             if let Some(t)=self.taken.iter().find(|t|(t.1,t.2)==(pi,i)) {
                 match life.claims.iter().find(|c|c.id==t.0).map(|c|c.drawn_by) {
                     Some(DrawnBy::School(point))=>if let Some(point)=point {at=Vec3::from_array(point);},
+                    Some(DrawnBy::Model(point)) if !life.models_drawn=>at=Vec3::from_array(point),
                     _=>{p.fish[i].shown=0.0;continue;}
                 }
             }
@@ -390,8 +410,7 @@ impl MarineFish {
             f.heading=dir;
             let (main,other,blend)=rig.motion(f,dir.y,resting,dt);
             let f=*f;
-            let yaw=dir.x.atan2(dir.z);let pitch=-dir.y.clamp(-1.0,1.0).asin();
-            let q=Quat::from_rotation_y(yaw)*Quat::from_rotation_x(pitch);
+            let q=turned(dir);
             let phase=|clip:authored::Clip|(beats/f64::from(clip.seconds)).rem_euclid(1.0) as f32;
             let mut instance=Instance{pos:[at.x,at.y,at.z,length],q:q.to_array(),
                 swim:[phase(main),main.first_matrix as f32,f.bend,layer as f32],
@@ -496,12 +515,16 @@ impl MarineFish {
 mod tests {
     use super::*;
     #[test]
-    fn segment_gap_finds_the_closest_approach() {
-        let (along,gap)=segment_gap(Vec3::ZERO,Vec3::X*10.0,Vec3::new(4.0,3.0,-5.0),Vec3::new(4.0,3.0,5.0));
-        assert!((along-0.4).abs()<1e-5&&(gap-3.0).abs()<1e-5);
-        // Side by side, and past the end.
-        assert!((segment_gap(Vec3::ZERO,Vec3::X*10.0,Vec3::Y*2.0,Vec3::new(5.0,2.0,0.0)).1-2.0).abs()<1e-5);
-        let (along,gap)=segment_gap(Vec3::ZERO,Vec3::X,Vec3::new(4.0,-1.0,0.0),Vec3::new(4.0,1.0,0.0));
-        assert!(along==1.0&&(gap-3.0).abs()<1e-5);
+    fn a_spear_hits_the_shape_of_the_fish() {
+        // Flat and tall, 1 long: hit from the side, missed by as much from above.
+        let half=Vec3::new(0.1,0.3,0.5);
+        let t=enters(Vec3::new(-1.0,0.2,0.0),Vec3::new(1.0,0.2,0.0),half).unwrap();
+        assert!((0.45..0.5).contains(&t));
+        assert!(enters(Vec3::new(0.2,-1.0,0.0),Vec3::new(0.2,1.0,0.0),half).is_none());
+        // Short of it, past it, and from inside.
+        assert!(enters(Vec3::X*-1.0,Vec3::X*-0.5,half).is_none());
+        assert!(enters(Vec3::X*0.5,Vec3::X,half).is_none());
+        assert_eq!(enters(Vec3::ZERO,Vec3::X,half),Some(0.0));
+        for ahead in [Vec3::X,Vec3::new(0.3,-0.5,0.8).normalize()] {assert!((turned(ahead)*Vec3::Z).distance(ahead)<1e-5);}
     }
 }

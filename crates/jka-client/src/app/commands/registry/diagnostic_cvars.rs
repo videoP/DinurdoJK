@@ -284,18 +284,23 @@ CvarDef::new("r_riverDebug", "0", "0|1|2", "Live spawnriver diagnostics: 0 off, 
     }));
     Ok(())
 }),
-CvarDef::new("r_riverPromotion", "0", "0|1|2", "Turn the map's own rivers into simulated ones, on map reload. 0 off, 1 replace each river once its flow has settled (it then belongs to the river, not to r_ocean), 2 preview: simulate every river found and keep the map's water. r_riverPromotionDebug shows rivers, sources and drains.", CvarType::Int { min: 0, max: 2 }, CvarFlags::NONE, LatchScope::None, |_app| CvarValue::Int(i32::from(crate::scene::river_promotion::mode())), |app, value| {
-    let CvarValue::Int(mode) = value else { unreachable!() };
-    crate::scene::river_promotion::set_mode(mode as u8);
-    app.push_console_line(format!("r_riverPromotion {mode}: reload map to apply"));
+CvarDef::new("r_deepSnow", "1", "0|1", "Real snow depth on shaders with q3map_dinurdoSnowDepth <units>: the snow stands that high over the ground and bodies press tracks into it. Movement and collision keep the map's own ground. 0 draws the map as it was built. Reload the map to apply.", CvarType::Bool, CvarFlags::NONE, LatchScope::None, |_app| CvarValue::Bool(crate::scene::deep_snow::enabled()), |app, value| {
+    let CvarValue::Bool(on) = value else { unreachable!() };
+    crate::scene::deep_snow::set_enabled(on);
+    app.push_console_line(format!("r_deepSnow {}: reload map to apply", u8::from(on)));
     Ok(())
 }),
-CvarDef::new("r_riverPromotionFlow", "4", "0..10", "How hard promoted map rivers flow (r_riverPromotion): scales how far their sources lift the water and their drains lower it. 1 gentle, 4 default, 10 torrent, 0 no push. Applies live; a long river takes a minute to reach full speed. Session only.", CvarType::Float { min: 0.0, max: crate::river_runtime::PROMOTION_FLOW_MAX }, CvarFlags::NONE, LatchScope::None, |_app| CvarValue::Float(crate::river_runtime::promotion_flow()), |_app, value| {
+CvarDef::new("r_riverPromotionFlow", "4", "0..10", "How hard the simulated map rivers flow (r_rivers 2): scales how far their sources lift the water and their drains lower it. 1 gentle, 4 default, 10 torrent, 0 no push. Applies live; a long river takes a minute to reach full speed. Session only.", CvarType::Float { min: 0.0, max: crate::river_runtime::PROMOTION_FLOW_MAX }, CvarFlags::NONE, LatchScope::None, |_app| CvarValue::Float(crate::river_runtime::promotion_flow()), |_app, value| {
     let CvarValue::Float(flow) = value else { unreachable!() };
     crate::river_runtime::set_promotion_flow(flow);
     Ok(())
 }),
-CvarDef::new("r_riverPromotionDebug", "0", "0|1", "Show what r_riverPromotion found: blue river, orange rejected river, gray other water, green sources, red drains, arrows for the painted flow. The console lists positions and reasons. Session only.", CvarType::Bool, CvarFlags::NONE, LatchScope::None, |app| CvarValue::Bool(app.river_promotion_debug), |app, value| {
+CvarDef::new("r_riverSourceHints", "1", "0|1", "Promoted map rivers (r_rivers) take the colour and clarity of the map's own water shader, times r_hybridTransparency. 0 gives every river the renderer's own water. Applies live. Session only.", CvarType::Bool, CvarFlags::NONE, LatchScope::None, |_app| CvarValue::Bool(crate::river_runtime::source_hints()), |_app, value| {
+    let CvarValue::Bool(on) = value else { unreachable!() };
+    crate::river_runtime::set_source_hints(on);
+    Ok(())
+}),
+CvarDef::new("r_riverPromotionDebug", "0", "0|1", "Show what r_rivers found: blue river, orange rejected river, gray other water, green sources and red drains of simulated rivers, arrows for the painted flow. The console lists positions and reasons. Session only.", CvarType::Bool, CvarFlags::NONE, LatchScope::None, |app| CvarValue::Bool(app.river_promotion_debug), |app, value| {
     let CvarValue::Bool(on) = value else { unreachable!() };
     app.river_promotion_debug = on;
     app.river_debug_sent = None;

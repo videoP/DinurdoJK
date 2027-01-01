@@ -305,6 +305,10 @@ return (camera.render_flags.y & 524288u) != 0u;
 #include "djk_shared/lighting__local_light_surface_scale_af2e13e688de.slang"
 #include "djk_shared/lighting__transient_vertex_dlight_8ea9b4ca169e.slang"
 #include "djk_shared/interface__baked_additive_vertex_gain_ef6f2f5b2dc5.slang"
+// No snow lies in the sky (deep_snow.slang).
+static const bool ENABLE_DEEP_SNOW = false;
+bool deep_snow_flagged(uint material_word) { return false; }
+float3 deep_snow_vertex(float3 position, uint material_word, uint instance_index) { return position; }
 #include "djk_shared/interface__world_vertex_065397e19572.slang"
 #include "djk_shared/interface__sky_vertex_9ebae43a802e.slang"
 

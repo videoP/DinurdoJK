@@ -1261,11 +1261,10 @@ impl App {
             Some(mode) => rendering_spectator_third_person(
                 mode, self.fpls_mode != 0, sample.policy.weapon,
             ),
-            None => rendering_third_person(
-                self.third_person,
-                self.fpls_mode != 0 || self.spearfishing.active(),
-                sample.policy,
-            ),
+            None => {
+                let (settings, first_person_held) = self.view_rule();
+                rendering_third_person(settings, first_person_held, sample.policy)
+            }
         };
         // Presentation-only fishing camera. Use the real sample for all aim,
         // movement, hand attachments and network state; only camera angles
@@ -1909,6 +1908,7 @@ impl App {
         let studio_scene = self.studio_demo_scene_active();
         let weather_wind = self.effective_weather_wind();
         let open_sea_winds = self.open_sea_winds();
+        let (view_settings, first_person_held) = self.view_rule();
         let (advance, sample, debug_lines) = {
             let playback = self
                 .game_session
@@ -2118,12 +2118,14 @@ impl App {
             // cg_fovViewmodel is a separate authored horizontal 4:3 FOV.
             playback.view_weapon = self.view_weapon;
             playback.fishing_active = (playback.local || playback.live) && (self.fishing.active() || self.spearfishing.active());
+            playback.fishing_grab = playback.fishing_active && self.fishing.grabbing();
             playback.fishing_wake=if playback.fishing_active && self.video.water_wake!=0 {
                 self.fishing.surface_actor()
             }else{None};
             playback.player_presenter.set_fishing_portrait(playback.fishing_active && self.fishing.portrait_requested());
-            playback.player_presenter.set_fishing_torso(self.spearfishing.torso());
-            playback.player_presenter.fpls_mode = self.fpls_mode;
+            playback.player_presenter.set_fishing_torso(self.spearfishing.torso().or_else(|| self.fishing.torso()));
+            // The hands are needed to grab a fish, whatever cg_fpls says.
+            playback.player_presenter.fpls_mode = if playback.fishing_grab { 1 } else { self.fpls_mode };
             playback.player_presenter.set_remote_fishing_owners(if playback.live {self.remote_fishing.mask()}else{0});
             let sling_owner=if playback.local {Some(0)} else if playback.live {connection_client_num.map(|n|n as u16)} else {None};
             playback.player_presenter.set_fish_sling(sling_owner.map(|n|(n,self.fishing.sling())),
@@ -2156,9 +2158,9 @@ impl App {
                 playback.advance_to(
                     server_time,
                     angles,
-                    self.third_person,
+                    view_settings,
                     self.spectator_camera,
-                    self.fpls_mode != 0 || self.spearfishing.active(),
+                    first_person_held,
                     self.cg_debug_events,
                     self.cg_event_workers,
                     ghoul2_view,
@@ -2275,9 +2277,9 @@ impl App {
                 playback.advance_to_with_prediction(
                     server_time,
                     f64::from(server_time),
-                    self.third_person,
+                    view_settings,
                     self.spectator_camera,
-                    self.fpls_mode != 0 || self.spearfishing.active(),
+                    first_person_held,
                     self.cg_debug_events,
                     self.cg_event_workers,
                     ghoul2_view,
@@ -2293,9 +2295,9 @@ impl App {
             } else {
                 playback.advance(
                     now,
-                    self.third_person,
+                    view_settings,
                     self.spectator_camera,
-                    self.fpls_mode != 0 || self.spearfishing.active(),
+                    first_person_held,
                     self.cg_debug_events,
                     self.cg_event_workers,
                     ghoul2_view,

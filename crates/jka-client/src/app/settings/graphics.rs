@@ -892,12 +892,14 @@ impl App {
         let effects = PostEffects {
             view_projection: self.video.view_projection,
             view_projection_strength: self.video.view_projection_strength,
+            stylize: self.video.stylize,
             thermal_vision: self.video.thermal_vision,
             hdr: self.video.hdr,
             hdr_paper_white: self.video.hdr_paper_white,
             hdr_peak: self.video.hdr_peak,
             auto_exposure: self.video.auto_exposure,
             tone_mapping: self.video.tone_mapping,
+            tone_curve: self.video.tone_curve,
             glow: self.video.glow,
             halation: self.video.halation,
             ssao: self.video.ssao,
@@ -1990,6 +1992,12 @@ impl App {
     pub(in crate::app) fn normalize_ocean_settings(&mut self) {
         self.video.ocean_settings.wind = self.effective_weather_wind();
         self.video.ocean_settings = self.video.ocean_settings.sanitize();
+    }
+
+    pub(in crate::app) fn commit_stylize_settings(&mut self) {
+        self.sync_post_effects();
+        self.mark_config_dirty();
+        self.publish_ui();
     }
 
     pub(in crate::app) fn commit_ocean_settings(&mut self) {

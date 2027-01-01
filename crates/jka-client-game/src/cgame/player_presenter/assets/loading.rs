@@ -292,6 +292,7 @@ impl ModelSource for WorkerModelSource<'_> {
             overlay,
             stages,
             two_sided: layers.two_sided,
+            no_passes: layers.no_passes,
             authored_glow: layers.base.authored_glow,
             shader_time_offset,
             shader_clamp_time,
@@ -412,6 +413,8 @@ pub(in crate::cgame::player_presenter) struct MaterialLayers<'a> {
     pub(in crate::cgame::player_presenter) stages:
         Vec<(&'a jka_assets::shader::Stage, DynamicModelAlphaMode)>,
     pub(in crate::cgame::player_presenter) two_sided: bool,
+    /// The shader exists but has no stages, so it draws nothing.
+    pub(in crate::cgame::player_presenter) no_passes: bool,
 }
 
 /// Preserve an authored depth mask on alpha-blended Ghoul2 shader stages.
@@ -780,10 +783,19 @@ pub(in crate::cgame::player_presenter) fn material_layers<'a>(
         overlay: None,
         stages: Vec::new(),
         two_sided: false,
+        no_passes: false,
     };
     let Some(shader) = jka_assets::shader::find_shader(shaders, shader_name) else {
         return unresolved();
     };
+    // TaystJK FinishShader: zero stages without skyParms means zero passes. The
+    // shader name is not an implicit image; that is only for a missing shader.
+    if shader.stages.is_empty() && !shader.sky_parms {
+        let mut layers = unresolved();
+        layers.base.image = "$whiteimage";
+        layers.no_passes = true;
+        return layers;
+    }
     let Some(primary) = shader.primary() else {
         return unresolved();
     };
@@ -803,6 +815,7 @@ pub(in crate::cgame::player_presenter) fn material_layers<'a>(
                 shader.cull.trim().to_ascii_lowercase().as_str(),
                 "none" | "twosided" | "two-sided" | "disable"
             ),
+            no_passes: false,
         };
     }
     let overlay = primary
@@ -848,6 +861,7 @@ pub(in crate::cgame::player_presenter) fn material_layers<'a>(
         overlay,
         stages,
         two_sided,
+        no_passes: false,
     }
 }
 
@@ -1355,6 +1369,7 @@ fn build_character_model(
             surface_index: surface.surface_index,
             scalp_hair: scalp_hair_surfaces.contains(&surface.surface_index),
             default_visible,
+            no_passes: material.no_passes,
             surface_name: hierarchy.name.clone(),
             texture: material.texture,
             animation: material.animation,
@@ -1597,6 +1612,7 @@ pub(in crate::cgame::player_presenter) fn build_static_glm(
         // A missing image can otherwise look like a solid bright material;
         // never paper over it with a model-specific shader or color override.
         if material.texture.is_none()
+            && !material.no_passes
             && !shader_name.eq_ignore_ascii_case("$whiteimage")
             && missing_images.insert(shader_name.to_ascii_lowercase())
         {
@@ -1612,6 +1628,7 @@ pub(in crate::cgame::player_presenter) fn build_static_glm(
             surface_index: surface.surface_index,
             scalp_hair: false,
             default_visible: true,
+            no_passes: material.no_passes,
             surface_name: hierarchy.name.clone(),
             texture: material.texture,
             animation: material.animation,
@@ -2575,6 +2592,7 @@ impl PlayerPresenter {
             overlay,
             stages,
             two_sided: layers.two_sided,
+            no_passes: layers.no_passes,
             authored_glow: layers.base.authored_glow,
             shader_time_offset,
             shader_clamp_time,

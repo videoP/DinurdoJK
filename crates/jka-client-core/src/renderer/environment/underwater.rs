@@ -112,8 +112,12 @@ impl Renderer {
             let promoted = kind == Water::Ocean;
             let pool = self.ocean.as_ref().filter(|_| promoted).and_then(|ocean| ocean.lake_at(eye, surface));
             let medium = match pool {
-                Some(pool) => Medium::of(crate::ocean::tidewater::pool_medium(&self.ocean_settings, pool), &light),
-                None => Medium::tidewater(&self.ocean_settings, &light),
+                Some(pool) => Medium::of(crate::ocean::tidewater::pool_medium(&self.ocean_settings, pool, true), &light),
+                // A Source river (r_rivers 1) has the water of its shader.
+                None => {
+                    let water = self.source_rivers.water_at(eye, lens_reach).filter(|_| crate::river_runtime::source_hints());
+                    Medium::of(crate::ocean::tidewater::source_medium(&self.ocean_settings, water, true), &light)
+                }
             };
             self.camera_medium = Some(CameraMedium { medium, to_sun: light.to_sun, surface, promoted,
                 waterline: (waterline && (surface - eye.y).abs() < lens_reach + LENS_MARGIN).then_some(light),
@@ -139,7 +143,7 @@ impl Renderer {
         if lamps.is_dark() { return; }
         // Over the vanilla tint the water is clear. A river draws its own Tidewater medium.
         let lamp_extinction = if tidewater && water == Some(Water::River) {
-            let (absorption, scattering) = crate::ocean::tidewater::medium(&self.ocean_settings);
+            let (absorption, scattering) = self.river_medium(eye);
             Vec3::from_array(absorption) + Vec3::from_array(scattering)
         } else { Vec3::ZERO };
         self.camera_medium.get_or_insert(CameraMedium {
@@ -246,6 +250,20 @@ impl Renderer {
 
     /// Height of the promoted river `eye` is in.
     fn river_level_over(&self, eye: Vec3) -> Option<f32> {
+        self.river_at(eye, 0.0).map(|(_, level)| level)
+    }
+
+    /// Absorption and scattering per metre of the river at the eye, or of the player's settings. The eye
+    /// may be over the water: part of the lens can be in it.
+    pub(in crate::renderer) fn river_medium(&self, eye: Vec3) -> ([f32; 3], [f32; 3]) {
+        const OVER: f32 = 64.0;
+        let water = crate::river_runtime::source_hints()
+            .then(|| self.river_at(eye, OVER)).flatten().and_then(|(plan, _)| plan.source_water);
+        crate::ocean::tidewater::source_medium(&self.ocean_settings, water, true)
+    }
+
+    /// The promoted river whose bed is under `eye` and whose surface is at most `over` below it, with its height.
+    fn river_at(&self, eye: Vec3, over: f32) -> Option<(&jka_river::river_promotion::Plan, f32)> {
         let at = crate::scene::jka_position(eye.to_array());
         self.world.as_ref()?.river_tint_plans.iter().find_map(|plan| {
             if !plan.replace || !self.live_rivers.iter().any(|r| r.id == plan.id && r.promotion_active)
@@ -256,9 +274,9 @@ impl Renderer {
                 return None;
             }
             plan.cells.get(y as usize * plan.dims[0] as usize + x as usize)
-                .filter(|cell| cell.wet && at[2] >= cell.bed && at[2] <= cell.level)
+                .filter(|cell| cell.wet && at[2] >= cell.bed && at[2] <= cell.level + over)
                 // JKA's up axis is the renderer's.
-                .map(|cell| cell.level)
+                .map(|cell| (plan, cell.level))
         })
     }
 

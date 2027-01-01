@@ -20,6 +20,8 @@ pub struct Hud {
     pub warning: bool,
     pub pulse: f32,
     pub opacity: f32,
+    /// Smaller lines below the detail.
+    pub notes: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -28,6 +30,7 @@ pub struct Fish {
     pub kg: f32,
     pub cm: f32,
     pub rare: bool,
+    pub feeds: &'static str,
 }
 
 #[derive(Clone, Debug)]
@@ -39,6 +42,10 @@ pub struct Inventory {
     pub record: f32,
     pub rod: usize,
     pub lure: usize,
+    /// What the chosen rod and lure are good and bad at.
+    pub card: [String; 3],
+    /// Keeping the catch means finishing it off on the ground.
+    pub by_hand: bool,
     pub pointer: [f32; 2],
 }
 
@@ -90,6 +97,7 @@ fn columns<const N: usize>([x, y, w, h]: Bounds, gap: f32) -> [Bounds; N] {
 struct Layout {
     rods: [Bounds; 3],
     lures: [Bounds; 2],
+    card: Bounds,
     panel: Bounds,
     scale: f32,
     title: Bounds,
@@ -108,14 +116,14 @@ impl Inventory {
         let portrait = self.catch.is_some();
         let s = (h / 925.0).clamp(0.78, 1.85).min(w / 440.0).min(h / 535.0);
         let width = 396.0 * s;
-        let height = if portrait { 476.0 } else { 420.0 } * s;
+        let height = if portrait { 476.0 } else { 482.0 } * s;
         let x = if portrait {
             w - width - 22.0 * s
         } else {
             (w - width) * 0.5
         };
         let panel = [x, (h - height) * 0.5, width, height];
-        let [head, name, stats, actions, rods, lures, carried, a, b, c, d, footer] = if portrait {
+        let [head, name, stats, actions, rods, lures, card, carried, a, b, c, d, footer] = if portrait {
             let [head, name, stats, actions, carried, a, b, c, d, footer] = rows(
                 panel,
                 s,
@@ -123,11 +131,11 @@ impl Inventory {
                 20.,
                 10.,
             );
-            [head, name, stats, actions, [0.; 4], [0.; 4], carried, a, b, c, d, footer]
+            [head, name, stats, actions, [0.; 4], [0.; 4], [0.; 4], carried, a, b, c, d, footer]
         } else {
-            let [head, rods, lures, carried, a, b, c, d, footer] =
-                rows(panel, s, [28., 30., 30., 22., 46., 46., 46., 46., 20.], 20., 10.);
-            [head, [0.; 4], [0.; 4], [0.; 4], rods, lures, carried, a, b, c, d, footer]
+            let [head, rods, lures, card, carried, a, b, c, d, footer] =
+                rows(panel, s, [28., 30., 30., 52., 22., 46., 46., 46., 46., 20.], 20., 10.);
+            [head, [0.; 4], [0.; 4], [0.; 4], rods, lures, card, carried, a, b, c, d, footer]
         };
         let (title, close) = split(head, 66.0 * s, 8.0 * s);
         let (keep, release) = split(actions, (actions[2] - 10.0 * s) * 0.5, 10.0 * s);
@@ -138,6 +146,7 @@ impl Inventory {
         Layout {
             rods: columns(rods, 8.0 * s),
             lures: columns(lures, 8.0 * s),
+            card,
             panel,
             scale: s,
             title,
@@ -222,6 +231,8 @@ fn inventory(p: &mut Painter<'_>, l: Layout, data: &Inventory) {
             l.keep,
             if count == 4 {
                 "Sling full"
+            } else if data.by_hand {
+                "Unhook"
             } else {
                 "Keep on back"
             },
@@ -238,6 +249,7 @@ fn inventory(p: &mut Painter<'_>, l: Layout, data: &Inventory) {
         for (i, b) in l.lures.into_iter().enumerate() {
             p.button(b, lures[i], i == data.lure, true, c.cyan);
         }
+        notes(p, l.card, &data.card);
     }
     p.text(l.carried, "ON BACK", size::SMALL, c.cyan);
     p.text_right(l.carried, &format!("{count} / 4"), size::BODY, c.text);
@@ -254,7 +266,7 @@ fn inventory(p: &mut Painter<'_>, l: Layout, data: &Inventory) {
             );
             p.text(
                 [label[0], y + h * 0.49, label[2], h * 0.45],
-                &format!("~{:.2} kg   /   {:.1} cm", fish.kg, fish.cm),
+                &format!("~{:.2} kg   /   {:.1} cm   /   {}", fish.kg, fish.cm, fish.feeds),
                 size::SMALL,
                 c.dim,
             );
@@ -276,6 +288,14 @@ fn inventory(p: &mut Painter<'_>, l: Layout, data: &Inventory) {
     p.text_right(l.footer, "ESC   Close", size::SMALL, c.dim);
 }
 
+/// Lines of small text that share the height of `b`.
+fn notes(p: &mut Painter<'_>, [x, y, w, h]: Bounds, lines: &[String]) {
+    let each = h / lines.len().max(1) as f32;
+    for (i, line) in lines.iter().enumerate() {
+        p.text([x, y + each * i as f32, w, each], line, size::SMALL, p.c.dim);
+    }
+}
+
 fn hud(p: &mut Painter<'_>, data: &Hud, w: f32, h: f32) {
     let s = p.scale;
     let c = p.c;
@@ -292,6 +312,8 @@ fn hud(p: &mut Painter<'_>, data: &Hud, w: f32, h: f32) {
     } else {
         68.0
     } * s;
+    let extra = data.notes.len() as f32 * 17.0 * s;
+    let height = height + extra;
     let panel = [
         (w * 0.019).max(10.0 * s),
         h * 0.68 - height * 0.5,
@@ -331,6 +353,10 @@ fn hud(p: &mut Painter<'_>, data: &Hud, w: f32, h: f32) {
         size::BODY,
         if data.warning { c.amber } else { c.text },
     );
+    if extra > 0.0 {
+        let pad = 12.0 * s;
+        notes(p, [panel[0] + pad, panel[1] + height - extra - pad * 0.6, width - pad * 2.0, extra], &data.notes);
+    }
     if data.opacity < 1.0 {
         for v in &mut p.out[start..] {
             v.color[3] = (v.color[3] as f32 * data.opacity).round() as u8;

@@ -155,6 +155,38 @@ float river_spray_emit_amount(RiverSpraySample s) {
     return clamp(amount, 0.0, RIVER_SPRAY_EMISSION.y);
 }
 
+// Host addition (secondary.rs ledge_keep): chance that an admitted spawn
+// stays. Banks, walls and dry rock do not count as a ledge.
+float river_spray_ledge_keep(float3 position, float amount) {
+    uint width; uint height; uint layers;
+    water.GetDimensions(width, height, layers);
+    let size = int2(int(width), int(height));
+    let unit = (position.xy - spray.grid.xy) * spray.grid.zw + 0.5;
+    let cell = int2(floor(unit * float2(size)));
+    var highest = -1e9;
+    var lowest = 1e9;
+    float2 around[18] = {};
+    for (var i = 0; i < 18; i++) {
+        let at = cell + int2(i % 3 - 1, (i / 3) % 3 - 1) * djk_select(4, 2, i < 9);
+        if (any(at < int2(0)) || any(at >= size)) { continue; }
+        let depth = water.Load(int4(at, 1, 0)).x;
+        if (!(depth > 1e-5)) { continue; }
+        let bed = water.Load(int4(at, 0, 0)).x - depth;
+        highest = max(highest, bed);
+        lowest = min(lowest, bed);
+        around[i] = float2(bed, depth);
+    }
+    if (highest < lowest) { return 1.0; }
+    // Water over the upper half of the step; the mean follows a ledge that slopes.
+    var over = float2(0.0);
+    for (var i = 0; i < 18; i++) {
+        if (around[i].y > 0.0 && around[i].x >= 0.5 * (highest + lowest)) { over += float2(around[i].y, 1.0); }
+    }
+    let ledge = river_spray_criterion(highest - lowest, RIVER_SPRAY_LEDGE_STEP, 1.0)
+    * river_spray_criterion(over.x / over.y, RIVER_SPRAY_LEDGE_DEPTH, 1.0);
+    return lerp(1.0, RIVER_SPRAY_LEDGE_KEEP * amount, ledge);
+}
+
 // Emission_Criterias' custom HLSL (RandomVelocityMagnitude 0).
 float3 river_spray_spawn_velocity(RiverSpraySample s) {
     var v = float3(s.velocity, 0.0);
@@ -426,7 +458,10 @@ void update(uint3 id : SV_DispatchThreadID) {
     let s = river_spray_sample(position, dt);
     let amount = river_spray_emit_amount(s);
     let respawned = recycle_valid || first_frame;
-    let recycle = s.water_depth < RIVER_SPRAY_EMISSION.w || (respawned && amount < RIVER_SPRAY_EMISSION.z);
+    var recycle = s.water_depth < RIVER_SPRAY_EMISSION.w || (respawned && amount < RIVER_SPRAY_EMISSION.z);
+    if (respawned && !recycle) {
+        recycle = river_spray_rand(1.0) >= river_spray_ledge_keep(position, amount);
+    }
     if (respawned) {
         position = float3(position.xy, s.water_height);
         velocity = river_spray_spawn_velocity(s);

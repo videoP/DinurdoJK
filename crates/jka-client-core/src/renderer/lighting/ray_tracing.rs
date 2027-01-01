@@ -1898,6 +1898,7 @@ pub(in crate::renderer) fn rt_receiver_layout_entries(_features: ReceiverFeature
     entries.push(texture_entry_stages(38, wgpu::ShaderStages::FRAGMENT));
     entries.push(texture_entry_stages(41, wgpu::ShaderStages::FRAGMENT));
     entries.extend(super::seabed::SeabedBinding::layout_entries(42));
+    entries.extend(crate::renderer::deep_snow::DeepSnowBinding::layout_entries(45));
     entries
 }
 
@@ -2013,6 +2014,7 @@ pub(in crate::renderer) fn create_rt_receiver_bind_group(
     ) });
     entries.push(wgpu::BindGroupEntry { binding: 41, resource: wgpu::BindingResource::TextureView(&shadow.rain_surface) });
     entries.extend(shadow.seabed.entries(42));
+    entries.extend(shadow.deep_snow.entries(45));
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("JKA hardware ray-traced lighting/weather receiver bind group"),
         layout,
@@ -2085,6 +2087,7 @@ pub(in crate::renderer) fn create_shadow_receiver_bind_group(
     rain_beads: &wgpu::TextureView,
     rain_surface: &wgpu::TextureView,
     seabed: &super::seabed::SeabedBinding,
+    deep_snow: &crate::renderer::deep_snow::DeepSnowBinding,
 ) -> wgpu::BindGroup {
     let [a, b, c, d, e, f, g, h] = shadow_receiver_entries(
         shadow_array_view, shadow_sampler, sky_array_view, receiver_buffer,
@@ -2098,6 +2101,7 @@ pub(in crate::renderer) fn create_shadow_receiver_bind_group(
     entries.push(wgpu::BindGroupEntry { binding: 38, resource: wgpu::BindingResource::TextureView(rain_beads) });
     entries.push(wgpu::BindGroupEntry { binding: 41, resource: wgpu::BindingResource::TextureView(rain_surface) });
     entries.extend(seabed.entries(42));
+    entries.extend(deep_snow.entries(45));
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("JKA cascaded sun/weather receiver bind group"), layout, entries: &entries,
     })

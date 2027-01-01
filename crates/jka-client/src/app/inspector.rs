@@ -688,8 +688,8 @@ impl App {
         // than the App camera, so use its newest input angles for the trace and leave
         // final framebuffer projection to the render thread's late-latched camera.
         let policy = PlayerViewPolicyState::from_player_state(ps);
-        let third_person =
-            rendering_third_person(self.third_person, self.fpls_mode != 0 || self.spearfishing.active(), policy);
+        let view_rule = self.view_rule();
+        let third_person = rendering_third_person(view_rule.0, view_rule.1, policy);
         let viewer_entity = session
             .audio_followed_entity
             .as_ref()
@@ -1003,6 +1003,7 @@ impl App {
             color: identify,
             dynamic,
             name,
+            spread: 0.0,
         };
         if target != self.crosshair_target {
             self.crosshair_target = target;

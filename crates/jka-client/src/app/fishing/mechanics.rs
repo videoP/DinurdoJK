@@ -73,11 +73,13 @@ pub(super) struct Rig{
     pub single_take:bool,
     /// 0..1 preference of small flies for small fish.
     pub light:f32,
+    /// How readily each kind of feeder (`FOODS`) takes this tackle; 1 is indifferent.
+    pub taste:[f32;4],
 }
-impl Default for Rig{fn default()->Self{Self{window:1.0,settle:SETTLE_SECONDS,single_take:false,light:0.0}}}
+impl Default for Rig{fn default()->Self{Self{window:1.0,settle:SETTLE_SECONDS,single_take:false,light:0.0,taste:[1.0;4]}}}
 fn light_bias(f:&Species,light:f32)->f32{1.0-light*0.96*(1.0-smooth(2.5,0.5,f.kg[0]))}
-pub(super) fn pick(h:[f32;5],hour:f32,deep:f32,light:f32,rng:&mut Rng)->Option<usize>{
-    let weight=|f:&Species,h,hour,deep|weight(f,h,hour,deep)*light_bias(f,light);
+pub(super) fn pick(h:[f32;5],hour:f32,deep:f32,rig:&Rig,rng:&mut Rng)->Option<usize>{
+    let weight=|f:&Species,h,hour,deep|weight(f,h,hour,deep)*light_bias(f,rig.light)*rig.taste[f.food as usize];
     let total=SPECIES.iter().map(|f|weight(f,h,hour,deep)).sum::<f32>();
     if total<1e-4{return None} let mut r=rng.next()*total;
     for (i,f) in SPECIES.iter().enumerate(){let w=weight(f,h,hour,deep);if w>0.0{r-=w;if r<=0.0{return Some(i)}}}
@@ -602,7 +604,7 @@ impl Bite{
         match self.phase{Phase::Nibble=>{*dip=(self.pulse.clamp(0.0,1.0)*std::f32::consts::PI).sin().max(0.0)*0.45;self.pulse+=dt*3.2},Phase::Take=>*dip+=(1.4-*dip)*(1.0-(-dt*14.0).exp()),Phase::Wait|Phase::Approach=>*dip=(*dip-dt*3.0).max(0.0)}
         if self.t>0.0{return(false,false)}
         match self.phase{
-            Phase::Wait=>{let Some(i)=pick(h,hour,deep,self.rig.light,rng)else{self.t=Self::luck(rng);return(false,false)};self.species=i;let small=SPECIES[i].kg[0];self.kg=small+(roll(i,deep,rng)-small)*(1.0-0.4*self.rig.light);self.phase=Phase::Approach;self.nibbles=if self.rig.single_take{1}else{1+(rng.next()*3.0).floor() as u32};self.t=APPROACH_SECONDS;},
+            Phase::Wait=>{let Some(i)=pick(h,hour,deep,&self.rig,rng)else{self.t=Self::luck(rng);return(false,false)};self.species=i;let small=SPECIES[i].kg[0];self.kg=small+(roll(i,deep,rng)-small)*(1.0-0.4*self.rig.light);self.phase=Phase::Approach;self.nibbles=if self.rig.single_take{1}else{1+(rng.next()*3.0).floor() as u32};self.t=APPROACH_SECONDS;},
             Phase::Approach=>{self.phase=Phase::Nibble;self.t=1.45+rng.next()*0.8;self.pulse=-2.4;},
             Phase::Nibble=>{self.nibbles-=1;self.pulse=0.0;if self.nibbles>0{self.t=0.6+rng.next()*1.0;}else{self.phase=Phase::Take;self.t=(2.4-SPECIES[self.species].fight*0.5)*self.rig.window;return(true,false)}},
             Phase::Take=>{*self=Self::new(rng);return(false,true)}
@@ -671,6 +673,19 @@ mod line_tests {
         assert!(lure_habitat(80.0,24.0)[4]>0.5);
         assert_eq!(lure_habitat(2.0,24.0)[4],0.0);
         assert_eq!(lure_habitat(0.1,0.0),[0.0;5]);
+    }
+    #[test]
+    fn each_tackle_draws_its_own_feeders() {
+        use super::super::{line_cast::RodKind,species::Food,Tackle};
+        let share=|rod:RodKind,tackle:Tackle,h:[f32;5],food:Food|{
+            let mut r=Rng(7);let rig=rod.rig(tackle);
+            (0..4000).filter(|_|pick(h,12.0,0.0,&rig,&mut r).is_some_and(|i|SPECIES[i].food==food)).count()
+        };
+        let top=lure_habitat(20.0,0.0);let mid=lure_habitat(20.0,2.0);
+        assert!(share(RodKind::Tenkara,Tackle::Bobber,top,Food::Drift)>share(RodKind::Spin,Tackle::Bobber,top,Food::Drift));
+        assert!(share(RodKind::Spin,Tackle::Bobber,top,Food::Graze)>share(RodKind::Fly,Tackle::Bobber,top,Food::Graze));
+        let hunters=|rod|share(rod,Tackle::SinkingLure,mid,Food::Hunt);
+        assert!(hunters(RodKind::Spin)>hunters(RodKind::Fly)&&hunters(RodKind::Fly)>hunters(RodKind::Tenkara));
     }
     #[test]
     fn light_drag_is_passive_and_never_resets_tension() {

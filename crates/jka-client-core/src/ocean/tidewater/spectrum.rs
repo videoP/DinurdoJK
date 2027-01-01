@@ -62,6 +62,7 @@ impl Default for OceanOptions {
 /// CPU mirror; NOT a repr(C) GPU struct. Use pack() for the WGSL layout.
 #[derive(Clone, Debug)]
 pub struct OceanParams {
+    /// x tile (m), yz whole cells the foam is carried (`set_foam_drift`).
     pub sizes: [[f64; 4]; 4],
     pub cuts: [[f64; 4]; 4],
     pub sys_a: [[f64; 4]; 2],
@@ -278,6 +279,20 @@ impl OceanFft {
     pub fn set_sailing(&mut self, sailing: Option<Sailing>) {
         self.params.sailing = sailing;
         self.update_spectrum_uniforms();
+    }
+    /// Metres in one cell of cascade `c`.
+    fn cell(&self, c: usize) -> f64 { self.params.sizes[c][0] / f64::from(FFT_SIZE) }
+    /// Foam carried `drift` (m) by the wind: the next `update` stores it that many whole cells on.
+    /// Returns the distance those cells make, per cascade.
+    pub fn set_foam_drift(&mut self, drift: [f64; 2]) -> [[f64; 2]; CASCADES] {
+        std::array::from_fn(|c| {
+            let cell = self.cell(c);
+            let cells = drift.map(|d| (d / cell).round());
+            for (axis, n) in cells.iter().enumerate() {
+                self.params.sizes[c][1 + axis] = n.rem_euclid(f64::from(FFT_SIZE));
+            }
+            cells.map(|n| n * cell)
+        })
     }
     /// AppUI whitecaps callback. Not a spectrum invalidation.
     pub fn apply_whitecaps(&mut self, wind: f64, whitecaps: f64) {

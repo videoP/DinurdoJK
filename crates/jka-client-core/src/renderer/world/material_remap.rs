@@ -155,6 +155,7 @@ fn compatible_live_stage_layout(
             || old.source.weather_ground_overlay != next.source.weather_ground_overlay
             || old.source.under_lightmap != next.source.under_lightmap
             || old.source.seabed != next.source.seabed
+            || old.source.deep_snow != next.source.deep_snow
             || old.source.acid_slime != next.source.acid_slime
             || old.source.thermal_emission != next.source.thermal_emission
             || old.source.planar_reflection != next.source.planar_reflection

@@ -2,7 +2,9 @@
 //! the screen's size each way (tornado_march.slang), then laid over the scene (tornado.slang). Lit by the sky and
 //! sun the water has, and graded with them. The fast path marches through bakes of the storm and its light
 //! (tornado_bake.slang), made over and over a few slices a frame, that turn and rise with it and take over from one
-//! another; they hold nothing of the view. Nothing exists on the GPU without a tornado.
+//! another; they hold nothing of the view. On land Fluid Ninja's vortex smoke (`jka_ninja::TornadoSmoke`) whirls over
+//! the ground into its foot, marched with the storm, and pieces it carries (tornado_debris.slang) fly round it as solid
+//! boxes. Nothing exists on the GPU without a tornado.
 use super::Renderer;
 use crate::pipeline_jobs::{hash_config, PipelineJobKey, PipelineJobManager};
 use crate::slang_runtime::Stage;
@@ -10,6 +12,7 @@ use crate::thunderstorm::FLASH_SOURCES;
 use crate::tornado::{noise_plane, noise_volume, TornadoFrame, TornadoGround, GROUND_SIDE, NOISE_SIZE, PLANE_SIZE, RISE, SPIN};
 use glam::{Mat4, Vec2, Vec3};
 use std::f32::consts::TAU;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 const JOB: &str = "tornado";
@@ -50,6 +53,9 @@ struct MarchParams {
     land: [f32; 4],
     bake: [f32; 4],
     shots: [[f32; 4]; 2],
+    smoke: [f32; 4],
+    debris: [f32; 4],
+    view_projection: [[f32; 4]; 4],
     flash_at: [[f32; 4]; FLASH_SOURCES],
     flash_color: [[f32; 4]; FLASH_SOURCES],
 }
@@ -66,8 +72,17 @@ struct Params {
 /// `tornado_sea.slang`: points on the water around a waterspout's foot.
 const SEA_POINTS: usize = 16;
 
+/// Density of the smoke where the field and its material have all of theirs, and how fast the field's clock goes against
+/// the storm's: at its own it would turn three times as fast as the funnel.
+const SMOKE_DENSITY: f32 = 1.66;
+const SMOKE_PACE: f64 = 0.35;
+/// Pieces at `r_tornadoDebris 1`.
+const DEBRIS: f32 = 2600.0;
+
 /// Color format and samples of the scene.
 type Key = (wgpu::TextureFormat, u32);
+/// The fast path, and the smoke.
+type Paths = (bool, bool);
 
 /// The light it stands in, as the water has it.
 pub(in crate::renderer) struct Light {
@@ -95,8 +110,9 @@ pub(in crate::renderer) struct Tornado {
     scene: Option<TornadoFrame>,
     light: Option<Light>,
     gpu: Option<Gpu>,
-    /// With whether it was the fast path.
-    failed: Option<(Key, bool)>,
+    failed: Option<(Key, Paths)>,
+    /// Where the smoke's textures are read from.
+    assets: Option<(PathBuf, Option<PathBuf>)>,
     compiling: bool,
     /// The storm's own time and the game's when it was last advanced.
     time: f64,
@@ -105,7 +121,11 @@ pub(in crate::renderer) struct Tornado {
 
 struct Gpu {
     key: Key,
+    paths: Paths,
     fast: Option<Fast>,
+    /// With the foot when it was last stepped.
+    smoke: Option<(jka_ninja::TornadoSmoke, Option<Vec3>)>,
+    debris: Debris,
     ground: wgpu::Texture,
     /// What `ground` holds.
     surveyed: Option<Arc<TornadoGround>>,
@@ -184,6 +204,9 @@ impl Fast {
     }
 }
 
+/// The pieces it carries, with what they were bound to.
+struct Debris { pipeline: wgpu::RenderPipeline, layout: wgpu::BindGroupLayout }
+
 struct Pass { pipeline: wgpu::RenderPipeline, layout: wgpu::BindGroupLayout, params: wgpu::Buffer }
 
 struct Picture {
@@ -198,6 +221,7 @@ struct Picture {
     bake: Vec<wgpu::BindGroup>,
     composite: wgpu::BindGroup,
     sea: wgpu::BindGroup,
+    debris: wgpu::BindGroup,
 }
 
 impl Renderer {
@@ -209,6 +233,9 @@ impl Renderer {
     pub(in crate::renderer) fn prepare_tornado(&mut self, key: Key) {
         let light = self.tornado.scene.as_ref().map(|scene| self.tornado_light(scene.origin + Vec3::Y * scene.height * 0.1));
         self.tornado.light = light;
+        if self.tornado.scene.is_some() && self.tornado.assets.is_none() {
+            self.tornado.assets = Some((self.base.clone(), self.detail_texture_game.clone()));
+        }
         self.tornado.prepare(&self.device, &self.queue, &mut self.pipeline_jobs, key, &self.ponlai_grade_lut_view);
     }
 
@@ -239,31 +266,46 @@ fn hash(seed: u32, index: u32) -> f32 {
 }
 
 impl Tornado {
+    /// The wind about its foot for what lies loose on the ground, as fast as the pieces it carries.
+    pub(in crate::renderer) fn whirl(&self) -> Option<super::weather::DebrisWhirl> {
+        let scene = self.scene.as_ref()?;
+        let strength = scene.look.debris * (1.0 - scene.over_water) * scene.intensity;
+        if strength <= 0.0 { return None; }
+        let units = scene.units();
+        let core = 70.0 * scene.look.width * scene.girth();
+        Some(super::weather::DebrisWhirl {
+            foot: scene.origin,
+            core: core * units,
+            reach: scene.smoke_size()[0] * 1.3 * units,
+            speed: core * 0.5 * units * scene.speed() as f32 * strength.min(1.5) * scene.direction,
+        })
+    }
     pub(in crate::renderer) fn shown(&self) -> bool { self.scene.is_some() }
 
     /// Builds what it draws with while there is one, on a worker; without one all is freed.
     fn prepare(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, jobs: &mut PipelineJobManager, key: Key, lut: &wgpu::TextureView) {
-        let Some(fast) = self.scene.as_ref().map(|scene| scene.quality.bake_hz().is_some()) else {
+        let Some(paths) = self.scene.as_ref().map(|scene| (scene.quality.bake_hz().is_some(), scene.look.smoke > 0.0 && jka_ninja::INCLUDED)) else {
             if self.compiling { jobs.cancel_slot(JOB, 0); }
             *self = Default::default();
             return;
         };
-        if self.gpu.as_ref().is_some_and(|gpu| gpu.key == key && gpu.fast.is_some() == fast) || self.failed == Some((key, fast)) { return; }
-        let job = PipelineJobKey::new(JOB, 0, hash_config(&(key, fast)));
+        if self.gpu.as_ref().is_some_and(|gpu| gpu.key == key && gpu.paths == paths) || self.failed == Some((key, paths)) { return; }
+        let job = PipelineJobKey::new(JOB, 0, hash_config(&(key, paths)));
         let built = jobs.take_ready::<Result<Gpu, String>>(job);
         self.compiling = built.is_none();
         match built {
             Some(Ok(gpu)) => self.gpu = Some(gpu),
             Some(Err(error)) => {
                 eprintln!("Tornado unavailable: {error}");
-                self.failed = Some((key, fast));
+                self.failed = Some((key, paths));
             }
-            None if jobs.is_failed(job) => self.failed = Some((key, fast)),
+            None if jobs.is_failed(job) => self.failed = Some((key, paths)),
             None => {
                 if !jobs.is_compiling(job) {
                     let (device, queue, lut) = (device.clone(), queue.clone(), lut.clone());
                     let noise = self.gpu.as_ref().map(|gpu| gpu.noise.clone());
-                    jobs.request(job, "tornado", move || Gpu::new(&device, &queue, key, fast, noise, lut));
+                    let assets = self.assets.clone();
+                    jobs.request(job, "tornado", move || Gpu::new(&device, &queue, key, paths, noise, lut, assets));
                 }
             }
         }
@@ -304,6 +346,19 @@ impl Tornado {
         };
         let (lean_now, bend_now, wander_now, pose_now) = pose(time);
         let (ground, land) = gpu.survey(queue, scene, units);
+        let on_land = (1.0 - scene.over_water) * ((scene.intensity - 0.55) / 0.45).clamp(0.0, 1.0);
+        let [smoke_reach, smoke_height] = scene.smoke_size();
+        let mut smoke = [smoke_reach, smoke_height, 0.0, 0.0];
+        if let Some((field, foot)) = gpu.smoke.as_mut().filter(|_| on_land > 0.0) {
+            // As far as the storm has moved, in its square, whose V runs against z.
+            let moved = foot.replace(scene.origin).map_or(Vec3::ZERO, |foot| scene.origin - foot) / (2.0 * smoke_reach * units);
+            if let Err(error) = field.encode(queue, encoder, passed * scene.speed() * SMOKE_PACE, [moved.x, -moved.z * scene.direction]) {
+                eprintln!("Tornado smoke stopped: {error}");
+                gpu.smoke = None;
+            } else {
+                (smoke[2], smoke[3]) = (look.smoke.powf(1.5) * SMOKE_DENSITY * on_land, field.lead());
+            }
+        }
         let mut march = MarchParams {
             inverse_view_projection: inverse,
             eye_world: view.eye.extend(units).to_array(),
@@ -326,6 +381,9 @@ impl Tornado {
             land,
             bake: [0.0; 4],
             shots: [[0.0; 4]; 2],
+            smoke,
+            debris: [(time % 3600.0) as f32, 0.0, 0.0, 0.0],
+            view_projection: view.view_projection.to_cols_array_2d(),
             flash_at: [[0.0, 0.0, 0.0, 1.0]; FLASH_SOURCES],
             flash_color: [[0.0; 4]; FLASH_SOURCES],
         };
@@ -399,6 +457,17 @@ impl Tornado {
             }
         }
         let group = &picture.march[work.map_or(0, |(_, newer, older)| if newer == older { BAKES } else { newer })];
+        let pieces = if on_land > 0.0 { (DEBRIS * look.debris).round() as u32 } else { 0 };
+        if pieces > 0 {
+            let mut encoded = encoder.begin_render_pass(&wgpu::RenderPassDescriptor { label: Some("Tornado debris"),
+                color_attachments: &[target(color, wgpu::LoadOp::Load)],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment { view: depth,
+                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store }), stencil_ops: None }),
+                ..Default::default() });
+            encoded.set_pipeline(&gpu.debris.pipeline);
+            encoded.set_bind_group(0, &picture.debris, &[]);
+            encoded.draw(0..36, 0..pieces);
+        }
         if sea_points.is_some() { run(encoder, "Tornado sea color", &[target(&gpu.sea_color, wgpu::LoadOp::Load)], &gpu.sea, &picture.sea); }
         run(encoder, "Tornado march", &picture.views.each_ref().map(|view| target(view, clear)), &gpu.march, group);
         run(encoder, "Tornado", &[target(color, wgpu::LoadOp::Load)], &gpu.composite, &picture.composite);
@@ -450,6 +519,7 @@ impl Gpu {
             let march = |more: &[wgpu::BindingResource]| {
                 let mut resources = vec![texture(depth), self.grade.as_entire_binding(), texture(&self.grade_lut), texture(&self.sea_color)];
                 resources.extend_from_slice(more);
+                if let Some((field, _)) = &self.smoke { resources.push(texture(field.view())); }
                 storm(&self.march.params, &resources, &self.march.layout)
             };
             let (march, bake) = match &self.fast {
@@ -465,22 +535,33 @@ impl Gpu {
                 sampler(&self.clamp),
             ]);
             let sea = group(&self.sea.layout, &[self.sea.params.as_entire_binding(), texture(color), texture(depth)]);
-            self.picture = Some(Picture { size, views, depth: depth.clone(), color: color.clone(), atlas: atlas.cloned(), march, bake, composite, sea });
+            let debris = storm(&self.march.params, &[self.grade.as_entire_binding(), texture(&self.grade_lut)], &self.debris.layout);
+            self.picture = Some(Picture { size, views, depth: depth.clone(), color: color.clone(), atlas: atlas.cloned(), march, bake, composite, sea, debris });
         }
     }
 
-    fn new(device: &wgpu::Device, queue: &wgpu::Queue, key: Key, fast: bool, noise: Option<[wgpu::TextureView; 2]>, grade_lut: wgpu::TextureView) -> Result<Self, String> {
+    fn new(device: &wgpu::Device, queue: &wgpu::Queue, key: Key, paths: Paths, noise: Option<[wgpu::TextureView; 2]>, grade_lut: wgpu::TextureView,
+        assets: Option<(PathBuf, Option<PathBuf>)>) -> Result<Self, String> {
         let (format, samples) = key;
+        let (fast, smoky) = paths;
+        // The storm stands without it.
+        let smoke = assets.filter(|_| smoky).and_then(|(base, game)| {
+            smoke_field(device, queue, &base, game.as_deref()).map_err(|error| eprintln!("Tornado smoke unavailable: {error}")).ok()
+        });
         let header = format!("// DJK_ROW_MAJOR\n{}", if samples > 1 { "#define DJK_MSAA_DEPTH\n" } else { "" });
         let storm = |source: &str| source.replace("// DJK_TORNADO_STORM", include_str!("tornado_storm.slang"));
-        let march_source = format!("{header}{}{}", if fast { "#define DJK_FAST\n" } else { "" }, storm(include_str!("tornado_march.slang"))
-            .replace("// DJK_WATER_GRADE", include_str!("../shader_modules/slang/tidewater/djk_shared/tw_water_grade.slang")));
+        let graded = |source: String| source.replace("// DJK_WATER_GRADE", include_str!("../shader_modules/slang/tidewater/djk_shared/tw_water_grade.slang"));
+        let material = jka_ninja::tornado_smoke_slang().filter(|_| smoke.is_some());
+        let march_source = format!("{header}{}{}{}", if fast { "#define DJK_FAST\n" } else { "" }, if material.is_some() { "#define DJK_SMOKE\n" } else { "" },
+            graded(storm(include_str!("tornado_march.slang"))).replace("// DJK_NINJA_SMOKE", material.unwrap_or_default()));
+        let debris_source = format!("// DJK_ROW_MAJOR\n{}", graded(storm(include_str!("tornado_debris.slang"))));
         let source = format!("{header}{}", include_str!("tornado.slang"));
         let sea_source = format!("{header}{}", include_str!("tornado_sea.slang"));
         let module = |source: &str, entry, stage| crate::renderer::compile_host_slang(device, source, entry, stage);
         let modules = [module(&march_source, "vs_main", Stage::Vertex)?, module(&march_source, "fs_main", Stage::Fragment)?,
             module(&source, "vs_main", Stage::Vertex)?, module(&source, "fs_main", Stage::Fragment)?,
             module(&sea_source, "vs_main", Stage::Vertex)?, module(&sea_source, "fs_main", Stage::Fragment)?];
+        let debris_modules = [module(&debris_source, "vs_main", Stage::Vertex)?, module(&debris_source, "fs_main", Stage::Fragment)?];
         let bake_source = format!("// DJK_ROW_MAJOR\n{}", storm(include_str!("tornado_bake.slang")));
         let bakers = if fast { Some([module(&bake_source, "bake_storm", Stage::Compute)?, module(&bake_source, "bake_deck", Stage::Compute)?]) } else { None };
         let made = noise.is_none().then(|| (noise_volume(), noise_plane()));
@@ -526,6 +607,7 @@ impl Gpu {
         let mut marched = storm.to_vec();
         marched.extend([depth, uniform, volumetric, image]);
         if fast { marched.extend([volumetric, volumetric, texture(float, layered, false), filtering]); }
+        if smoke.is_some() { marched.push(image); }
         let march = pass("Tornado march", &marched, &modules[..2], &PICTURE.map(|format| Some(format.into())), 1, size_of::<MarchParams>());
         let blend = |src_factor, dst_factor| wgpu::BlendComponent { src_factor, dst_factor, operation: wgpu::BlendOperation::Add };
         let composite = pass("Tornado", &[uniform, depth, image, image, image, filtering], &modules[2..4], &[Some(wgpu::ColorTargetState {
@@ -533,6 +615,23 @@ impl Gpu {
             blend: Some(wgpu::BlendState { color: blend(wgpu::BlendFactor::One, wgpu::BlendFactor::OneMinusSrcAlpha),
                 alpha: blend(wgpu::BlendFactor::Zero, wgpu::BlendFactor::One) }),
         })], samples, size_of::<Params>());
+        let mut carried = storm.to_vec();
+        carried.extend([uniform, volumetric]);
+        let (debris_layout, whole) = layout("Tornado debris", wgpu::ShaderStages::VERTEX_FRAGMENT, &carried);
+        let debris = Debris {
+            pipeline: device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("Tornado debris"), layout: Some(&whole),
+                vertex: wgpu::VertexState { module: &debris_modules[0], entry_point: Some("vs_main"), compilation_options: Default::default(), buffers: &[] },
+                fragment: Some(wgpu::FragmentState { module: &debris_modules[1], entry_point: Some("fs_main"), compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::COLOR })] }),
+                primitive: Default::default(),
+                depth_stencil: Some(wgpu::DepthStencilState { format: wgpu::TextureFormat::Depth32Float, depth_write_enabled: Some(true),
+                    depth_compare: Some(wgpu::CompareFunction::GreaterEqual), stencil: Default::default(), bias: Default::default() }),
+                multisample: wgpu::MultisampleState { count: samples, ..Default::default() },
+                multiview_mask: None, cache: crate::pipeline_cache::get().as_ref(),
+            }),
+            layout: debris_layout,
+        };
         // One texel that each frame's color is blended into, premultiplied.
         let sea_format = wgpu::TextureFormat::Rgba16Float;
         let sea = pass("Tornado sea color", &[uniform, texture(wgpu::TextureSampleType::Float { filterable: false }, flat, samples > 1), depth],
@@ -575,10 +674,24 @@ impl Gpu {
         let grade = buffer("Tornado grade", size_of::<[[f32; 4]; 15]>());
         let (repeat, clamp) = (sampler(wgpu::AddressMode::Repeat), sampler(wgpu::AddressMode::ClampToEdge));
         match futures_lite::future::block_on(scope.pop()) {
-            None => Ok(Self { key, fast, ground, surveyed: None, noise, march, composite, sea, sea_color, grade, grade_lut, repeat, clamp, picture: None }),
+            None => Ok(Self { key, paths, fast, smoke: smoke.map(|field| (field, None)), debris, ground, surveyed: None, noise, march, composite, sea, sea_color, grade, grade_lut, repeat, clamp, picture: None }),
             Some(error) => Err(error.to_string()),
         }
     }
+}
+
+/// Fluid Ninja's field of the smoke, from the textures its solver takes.
+fn smoke_field(device: &wgpu::Device, queue: &wgpu::Queue, base: &std::path::Path, game: Option<&std::path::Path>) -> Result<jka_ninja::TornadoSmoke, String> {
+    let specs = jka_ninja::tornado_smoke_images().ok_or("Fluid Ninja private provider not included")?;
+    let mut assets = super::AssetSearchPath::open_game(base, game).map_err(|error| error.to_string())?;
+    let mut views = Vec::with_capacity(specs.len());
+    for spec in &specs {
+        let asset = assets.read(spec.qpath, 16 * 1024 * 1024).map_err(|error| error.to_string())?
+            .ok_or_else(|| format!("required texture missing: {}", spec.qpath))?;
+        let data = crate::materials::decode_texture_data_with_color_space(spec.qpath, &asset.bytes, false, spec.mipmaps, spec.srgb)?;
+        views.push(super::textures::upload_texture(device, queue, &data).view.clone());
+    }
+    jka_ninja::TornadoSmoke::new(device, queue, std::array::from_fn(|i| &views[i]))
 }
 
 fn upload(device: &wgpu::Device, queue: &wgpu::Queue, levels: &[Vec<u8>], size: usize, dimension: wgpu::TextureDimension) -> wgpu::TextureView {

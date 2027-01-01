@@ -358,7 +358,7 @@ impl App {
             rows.set_default(Some(Value::Bool(d.tidewater.ponlai_glint)));
         }
         rows.switch(act(|app, value| if let Value::Bool(on) = value { app.edit_shared_ocean(|o| o.tidewater.source_hints = on) }),
-            "Source shader hints", "Use each promoted JKA water shader's hue for the default water color and what follows it; lakes also take its ripple height and roughness. A custom water color overrides the hint. Off uses the shared settings; wave settings and clarity are unchanged.",
+            "Source shader hints", "Give each water the colour and clarity of the map's own water shader; lakes also take its ripple height and roughness. A custom water color overrides the hint. Off uses the shared settings; wave settings and clarity are unchanged.",
             "r_tidewaterSourceHints", o.tidewater.source_hints);
         rows.set_default(Some(Value::Bool(d.tidewater.source_hints)));
         rows.color(act(|app, value| if let Value::Color(rgb) = value { app.edit_shared_ocean(|o| o.tidewater.water_color = rgb) }),
@@ -369,6 +369,10 @@ impl App {
             "Clarity", "Shared ocean transparency. Lower means more suspended sediment and plankton (greener, murkier). Surface range: 0.3..2.",
             "r_hybridTransparency", o.hybrid_transparency.clamp(0.3, 2.0), 0.3, 2.0, 0.01);
         rows.set_default(Some(Value::Number(d.hybrid_transparency)));
+        rows.slider(act(|app, value| if let Value::Number(n) = value { app.edit_shared_ocean(|o| o.night_glow = n) }),
+            "Night glow", "Glowing blue plankton at night: along the shore, in surf and foam, and in wakes. Lakes and the Tidewater ocean. 0 is off. Off or by day it costs nothing.",
+            "r_waterGlow", o.night_glow, 0.0, 2.0, 0.05);
+        rows.set_default(Some(Value::Number(d.night_glow)));
     }
 
     /// Wave height for lakes and the Tidewater ocean, and the rest of the latter's sea.
@@ -407,6 +411,8 @@ impl App {
         if !tidewater {
             tw!("Wave height (m)", "How far lake waves reach above and below the still water; 0 is flat. Above the default, taller waves are also longer and faster. Lakes only: the ocean keeps its own wave height. With Source shader hints on, each pool's shader scales it, up to 1 m.",
                 "r_lakeWaveHeight", lake.wave_height; 0.0, crate::ocean::LakeSettings::MAX_WAVE_HEIGHT, 0.01);
+            tw!("Wind foam lines", "Long thin lines of foam drifting downwind. Needs about 10 knots of wind, thicker as it rises. 0 removes them.", "r_lakeWindFoam", lake.wind_foam; 0.0, 2.0, 0.05);
+            tw!("Wind spray", "Drops torn off the water near the camera, from 10 knots of wind, full at 25. None on flat lakes. 0 is off (no cost).", "r_lakeSpray", lake.spray; 0.0, 2.0, 0.05);
             self.frozen_rows(rows);
             return;
         }
@@ -426,6 +432,7 @@ impl App {
             tw!("Calm streaks", "Smooth lanes along the wind where the fine ripples fade out. 1 is the original Tidewater strength; 0 removes them (no cost).", "r_tidewaterSlicks", tidewater.slicks; 0.0, 1.0, 0.05);
             tw!("Wind foam lines", "Long thin lines of foam drawn out by the wind, thicker as it rises. Needs about 5 m/s. 0 removes them (no cost).", "r_tidewaterWindFoam", tidewater.wind_foam; 0.0, 2.0, 0.05);
             tw!("Wind sea spray", "Drops and mist torn off breaking crests, from 5 m/s of wind. 0 is off (no cost).", "r_tidewaterSpray", tidewater.spray; 0.0, 2.0, 0.05);
+            tw!("Vehicle wakes", "Spray, splashes and a wake of foam from vehicles in the water. 0 is off (no cost).", "r_tidewaterVehicleWake", tidewater.vehicle_wake; 0.0, 2.0, 0.05);
             tw!("Wave updates (Hz)", "How often the wave FFT updates. 0 updates every frame. Between updates the last field is shown.", "r_tidewaterFftRate", tidewater.fft_rate; 0.0, 240.0, 1.0);
             rows.switch(act(|app, value| if let Value::Bool(on) = value { app.edit_shared_ocean(|o| o.tidewater.lod_wave_height = on) }),
                 "Mesh detail follows wave height", "Larger ocean mesh cells when the waves are lower than the default sea. Off keeps the full mesh at any height.",

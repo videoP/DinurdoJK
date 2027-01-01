@@ -218,6 +218,7 @@ pub(crate) mod postprocess_cvars;
 pub(crate) mod presentation_cvars;
 pub(crate) mod race_ghost_cvars;
 pub(crate) mod renderer_cvars;
+pub(crate) mod stylize_cvars;
 pub(crate) mod patch_cvars;
 pub(crate) mod weather_cvars;
 pub(crate) mod vote_prewarm_cvars;
@@ -317,6 +318,7 @@ pub(crate) fn cvar_definitions() -> &'static [&'static CvarDefinition] {
         definitions.extend(color_cvars::DEFINITIONS.iter());
         definitions.extend(hdr_output_cvars::DEFINITIONS.iter());
         definitions.extend(crt_cvars::DEFINITIONS.iter());
+        definitions.extend(stylize_cvars::DEFINITIONS.iter());
         definitions.extend(effects_cvars::DEFINITIONS.iter());
         definitions.extend(cloud_cvars::DEFINITIONS.iter());
         definitions.extend(weather_cvars::DEFINITIONS.iter());

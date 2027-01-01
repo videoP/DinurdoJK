@@ -43,10 +43,11 @@ impl Renderer {
         // The small puffs may come close to the eye, the wide ones not.
         let (near, near_fade) = if sprites.jka { (48.0, 96.0) } else { (NEAR, 240.0) };
         let mut farthest = (0, RANGE);
-        for &(_, index) in &state.selected {
+        let glow = super::melt_glow();
+        for (&(_, index), light) in state.selected.iter().zip(&state.light) {
             let b = &boxes[index];
             let body = &exposure.bodies[b.body];
-            let color = Vec3::new(0.94, 0.76, 0.68) + Vec3::from_array(b.light) * 0.24;
+            let color = Vec3::new(0.94, 0.76, 0.68) * light.dim() + light.color * 0.24 + glow;
             // Fit whole cells to the sheet. Only visit the camera's neighbourhood.
             let spacing = if sprites.jka { efx::STEP } else { STEP };
             let axis = |a: usize| {
@@ -119,6 +120,14 @@ impl Renderer {
             }));
             list.clear();
             sprites.clip.get_or_insert_with(efx::SteamClip::load).sample(&sprites.vents, list, time, heading);
+            // The puffs do not know their body: all take the light of the nearest one.
+            let nearest = state.selected.iter().zip(&state.light).min_by(|a, b| a.0.0.total_cmp(&b.0.0));
+            let dim = nearest.map_or(1.0, |(_, light)| light.dim());
+            for puff in list.iter_mut() {
+                let [r, g, b, size] = puff.light;
+                let color = Vec3::new(r, g, b);
+                puff.light = (color * dim + glow * color.max_element()).extend(size).to_array();
+            }
         }
         sprites.count = list.len() as u32;
     }

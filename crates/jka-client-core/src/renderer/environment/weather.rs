@@ -41,6 +41,7 @@ impl Renderer {
             self.shadow_resources.rain_beads.as_ref().unwrap_or(&self.shadow_resources.snow_melt_fallback),
             &self.shadow_resources.rain_surface,
             &self.shadow_resources.seabed,
+            &self.shadow_resources.deep_snow,
         );
         if let Some(rt) = self.ray_traced_shadows.as_mut() {
             rt.receiver_bind_group = create_rt_receiver_bind_group(
@@ -482,6 +483,7 @@ impl Renderer {
             frame_time,
             viewport_height: self.targets.render_size.1,
             wind: self.weather_wind,
+            whirl: self.tornado.whirl(),
             occlusion,
             sun_intensity: self.rain_sun().intensity,
             encoded_light: self.jk2_legacy_color,

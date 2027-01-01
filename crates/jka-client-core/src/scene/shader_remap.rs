@@ -205,6 +205,7 @@ fn copy_geometry_specialization(source: &DrawBatch, replacement: &mut DrawBatch)
     replacement.authored_ocean = source.authored_ocean;
     replacement.acid_slime |= source.acid_slime;
     replacement.seabed |= source.seabed;
+    replacement.deep_snow |= source.deep_snow;
     replacement.resolve_exclusive_liquid();
 }
 
@@ -236,7 +237,9 @@ fn rebuild_batches(
         if let Some(Some(target)) = world_override {
             if let Some(material) = replacements.get(target) {
                 let start = out.len();
-                let bed = first.seabed.then(|| SurfaceMaterial { seabed: true, ..material.clone() });
+                let bed = (first.seabed || first.deep_snow).then(|| SurfaceMaterial {
+                    seabed: first.seabed || material.seabed, deep_snow: first.deep_snow, ..material.clone()
+                });
                 append_material_batches(
                     &mut out,
                     bed.as_ref().unwrap_or(material),

@@ -182,6 +182,9 @@ void main( uint3 lid : SV_GroupThreadID, uint3 wid : SV_GroupID ) {
 	let sailingTile = ocean.sailing.x > 0.5 && c < 2u;
 	let lambda = sailingTile ? ocean.sailing.z : ocean.choppiness;
 	let foamLambda = ocean.choppiness;
+	// DinurdoJK: the foam is stored on a grid the wind carries along by whole cells:
+	// one slot per cell, so it moves without a second buffer or any resampling blur.
+	let foamShift = uint2( ocean.sizes[ c ].yz );
 	for ( var e = 0u; e < 2u; e++ ) {
 		let y = t + e * FFT_HALF;
 		let idx = base + y * 256u + col;
@@ -199,11 +202,12 @@ void main( uint3 lid : SV_GroupThreadID, uint3 wid : SV_GroupID ) {
 
 		// Persistent foam: generated where the surface compresses (J < bias),
 		// then slowly decays so whitecaps leave trailing foam patches.
-		let prev = foam[ idx ];
+		let foamSlot = base + ( ( y + 256u - foamShift.y ) & 255u ) * 256u + ( ( col + 256u - foamShift.x ) & 255u );
+		let prev = foam[ foamSlot ];
 		let gen = sat( ( ocean.foamBias - J ) * ocean.foamGain );
 		let f = prev * exp( - ocean.foamDecay * frame.dt ) + gen * ocean.foamAdd * frame.dt;
 		let fNew = clamp( max( f, gen * 0.5 ), 0.0, 1.5 );
-		foam[ idx ] = fNew;
+		foam[ foamSlot ] = fNew;
 
 		let uv = uint2( col, y );
 		let vDisp = float4( lambda * Dx, Dy, lambda * Dz, fNew );

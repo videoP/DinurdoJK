@@ -193,7 +193,17 @@ impl OceanPools {
                     source_deformation:source.water_deformed.then_some(source.water_amplitude),
                     source_alpha:(appearance.waves[2] == 5.0 && appearance.waves[3] == 5.0)
                         .then_some(appearance.color[3].clamp(0.0, 1.0)),
-                    color:appearance::linear_to_srgb([appearance.color[0],appearance.color[1],appearance.color[2]]),
+                    water: {
+                        // Every stage of that face, from the one list that draws it.
+                        let face = &water_face_sources[representative].vertices;
+                        let stages = |sources: &[DrawBatch]| appearance::source_water(
+                            sources.iter().filter(|s| s.vertices == *face), vertices, texture_data);
+                        let water = stages(coarse_sources).or_else(|| stages(full_sources));
+                        if let Some(appearance::SourceWater { color: [r, g, b], through: [x, y, z] }) = water {
+                            eprintln!("[OCEAN] pool {}: map water {r:.2} {g:.2} {b:.2}, lets through {x:.2} {y:.2} {z:.2}", slot + 1);
+                        }
+                        water
+                    },
                     swell_direction:appearance::swell_direction_from_stage(source, vertices),
                     environment: {
                         let face = &water_face_sources[representative].vertices;

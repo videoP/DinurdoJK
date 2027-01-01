@@ -133,18 +133,39 @@ impl App {
 
     pub(super) fn river_rows(&self, rows: &mut Rows) -> (String, String) {
         rows.section("Map rivers");
+        use crate::scene::river_promotion::{NINJA, SOURCE, VANILLA};
+        let river = self.video.ocean_settings.river;
         rows.choice(act(|app, value| if let Value::Index(k) = value {
-                let _ = app.set_console_cvar("r_riverPromotion", &k.to_string());
+                let _ = app.set_console_cvar("r_rivers", &k.to_string());
             }),
-            "River promotion", "Turn the map's own rivers into simulated ones. Preview keeps the map's water visible. Needs a map reload.",
-            "r_riverPromotion", &["Off", "Replace", "Preview"], usize::from(crate::scene::river_promotion::mode()));
-        rows.cvar_slider("River flow",
-            "How hard the map's rivers flow. Applies at once, but a long river takes a minute to reach full speed.",
-            "r_riverPromotionFlow", crate::river_runtime::promotion_flow(), 0.0, crate::river_runtime::PROMOTION_FLOW_MAX, 0.5);
+            "Rivers", "Vanilla keeps the map's water. Source runs the lakes' water along the map's painted flow, without a simulation and much cheaper. Fluid Ninja simulates the river. Needs a map reload.",
+            "r_rivers", &["Vanilla", "Source", "Fluid Ninja"], usize::from(river.mode));
+        if river.mode != VANILLA {
+            let found: &[&str] = if river.mode == SOURCE { &["Conservative", "Aggressive"] } else { &["Conservative", "Aggressive", "Preview"] };
+            rows.choice(act(|app, value| if let Value::Index(k) = value {
+                    let _ = app.set_console_cvar("r_riverDetection", &k.to_string());
+                }),
+                "Detection", "Conservative takes clear rivers, Aggressive also slow wide water. Preview simulates them and keeps the map's water visible. Needs a map reload.",
+                "r_riverDetection", found, usize::from(river.detection).min(found.len() - 1));
+        }
+        if river.mode == SOURCE {
+            rows.cvar_slider("River waves (m)", "Height of the waves that run downstream. 0 is flat.",
+                "r_riverWaves", river.waves, 0.0, crate::ocean::source_river::RiverSettings::MAX_WAVES, 0.01);
+            rows.cvar_slider("River foam", "Foam the water carries downstream, most on steep parts, at the banks and around rocks. 0 is off.",
+                "r_riverFoam", river.foam, 0.0, 2.0, 0.05);
+        }
+        if river.mode == NINJA {
+            rows.cvar_slider("River flow",
+                "How hard the map's rivers flow. Applies at once, but a long river takes a minute to reach full speed.",
+                "r_riverPromotionFlow", crate::river_runtime::promotion_flow(), 0.0, crate::river_runtime::PROMOTION_FLOW_MAX, 0.5);
+        }
+        rows.cvar_switch("Source shader hints",
+            "Give each promoted river the colour and clarity of the map's own water shader. Off gives every river the same water.",
+            "r_riverSourceHints", crate::river_runtime::source_hints());
         rows.switch(act(|app, value| if let Value::Bool(on) = value {
                 let _ = app.set_console_cvar("r_riverPromotionDebug", if on { "1" } else { "0" });
             }),
-            "Show sources and drains", "Blue river, orange rejected river, gray other water, green source, red drain. The console lists positions and reasons.",
+            "Show found rivers", "Blue river, orange rejected river, gray other water, green source, red drain. The console lists positions and reasons.",
             "r_riverPromotionDebug", self.river_promotion_debug);
         self.river_target_rows(rows);
         self.river_drain_rows(rows);

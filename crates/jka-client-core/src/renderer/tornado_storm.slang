@@ -25,6 +25,9 @@ struct Params {
     float4 land;        // x the ground map's height 0, y the water's height at the foot
     float4 bake;        // baking: x first slice, y first row, z the deck's layer; fast march: x the newer bake's share
     float4 shots[2];    // fast march, of the newer and the older bake: x the rise since, y its deck's layer, z the turn since
+    float4 smoke;       // the smoke on the ground: x reach, y height, z strength, w what its velocities have moved it since
+    float4 debris;      // x the storm's time
+    float4x4 view_projection;
     float4 flash_at[4];     // xyz metres, w reach
     float4 flash_color[4];
 };
@@ -156,10 +159,14 @@ float dust_width(float Ro) { return Ro * (1.0 + 0.37 * params.look2.x) + 9.0 * p
 float spray_width() { return (175.0 * params.look.x * params.pose.x + 12.0) * lerp(0.7, 1.0, saturate(params.look2.x)); }
 // The storm stands on the ground around it: height above that ground low down, above the foot from GROUND_TOP up.
 static const float GROUND_TOP = 320.0;
+float ground_at(float2 p) {
+    if (params.ground.z <= 0.0) { return 0.0; }
+    float ground = ground_map.SampleLevel(clamp_linear, (p - params.ground.xy) / (2.0 * params.ground.z) + 0.5, 0.0);
+    return max(ground + params.land.x, params.land.y);
+}
 float standing(float3 p) {
     if (params.ground.z <= 0.0 || p.y >= GROUND_TOP) { return p.y; }
-    float ground = ground_map.SampleLevel(clamp_linear, (p.xz - params.ground.xy) / (2.0 * params.ground.z) + 0.5, 0.0);
-    ground = max(ground + params.land.x, params.land.y);
+    float ground = ground_at(p.xz);
     return (p.y - ground) * GROUND_TOP / (GROUND_TOP - ground);
 }
 // Beyond this distance from the axis there is no storm.

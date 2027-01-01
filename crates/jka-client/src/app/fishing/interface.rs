@@ -10,6 +10,7 @@ fn fish(species: usize, kg: f32) -> Fish {
         kg,
         cm: fish_length_cm(species, kg),
         rare: spec.rarity <= 0.30,
+        feeds: spec.food.eater(),
     }
 }
 
@@ -26,6 +27,7 @@ impl Fishing {
             warning: false,
             pulse: 0.5 + 0.5 * (self.t * 12.0).sin(),
             opacity: 1.0,
+            notes: Vec::new(),
         };
         match self.state {
             State::Fighting => {
@@ -60,10 +62,19 @@ impl Fishing {
                 hud.line = 0.0;
                 hud.title = SPECIES[self.catch?.0].name.into();
                 hud.detail = format!(
-                    "{}   Keep     {}   Release",
+                    "{}   Unhook     {}   Release",
                     key("fish_retrieve"),
                     key("fish_cast")
                 );
+            }
+            State::Grabbing => {
+                hud.title = self.grab_title().into();
+                hud.warning = true;
+                hud.detail = if self.notice_t > 0.0 {
+                    self.notice.into()
+                } else {
+                    format!("{}   Punch it     {}   Throw it back", key("fish_cast"), key("fish_retrieve"))
+                };
             }
             // One stroke each way for as long as the button is held.
             State::Flying if self.whip.held => {
@@ -118,6 +129,9 @@ impl Fishing {
                         if self.rod.casts_line() { "Hold and whip the mouse" } else { "Hold to cast" },
                         key("fish_cycle")
                     );
+                    if self.card_t > 0.0 {
+                        hud.notes = self.rod.card(self.tackle).into();
+                    }
                 }
             }
             State::Floating => {
@@ -180,6 +194,8 @@ impl App {
         Inventory {
             pointer: [self.cursor_position.0 as f32, self.cursor_position.1 as f32],
             catch: catch.map(|(i, kg)| fish(i, kg)),
+            by_hand: speared.is_none(),
+            card: f.rod.card(f.tackle),
             forced: speared.map_or(f.forced_catch, |c| c.forced),
             best: speared.map_or(f.new_best, |c| c.best),
             rod: f.rod.wire() as usize,
@@ -241,7 +257,7 @@ impl App {
                     Some(Action::Drop(i)) => self.drop_carried_fish(i, self.fishing.sling()[i]),
                     Some(action @ (Action::Keep | Action::Release)) => {
                         self.fishing_catch_command(matches!(action, Action::Keep));
-                        if self.fishing.catch.is_none() && self.spearfishing.catch().is_none() {
+                        if (self.fishing.catch.is_none() || self.fishing.settle.is_some()) && self.spearfishing.catch().is_none() {
                             self.set_overlay(OverlayMode::None);
                         }
                     }

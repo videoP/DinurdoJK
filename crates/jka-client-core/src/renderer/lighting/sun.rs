@@ -57,6 +57,19 @@ fn sky_air_light(sky_peak: Option<f32>, night: f32) -> f32 {
 }
 
 impl Renderer {
+    /// How far the night has come, 0 in daylight to 1: by the sun, or on a stock
+    /// sky by how dark its picture is (`sky_air_light`'s limits). 0 without a sky.
+    pub(in crate::renderer) fn night_darkness(&self) -> f32 {
+        let Some(world) = self.world.as_ref() else { return 0.0 };
+        if self.sun_override || self.sky_backend != 0 {
+            return vanilla_sky_night_fraction(self.active_sun().direction[1]);
+        }
+        if world.primary_skybox.is_none() { return 0.0; }
+        let peak = world.sky_average.into_iter().fold(0.0, f32::max);
+        let t = ((peak - 0.04) / 0.06).clamp(0.0, 1.0);
+        1.0 - t * t * (3.0 - 2.0 * t)
+    }
+
     /// Brightness of outdoor weather fog, following the displayed sky.
     pub(in crate::renderer) fn precipitation_air_light(&self) -> f32 {
         let night = if self.sun_override || self.sky_backend != 0 {

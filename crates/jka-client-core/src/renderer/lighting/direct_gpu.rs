@@ -11,7 +11,6 @@ use wgpu::util::DeviceExt;
 #[path = "path_traced_direct.rs"]
 pub mod path_traced_direct;
 pub(super) const PATH_RECEIVER_BATCH:usize=path_traced_direct::RECEIVER_BATCH;
-pub(super) const PATH_MAX_SOURCES:usize=path_traced_direct::MAX_SOURCES;
 
 pub(super) type Ray = [[f32;4];2];
 const BATCH: usize = 131072;
@@ -194,11 +193,6 @@ pub(super) fn fixtures(gpu:&GpuTrace, light:&super::scene::DynamicLight, shape:O
         }
     }
     result
-}
-
-/// Direct path estimator, integrated on GPU rather than returning raw ray hits.
-pub(super) fn path_fixtures(gpu:&GpuTrace,light:&super::scene::DynamicLight,shape:Option<&super::scene::LampShape>,aa:u8,samples:&[super::StaticAoTexelSample],cancel:&AtomicBool,fallback:impl Fn(super::StaticAoTexelSample,Vec3)->f32+Sync)->Vec<(f32,f32)> {
-    path_traced_direct::fixtures(gpu,light,shape,aa,samples,cancel,fallback)
 }
 
 /// Group center samples from multiple fixtures without changing the estimator.

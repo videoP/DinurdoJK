@@ -206,6 +206,8 @@ pub struct RainGpuResources {
     /// grid as `collision_view`; rain itself never reads it.
     pub _sky_cover_texture: wgpu::Texture,
     pub sky_cover_view: wgpu::TextureView,
+    /// `RainSystem::sky_share`.
+    pub sky_share_view: wgpu::TextureView,
     /// RGBA16F, two layers: air under the cover, for snowflakes blown inside.
     /// Same XZ grid as `collision_view`.
     pub air_gap_view: wgpu::TextureView,
@@ -347,6 +349,8 @@ impl RainSystem {
         }
         (self.gpu.sky_cover_view.clone(), uv)
     }
+    /// On the same coordinates, how much sky the water sees past its roofs, soft: R share * known, G known.
+    pub fn sky_share(&self) -> wgpu::TextureView { self.gpu.sky_share_view.clone() }
     /// CPU copy of the map weather field, once built.
     pub fn occlusion_ready(&self) -> bool {
         matches!(self.occlusion, WeatherOcclusionCache::Ready(_))
@@ -1081,6 +1085,7 @@ impl RainSystem {
         );
         self.gpu._sky_cover_texture = sky_cover_texture;
         self.gpu.sky_cover_view = sky_cover_view;
+        self.gpu.sky_share_view = create_sky_share_texture(device, queue, built.info.width / 2, built.info.height / 2, &built.sky_share);
         self.gpu.air_gap_view = create_air_gap_texture(device, queue, built.info.width, built.info.height, &built.air_gaps);
         self.gpu._water_height_texture = water_height_texture;
         self.gpu.water_height_view = water_height_view;
@@ -1380,6 +1385,26 @@ fn create_sky_cover_texture(
     (texture, view)
 }
 
+/// `RainSystem::sky_share`. Without data nothing is known, and water asks the cover field itself.
+fn create_sky_share_texture(device: &wgpu::Device, queue: &wgpu::Queue, width: u32, height: u32, share: &[[u8; 2]]) -> wgpu::TextureView {
+    let (width, height, share) = if width > 0 && height > 0 && share.len() == (width * height) as usize {
+        (width, height, share)
+    } else {
+        (1, 1, &[[0_u8; 2]][..])
+    };
+    use wgpu::util::DeviceExt;
+    device.create_texture_with_data(queue, &wgpu::TextureDescriptor {
+        label: Some("JKA water sky share"),
+        size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rg8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    }, wgpu::util::TextureDataOrder::LayerMajor, bytemuck::cast_slice(share)).create_view(&wgpu::TextureViewDescriptor::default())
+}
+
 /// Air gaps under the cover (`field::build_air_gaps`); without data, a texel that
 /// calls everything below the cover solid.
 fn create_air_gap_texture(
@@ -1627,6 +1652,7 @@ fn create_rain_gpu_resources(
     );
     let (sky_cover_texture, sky_cover_view) = create_sky_cover_texture(device, queue, 1, 1, &[]);
     let air_gap_view = create_air_gap_texture(device, queue, 0, 0, &[]);
+    let sky_share_view = create_sky_share_texture(device, queue, 0, 0, &[]);
     let (water_height_texture, water_height_view) = create_rain_height_texture(
         device,
         queue,
@@ -1788,6 +1814,7 @@ fn create_rain_gpu_resources(
         _collision_texture: collision_texture,
         collision_view,
         _sky_cover_texture: sky_cover_texture,
+        sky_share_view,
         sky_cover_view,
         air_gap_view,
         _water_height_texture: water_height_texture,

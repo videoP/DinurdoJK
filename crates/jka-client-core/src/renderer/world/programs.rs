@@ -152,6 +152,14 @@ fn snow_ground_overlay(v: WorldShaderVariantKey, m: MaterialFragmentKey) -> bool
         && m.flags_w & crate::material_flags::MATERIAL_FLAG_WEATHER_GROUND_OVERLAY != 0
 }
 
+/// Deep snow on any other ground comes from the weather, which paints it too.
+fn snow_itself(m: MaterialFragmentKey) -> bool { u32::from(m.vertex_recipe.surface_material) == crate::renderer::MATERIAL_SNOW }
+/// Host mirror of `deep_snow_flagged`. Every stage of it follows the tracks; the weather's snow and the
+/// flat footprints stay off it.
+fn deep_snow_receiver(v: WorldShaderVariantKey, m: MaterialFragmentKey) -> bool {
+    v.deep_snow && m.flags_w & crate::material_flags::MATERIAL_FLAG_DEEP_SNOW != 0
+}
+
 /// Host mirror of `seabed_receiver_active`: the stage with the ground's own texture.
 fn seabed_receiver(v: WorldShaderVariantKey, m: MaterialFragmentKey) -> bool {
     v.seabed && m.flags_w & crate::material_flags::MATERIAL_FLAG_SEABED != 0
@@ -218,6 +226,8 @@ pub(in crate::renderer) fn effective_stage_variant(
     v = v.base_pass_key();
     // Picks entries only; the shaders are the same without it.
     v.rain_weather_light = false;
+    v.deep_snow = deep_snow_receiver(v, m);
+    v.surface_deformation &= !(v.deep_snow && snow_itself(m));
     let ground = snow_ground_receiver(v, m);
     let overlay = snow_ground_overlay(v, m);
     let ninja_capable_snow = (v.surface_deformation && m.vertex_recipe.surface_material == 14) || ground;
@@ -269,6 +279,7 @@ fn compact_variant(mut v: WorldShaderVariantKey) -> WorldShaderVariantKey {
     v.weather_surface = false;
     v.compact_rain = false;
     v.seabed = false;
+    v.deep_snow = false;
     v
 }
 
@@ -286,6 +297,7 @@ const SPECIALIZED_CACHED_GI: u16 = 1 << 6;
 const SPECIALIZED_WEATHER: u16 = 1 << 7;
 const SPECIALIZED_TIDEWATER: u16 = 1 << 8;
 const SPECIALIZED_SEABED: u16 = 1 << 9;
+const SPECIALIZED_DEEP_SNOW: u16 = 1 << 10;
 
 fn specialized_feature_bits(v: WorldShaderVariantKey) -> u16 {
     (u16::from(v.pbr) * SPECIALIZED_PBR)
@@ -298,6 +310,7 @@ fn specialized_feature_bits(v: WorldShaderVariantKey) -> u16 {
         | (u16::from(v.weather_surface) * SPECIALIZED_WEATHER)
         | (u16::from(v.tidewater_lighting) * SPECIALIZED_TIDEWATER)
         | (u16::from(v.seabed) * SPECIALIZED_SEABED)
+        | (u16::from(v.deep_snow) * SPECIALIZED_DEEP_SNOW)
 }
 
 fn apply_specialized_features(mut v: WorldShaderVariantKey, features: u16) -> WorldShaderVariantKey {
@@ -320,6 +333,7 @@ fn apply_specialized_features(mut v: WorldShaderVariantKey, features: u16) -> Wo
     v.compact_rain &= v.weather_surface;
     v.tidewater_lighting &= features & SPECIALIZED_TIDEWATER != 0;
     v.seabed &= features & SPECIALIZED_SEABED != 0;
+    v.deep_snow &= features & SPECIALIZED_DEEP_SNOW != 0;
     v
 }
 
@@ -328,7 +342,7 @@ fn apply_specialized_features(mut v: WorldShaderVariantKey, features: u16) -> Wo
 /// irradiance paths can use PBR even without a BRDF companion map. This is
 /// intentionally stricter than the existing Lean generated-stage policy.
 fn ordinary_specialized_features(
-    v: WorldShaderVariantKey,
+    mut v: WorldShaderVariantKey,
     p: PipelineKey,
     m: MaterialFragmentKey,
 ) -> Option<u16> {
@@ -342,6 +356,8 @@ fn ordinary_specialized_features(
     {
         return None;
     }
+    v.deep_snow = deep_snow_receiver(v, m);
+    v.surface_deformation &= !(v.deep_snow && snow_itself(m));
     let mut features = specialized_feature_bits(v);
     let snow = (v.surface_deformation && u32::from(m.vertex_recipe.surface_material) == crate::renderer::MATERIAL_SNOW)
         || snow_ground_receiver(v, m);
@@ -397,6 +413,7 @@ fn specialized_fallback_key(
         // wetness test. RT modules are left alone.
         let mut full = specialized_feature_bits(v);
         if !seabed_receiver(v, m) && !seabed_overlay(v, m) { full &= !SPECIALIZED_SEABED; }
+        if !deep_snow_receiver(v, m) { full &= !SPECIALIZED_DEEP_SNOW; } else if snow_itself(m) { full &= !SPECIALIZED_DEFORMATION; }
         if v.ray_traced_shadows || weather_live(v, m) { full } else { full & !SPECIALIZED_WEATHER }
     });
     let effective = apply_specialized_features(v, features);
@@ -428,6 +445,7 @@ fn basic(v: WorldShaderVariantKey) -> bool {
         && !v.live_gi
         && !v.weather_surface
         && !v.seabed
+        && !v.deep_snow
 }
 
 /// Classify the actual work of a BSP stage, NOT its texture name or numeric
@@ -466,6 +484,7 @@ fn stage_program(
                 cached_world_gi: v.cached_world_gi && cached_receiver(m),
                 live_gi: v.live_gi && live_receiver(m),
                 seabed: false,
+                deep_snow: false,
                 ..v
             }
         };
@@ -702,7 +721,7 @@ impl GeneratedInterface {
             (v.static_bsp_ao || v.live_gi, ("sky_dir_ao", "vec4<f32>")),
             (v.static_bsp_ao && v.static_bsp_ao_atlas, ("static_ao_uv", "vec2<f32>")),
             (enhanced, ("world_normal", "vec3<f32>")),
-            (v.surface_deformation, ("shell_kind", "u32")),
+            (v.surface_deformation || v.deep_snow, ("shell_kind", "u32")),
             (enhanced && (v.surface_deformation || v.legacy_fog), ("shell_fog", "vec2<f32>")),
             (!enhanced && v.legacy_fog, ("fog_row", "f32")),
             (baked, ("baked_sun_fit", "vec4<f32>")),

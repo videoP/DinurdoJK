@@ -1,10 +1,10 @@
 //! Bind groups the Fluid Ninja ocean surfaces share (`ninja_host.wgsl`): camera, surface inputs
-//! (mesh frames, scene behind the water, admission boundary) and sky environment. The Ninja
+//! (mesh levels, scene behind the water, admission boundary) and sky environment. The Ninja
 //! renderers add their own simulation group after these three.
 use crate::{
     bindings::{buffer, entry_buffer, entry_sampler, entry_texture, placeholder, roof_sampled, sampled, sampler,
         storage, uniform},
-    clipmap::SurfaceClipmap,
+    cdlod::Cdlod,
     surface_inputs::{SurfaceBoundary, SurfaceCamera},
 };
 use bytemuck::{Pod, Zeroable};
@@ -13,9 +13,8 @@ use bytemuck::{Pod, Zeroable};
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub struct SurfaceParams {
-    pub frames: [[f32; 4]; 10],
-    pub clipmap: [f32; 4],
-    pub detail: [f32; 4],
+    /// `Cdlod::morph`.
+    pub lod: [[f32; 4]; 10],
     /// rgb fog colour (linear), w depth in metres.
     pub fog_color: [f32; 4],
     /// x mode (0 none, 1 authored global, 2 manual), y distance scale.
@@ -25,14 +24,10 @@ pub struct SurfaceParams {
 }
 
 impl SurfaceParams {
-    /// The mesh around `centre` (native xz metres); fog and reflections off.
-    pub fn new(clipmap: &SurfaceClipmap, centre: [f64; 2], standoff_metres: f64) -> Self {
-        let map = clipmap.clipmap();
-        let detail = map.detail(standoff_metres);
+    /// Fog and reflections off.
+    pub fn new(lod: &Cdlod) -> Self {
         Self {
-            frames: map.frames(centre[0], centre[1]),
-            clipmap: [map.segments as f32, map.levels as f32, centre[0] as f32, centre[1] as f32],
-            detail: [detail.first as f32, detail.morph, 0.0, 0.0],
+            lod: lod.morph_rows(),
             fog_color: [0.0; 4],
             fog: [0.0; 4],
             reflections: [-1.0, 0.0, 0.0, 0.0],

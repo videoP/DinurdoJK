@@ -596,8 +596,11 @@ pub struct FrontendSceneToken {
 /// atlases of the same size and mip count. `key` is the bake's content hash.
 pub struct StaticImpostorAtlas {
     pub key: u64,
-    pub albedo: Arc<crate::materials::TextureData>,
-    /// RGBA8 levels packed like `albedo.rgba`: rgb = model-space normal * 0.5 + 0.5, a = depth toward the eye.
+    pub size: u32,
+    pub mips: u32,
+    /// BC3 levels, largest first.
+    pub albedo: Arc<[u8]>,
+    /// As `albedo`: rgb = model-space normal * 0.5 + 0.5, a = depth toward the eye.
     pub normal: Arc<[u8]>,
     /// `crate::impostor::outlines` of the bake: the impostor pass's fitted cards.
     pub outline: Arc<[[f32; 4]]>,

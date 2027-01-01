@@ -32,6 +32,7 @@ pub mod lightmaps;
 use lightmaps::{overbright_rgb, shift_lightmap_rgba};
 pub mod material_batches;
 pub mod prepare;
+pub mod deep_snow;
 pub mod river_promotion;
 pub mod reflections;
 pub mod seabed;
@@ -453,6 +454,8 @@ pub struct DrawBatch {
     pub under_lightmap: bool,
     /// Some of this shader's ground lies on the bed of the map's ocean (`scene::seabed`): r_seabed can paint it.
     pub seabed: bool,
+    /// `q3map_dinurdoSnowDepth`: this shader's ground was raised to the snow's depth and takes tracks (`scene::deep_snow`).
+    pub deep_snow: bool,
     /// First and only pass of an explicitly authored Glass material.
     pub glass_primary: bool,
     pub glass_tint: [f32; 3],
@@ -608,7 +611,7 @@ pub struct DrawBatch {
     /// brush behind it). It is never promoted, and is hidden while it lies over
     /// a promoted ocean, which supplies its own surf and foam.
     pub water_overlay: bool,
-    /// Owned by a promoted river (`r_riverPromotion 1`), so no ocean pool takes it.
+    /// Owned by a promoted river (`r_rivers`), so no ocean pool takes it.
     pub river_promoted: bool,
     pub authored_ocean: Option<usize>,
     /// A `tcGen environment` stage whose source geometry is sufficiently planar
@@ -1180,7 +1183,12 @@ pub struct MapPrepareOptions {
     /// change, so a map prepared for another type stays valid.
     pub grass_population: crate::grass::GrassPopulation,
     pub ocean: bool,
+    /// How rivers are recognised, 0 off, and whether they become Source water instead of simulated rivers
+    /// (`river_promotion::requested`).
     pub river_promotion: u8,
+    pub river_source: bool,
+    /// Raise the snow of `q3map_dinurdoSnowDepth` shaders (`r_deepSnow`).
+    pub deep_snow: bool,
     /// Build Rapier's static visual-physics world on the map-prep worker.
     pub client_physics: bool,
     pub gen_normal_maps: bool,
@@ -1264,6 +1272,8 @@ impl Default for MapPrepareOptions {
             grass_population: Default::default(),
             ocean: true,
             river_promotion: 0,
+            river_source: false,
+            deep_snow: false,
             client_physics: false,
             gen_normal_maps: false,
             hmm: HmmSettings::default(),
@@ -2325,6 +2335,8 @@ pub struct LampQuad {
 
 #[derive(Clone)]
 pub struct PreparedMap {
+    /// The raised snow's triangles, render space: position, then its height over the ground.
+    pub deep_snow: Arc<deep_snow::DeepSnow>,
     pub river_plans: Arc<Vec<jka_river::river_promotion::Plan>>,
     pub river_promotion_mode: u8,
     /// What river promotion decided, for `r_riverPromotionDebug`.

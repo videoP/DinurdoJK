@@ -5,6 +5,7 @@ use crate::{
     scene::{BlendMode, DrawBatch, GpuVertex},
 };
 use jka_assets::shader::{AlphaGen, RgbGen, Shader, TcGen, TcMod};
+pub use jka_render_core::source_water::SourceWater;
 
 /// Ordinary promoted water should never collapse into an almost-flat sheet.
 pub const DEFAULT_PROMOTED_AMPLITUDE: f32 = 10.0;
@@ -233,7 +234,8 @@ pub struct PromotedOcean {
     pub name: String,
     pub surface: super::OceanSurface,
     pub heuristic: WaveHeuristic,
-    pub color: [f32; 3],
+    /// Colour and clarity of the authored shader.
+    pub water: Option<SourceWater>,
     pub roughness: Option<f32>,
     /// Geometric deformation as authored, without the ocean's minimum-height
     /// heuristic. A flat Quake pond must not inherit a 10-unit ocean swell.
@@ -261,16 +263,6 @@ impl PromotedOcean {
     }
 }
 
-
-pub fn linear_to_srgb(color: [f32; 3]) -> [f32; 3] {
-    color.map(|c| {
-        if c <= 0.0031308 {
-            c * 12.92
-        } else {
-            1.055 * c.powf(1.0 / 2.4) - 0.055
-        }
-    })
-}
 
 /// Stable shader ids; zero in ocean_waves.z means the physical ocean default,
 /// otherwise z = source factor + 1 and w = destination factor.
@@ -335,6 +327,127 @@ pub fn texture_mean(texture: &TextureData) -> [f32; 4] {
         mean[3] += pixel[3] as f32 / 255.0;
     }
     mean.map(|c| c / (width * height) as f32)
+}
+
+/// What the stages of a water shader add up to, drawn in their order over a dark bed the way the game blends them
+/// (on encoded colours). Light is left out: lightmaps, baked vertex brightness and environment images.
+/// `stages`: every batch of one surface. None without a picture to go by.
+pub fn source_water<'a>(
+    stages: impl IntoIterator<Item = &'a DrawBatch>, vertices: &[GpuVertex], textures: &[TextureData],
+) -> Option<SourceWater> {
+    /// Encoded brightness of the bed.
+    const BED: f32 = 0.15;
+    let mut added = [0.0f32; 3];
+    let mut through = [1.0f32; 3];
+    let mut painted = false;
+    for stage in stages.into_iter().flat_map(|batch| std::iter::once(batch).chain(&batch.additive_companions)) {
+        if matches!(stage.tc_gen, TcGen::Environment) { continue; }
+        let (source, destination) = match stage.pipeline.blend {
+            BlendMode::Opaque => (BlendFactor::One, BlendFactor::Zero),
+            BlendMode::Custom(source, destination) => (source, destination),
+        };
+        let light = stage.texture_is_lightmap;
+        let white = light || stage.texture_is_white;
+        let texels = if white { vec![[1.0; 4]] } else {
+            let Some(texels) = stage.texture.and_then(|i| textures.get(i)).and_then(small_mip) else { continue };
+            texels
+        };
+        painted |= !white;
+        let tint = if light { [1.0; 4] } else { stage_tint(stage, vertices) };
+        // dst = plus + times * dst, averaged over the picture.
+        let (mut plus, mut times) = ([0.0f32; 3], [0.0f32; 3]);
+        for texel in &texels {
+            let texel: [f32; 4] = std::array::from_fn(|i| (texel[i] * tint[i]).clamp(0.0, 1.0));
+            for i in 0..3 {
+                let factor = |factor| match factor {
+                    BlendFactor::Zero => 0.0,
+                    BlendFactor::One | BlendFactor::DstAlpha => 1.0,
+                    BlendFactor::SrcColor => texel[i],
+                    BlendFactor::OneMinusSrcColor => 1.0 - texel[i],
+                    BlendFactor::SrcAlpha | BlendFactor::SrcAlphaSaturate => texel[3],
+                    BlendFactor::OneMinusSrcAlpha => 1.0 - texel[3],
+                    BlendFactor::OneMinusDstAlpha => 0.0,
+                    BlendFactor::DstColor | BlendFactor::OneMinusDstColor => 0.5,
+                };
+                times[i] += factor(destination);
+                match source {
+                    BlendFactor::DstColor => times[i] += texel[i],
+                    BlendFactor::OneMinusDstColor => { plus[i] += texel[i]; times[i] -= texel[i]; }
+                    source => plus[i] += factor(source) * texel[i],
+                }
+            }
+        }
+        for i in 0..3 {
+            let (plus, times) = (plus[i] / texels.len() as f32, times[i] / texels.len() as f32);
+            added[i] = (plus + times * added[i]).clamp(0.0, 1.0);
+            through[i] = (times * through[i]).clamp(0.0, 1.0);
+        }
+    }
+    if !painted { return None; }
+    // Light that covers nothing (additive stages) still drowns what lies under it.
+    let covers = through.iter().map(|t| 1.0 - t).fold(0.0f32, f32::max);
+    let glare = (added.iter().copied().fold(0.0f32, f32::max) - covers).max(0.0);
+    Some(SourceWater {
+        color: super::optics::linear_color(std::array::from_fn(|i| (added[i] + through[i] * BED).min(1.0))),
+        through: through.map(|t| t * (1.0 - glare)),
+    })
+}
+
+/// The constant and vertex tint of a stage, without baked brightness.
+fn stage_tint(stage: &DrawBatch, vertices: &[GpuVertex]) -> [f32; 4] {
+    let mut tint = stage.color;
+    let drawn = vertices.get(stage.vertices.start as usize..stage.vertices.end as usize).unwrap_or(&[]);
+    let mean: [f32; 4] = std::array::from_fn(|i| drawn.iter().map(|v| v.color[i]).sum::<f32>() / drawn.len().max(1) as f32);
+    let hue = match stage.rgb_gen {
+        RgbGen::Vertex | RgbGen::ExactVertex => Some([mean[0], mean[1], mean[2]]),
+        RgbGen::OneMinusVertex => Some([1.0 - mean[0], 1.0 - mean[1], 1.0 - mean[2]]),
+        _ => None,
+    };
+    if let Some(hue) = hue {
+        let peak = hue.iter().copied().fold(0.0f32, f32::max);
+        if peak > 0.001 { for i in 0..3 { tint[i] *= hue[i] / peak; } }
+    }
+    match stage.alpha_gen {
+        AlphaGen::Vertex => tint[3] *= mean[3],
+        AlphaGen::OneMinusVertex => tint[3] *= 1.0 - mean[3],
+        _ => {}
+    }
+    tint
+}
+
+/// The texels as stored (0..1) of the first mip at most 64 wide, or of the smallest there is.
+fn small_mip(texture: &TextureData) -> Option<Vec<[f32; 4]>> {
+    let (mut offset, mut width, mut height) = (0, texture.width.max(1), texture.height.max(1));
+    for _ in 1..texture.mip_level_count.max(1) {
+        if width <= 64 { break; }
+        offset += (width * height * 4) as usize;
+        (width, height) = ((width / 2).max(1), (height / 2).max(1));
+    }
+    let bytes = texture.rgba.get(offset..offset + (width * height * 4) as usize)?;
+    Some(bytes.chunks_exact(4).map(|p| std::array::from_fn(|i| f32::from(p[i]) / 255.0)).collect())
+}
+
+/// Colour cue of one authored stage: its hue with peak 1, and how strong it is. Of a surface's
+/// stages the strongest counts.
+/// Multiplicative (DstColor/Zero source) shadow stages, lightmaps and environment
+/// stages carry no body colour. For slime; water has `source_water`.
+pub fn stage_hue(source: &DrawBatch, vertices: &[GpuVertex], textures: &[TextureData]) -> Option<([f32; 3], f32)> {
+    if source.texture_is_lightmap || matches!(source.tc_gen, TcGen::Environment)
+        || matches!(source.pipeline.blend, BlendMode::Custom(BlendFactor::DstColor | BlendFactor::Zero, _))
+    {
+        return None;
+    }
+    let color = from_stage(source, vertices, textures).color;
+    let rgb = [color[0], color[1], color[2]];
+    if !rgb.iter().all(|c| c.is_finite()) { return None; }
+    let peak = rgb.iter().copied().fold(0.0f32, f32::max);
+    let low = rgb.iter().copied().fold(1.0f32, f32::min);
+    let saturation = if peak > 0.02 { (peak - low) / peak } else { 0.0 };
+    if saturation <= 0.08 { return None; }
+    // Mean texels are washed out by highlights: deepen the hue a little.
+    let boost = ((saturation * 1.35).min(1.0)) / saturation;
+    let hue = rgb.map(|c| ((peak + (c - peak) * boost) / peak).clamp(0.0, 1.0));
+    Some((hue, saturation * peak))
 }
 
 pub fn from_stage(
@@ -456,7 +569,7 @@ pub(super) mod tests {
                 maximum: [1024.0, 1024.0],
             },
             heuristic: wave_heuristic(variation, None),
-            color: [0.1, 0.2, 0.3],
+            water: Some(SourceWater { color: [0.01, 0.03, 0.07], through: [0.4; 3] }),
             roughness: Some(0.4),
             source_deformation: None, source_alpha: None,
             swell_direction: None,

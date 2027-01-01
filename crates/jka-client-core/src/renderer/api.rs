@@ -185,6 +185,10 @@ pub struct RenderSnapshot {
     /// Detached free-fly spectator, free demo camera or a Profile/preview camera: no player body is in the
     /// water, so fish do not flee the camera and the Tidewater lens does not wet.
     pub free_spectator: bool,
+    /// How many times further than usual fish keep away from the local player: more with a spear gun out.
+    pub fish_wariness: f32,
+    /// The local player's last spear gun shot, while fish may still react to it.
+    pub fish_alarm: Option<crate::renderer::marine_fish::Alarm>,
     /// The server's `sv_serverid`. With the server time it decides where every fish is, so all clients agree.
     pub fish_seed: Option<u32>,
     /// 0..1: the camera follows a player under Force Speed (`cg_speedTrail 2`), which
@@ -200,6 +204,11 @@ pub struct RenderSnapshot {
     /// Recent weapon impacts, for `r_snowMelt`.
     pub snow_impacts: Arc<Vec<crate::weather::melt_impacts::MeltImpact>>,
     pub ninja_entities: Option<Arc<Vec<jka_river::river_ninja::ActorSample>>>,
+    /// The vehicles, for their water wakes and vortices (r_vehicleVortices: how strong, 0 off).
+    pub vehicle_fx: Option<Arc<crate::vehicle_fx::VehicleFrame>>,
+    pub vehicle_vortices: f32,
+    pub vehicle_vortex_smoke: bool,
+    pub vehicle_wing_vapor: bool,
     /// Current server snapshot portal-area mask. Set bits are areas closed off
     /// by areaportals/doors. `None` for solo/offline scenes with no snapshot.
     pub area_mask: Option<[u8; 32]>,
@@ -277,6 +286,11 @@ pub struct StudioSourceFrame {
     pub vanilla_wake_contacts: Arc<Vec<crate::ocean::interaction::VanillaWakeContact>>,
     pub ocean_actors: Arc<Vec<crate::ocean::interaction::ActorSample>>,
     pub ninja_entities: Option<Arc<Vec<jka_river::river_ninja::ActorSample>>>,
+    /// The vehicles, for their water wakes and vortices (r_vehicleVortices: how strong, 0 off).
+    pub vehicle_fx: Option<Arc<crate::vehicle_fx::VehicleFrame>>,
+    pub vehicle_vortices: f32,
+    pub vehicle_vortex_smoke: bool,
+    pub vehicle_wing_vapor: bool,
     /// Source-owned native HUD; rendered into source color before transitions.
     pub hud: Option<Arc<crate::ui::UiSnapshot>>,
 }
@@ -324,11 +338,14 @@ impl PostEffects {
 pub struct PostEffects {
     pub view_projection: u8,
     pub view_projection_strength: f32,
+    pub stylize: ui::StylizeSettings,
     pub hdr: bool,
     pub hdr_paper_white: f32,
     pub hdr_peak: f32,
     pub auto_exposure: f32,
     pub tone_mapping: f32,
+    /// 0 ACES fit, 1 Unreal film curve.
+    pub tone_curve: u8,
     pub glow: GlowMode,
     pub halation: bool,
     pub ssao: bool,

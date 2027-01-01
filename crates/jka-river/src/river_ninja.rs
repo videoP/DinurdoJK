@@ -86,15 +86,18 @@ pub struct Domain {
     pub extent_cm: [f32; 2],
     pub resolution: [u32; 2],
     pub hydraulic_cells: [u32; 2],
+    /// Land around the water, see `jka_ninja::RiverDesc::margin_cm`.
+    pub margin_cm: f32,
     pub placement: Placement,
 }
 impl Domain {
-    pub fn new(origin_cm: [f64; 3], grid: Grid, resolution: [u32; 2]) -> Result<Self, String> {
+    pub fn new(origin_cm: [f64; 3], grid: Grid, resolution: [u32; 2], margin_cells: u32) -> Result<Self, String> {
         if resolution.contains(&0) || grid.dimensions.contains(&0)
             || grid.world_size.iter().any(|x| !x.is_finite() || *x <= 0.0) {
             return Err("invalid river Ninja domain".into());
         }
         Ok(Self { origin_cm, extent_cm: grid.world_size, resolution, hydraulic_cells: grid.dimensions,
+            margin_cm: margin_cells as f32 * grid.cell_size[0].min(grid.cell_size[1]),
             placement: Placement::unrotated(origin_cm, &grid)? })
     }
     /// The XY move (cm) from `old` to this domain when it is the same window,
@@ -346,7 +349,8 @@ impl Prepared {
     pub fn encode_field(&mut self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder,
         state: &wgpu::Texture, source: FrameSource<'_>) -> Result<Option<(f64, bool)>, String> {
         let Some(images) = source.images else { return Ok(None) };
-        let desc = jka_ninja::RiverDesc { resolution: self.domain.resolution, extent_cm: self.domain.extent_cm };
+        let desc = jka_ninja::RiverDesc { resolution: self.domain.resolution, extent_cm: self.domain.extent_cm,
+            margin_cm: self.domain.margin_cm };
         if self.field.as_ref().is_none_or(|f| *f.desc() != desc) {
             self.field = Some(jka_ninja::RiverField::new(device, &desc)?);
             self.field_time = None;
@@ -427,8 +431,10 @@ impl ActorKind {
 }
 /// JKA's protocol entity namespace (MAX_GENTITIES in net.rs).
 pub const MAX_TRACKS: usize = 1024;
-/// Tracked ids: the entity namespace, then the weapon-impact ring points.
-const HISTORY_IDS: usize = MAX_TRACKS + IMPACT_TRACKS;
+/// Points where a vehicle's parts cut the sea or a splash of it rolls out (the Tidewater vehicle wake); ids after the impacts'.
+pub const VEHICLE_TRACKS: usize = 56;
+/// Tracked ids: the entity namespace, then the weapon-impact ring points, then the vehicles' points.
+const HISTORY_IDS: usize = MAX_TRACKS + IMPACT_TRACKS + VEHICLE_TRACKS;
 /// Stable source slots for the humanoid joints selected by the river reference.
 const RIVER_TRACKED_BONE_COUNT: usize = 12;
 pub const RIVER_BONE_COUNT: usize = RIVER_TRACKED_BONE_COUNT + 2;

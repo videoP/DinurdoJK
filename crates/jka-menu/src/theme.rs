@@ -315,6 +315,8 @@ pub enum Reset {
     ColorPair(&'static str, &'static str),
     /// A `ui::ENV_ROW_*` row.
     Environment(usize),
+    /// A row that resets to its cvar's registered default.
+    Cvar(&'static str),
     /// A client-side visual-physics field on Video -> Physics.
     Physics(u8),
 }

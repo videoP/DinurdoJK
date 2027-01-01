@@ -983,6 +983,10 @@ pub(in crate::renderer) fn build_world(
         });
     drop(legacy_surface_ids);
     vertex_gpu_calls_ms += vertex_gpu_started.elapsed().as_secs_f64() * 1000.0;
+    let deep_snow_weather = crate::renderer::deep_snow::weather_vertices(
+        &coarse_sources, &indexed_builder.source_to_index, &indexed_builder.vertices, &map.deep_snow.ground);
+    let deep_snow_ground = Arc::new(crate::renderer::deep_snow::MapGround::new(&coarse_sources, &indexed_builder.source_to_index,
+        &indexed_builder.vertices, &indexed_builder.legacy_dlight_surface_ids, &map.deep_snow.ground));
     let static_index_count=indexed_builder.indices.len();
     let mut patch_lod = super::patch_lod::WorldPatchLod::prepare(
         &mut indexed_builder, &patch_draws, &inline_patch_draws,
@@ -1152,8 +1156,9 @@ pub(in crate::renderer) fn build_world(
         fn bounds(&self) -> ([f32; 3], [f32; 3]) { (self.bounds_min, self.bounds_max) }
     }
     let river_owners: std::collections::BTreeMap<_, _> = river_plans.iter()
-        .filter(|p| river_promotion_mode == crate::scene::river_promotion::REPLACE && p.replace)
-        .flat_map(|p| p.world_ranges.iter().map(move |&range| (range, p.id))).collect();
+        .filter(|p| crate::scene::river_promotion::replaces(river_promotion_mode) && p.replace)
+        .flat_map(|p| p.world_ranges.iter().map(move |&range| ((false, range), p.id))
+            .chain(p.inline_ranges.iter().map(move |&range| ((true, range), p.id)))).collect();
     let mut rain_planes = RainPlanes::default();
     let world_vertex_count = u32::try_from(vertices.len()).unwrap_or(u32::MAX);
     let mut stage_batches = |sources: Vec<DrawBatch>,
@@ -1234,6 +1239,7 @@ pub(in crate::renderer) fn build_world(
                 mut source, index_range, claim, inline_baked_lightmap, additive_bake_enabled, material_uniform,
                 record, bounds_min, bounds_max, legacy_dlight_runs, face_cull_runs, face_cull_plane,
             } = item;
+            let river_owner = river_owners.get(&(inline_sources, (source.vertices.start, source.vertices.end))).copied();
             if inline_sources {
                 // Inline source ranges index `inline_vertices`, not `vertices`. Move them
                 // past every world range so world-indexed debug paths (surface inspector
@@ -1241,7 +1247,6 @@ pub(in crate::renderer) fn build_world(
                 source.vertices = source.vertices.start.saturating_add(world_vertex_count)
                     ..source.vertices.end.saturating_add(world_vertex_count);
             }
-            let river_owner = if inline_sources || river_owners.is_empty() { None } else { river_owners.get(&(source.vertices.start, source.vertices.end)).copied() };
             if !inline_sources { rain_planes.add(&source, source_vertices, &claim); }
             let fragment_key =
                 MaterialFragmentKey::from_uniform(&material_uniform);
@@ -2966,6 +2971,8 @@ pub(in crate::renderer) fn build_world(
             inspector_textures,
             inspector_lightmaps,
             snow_shell,
+            deep_snow_ground,
+            deep_snow_weather,
             lava_faces,
             lava_exposure,
             slime_faces,

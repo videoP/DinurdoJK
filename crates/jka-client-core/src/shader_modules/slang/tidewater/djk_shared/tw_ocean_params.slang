@@ -1,7 +1,7 @@
 #ifndef TW_OCEAN_PARAMS_TYPE
 #define TW_OCEAN_PARAMS_TYPE
 struct OceanParams {
-	float4 sizes[4];
+	float4 sizes[4]; // x tile (m), yz whole cells the wind has carried the foam (FFT columns)
 	float4 cuts[4];
 	float4 sysA[2];
 	float4 sysB[2];

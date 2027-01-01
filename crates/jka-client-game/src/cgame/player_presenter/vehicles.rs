@@ -210,7 +210,7 @@ fn g2_world_bolt_transform(
 /// vehicles: only fighters use full pitch/yaw/roll; speeders and walkers
 /// preserve roll but discard pitch; animals and all other types use yaw only.
 /// This applies just as much to unoccupied vehicles as to mounted ones.
-fn vehicle_render_angles(lerp_angles: [f32; 3], vehicle_type: Option<&str>) -> [f32; 3] {
+pub(super) fn vehicle_render_angles(lerp_angles: [f32; 3], vehicle_type: Option<&str>) -> [f32; 3] {
     match vehicle_type {
         Some(kind) if kind.eq_ignore_ascii_case("VH_FIGHTER") => lerp_angles,
         Some(kind) if kind.eq_ignore_ascii_case("VH_SPEEDER")
@@ -294,6 +294,7 @@ impl PlayerPresenter {
                 self.queue_blob_shadow(entity, Some(radius));
             }
         }
+        self.note_vehicle_fx(entity, &requested, &model, current_time);
         let render_origin = ghoul2_render_origin(entity);
         let mut raster_visible = true;
         // An optional `*skin` suffix is not part of the `.veh` lookup name.
@@ -427,6 +428,7 @@ impl PlayerPresenter {
             } else { base }
         };
         record_pose_eval(&mut self.perf, pose_started);
+        self.note_vehicle_fx_pose(entity.number, &model, &pose, current_time);
         // CG_G2PlayerAngles does not put the Tauntaun's interpolated pitch
         // on its model root. Previously we fed all three angles to the world
         // axis, leaving an unoccupied Tauntaun tipped backwards on dismount.

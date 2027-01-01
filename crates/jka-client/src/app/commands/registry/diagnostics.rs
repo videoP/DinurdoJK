@@ -175,7 +175,7 @@ commands! {
         CommandResult::Handled
     }
 
-    cmd_coastal_debug ["coastal_debug", ] ("coastal_debug", "Print background BSP bathymetry results and the interactive debug report path.", CommandScope::Always) |self, command| {
+    cmd_coastal_debug ["coastal_debug", ] ("coastal_debug", "Bake the BSP shore grids in the background and print the result.", CommandScope::Always) |self, command| {
         if command.split_whitespace().count() != 1 {
             self.push_console_line("usage: coastal_debug".to_owned());
             return CommandResult::Handled;

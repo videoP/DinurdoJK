@@ -179,10 +179,11 @@ impl LavaSpurts {
         let diagnostic_depth = debug == 3;
         if gpu.pipelines.as_ref().is_none_or(|p| p.0 != target) || gpu.diagnostic_depth != diagnostic_depth {
             // Standalone shader uses the existing lava bindings for local WPO,
-            // but never imports the full material graph or acid entry points.
+            // and of the material only its surface height.
             // Compile separately so a splash-specific failure cannot disable the lava sheet.
             let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-            let shader = SlangSource::new(slang_file!("effects/ninja_lava_spurt"));
+            let shader = SlangSource::new(&format!("{}\n{}", slang_file!("effects/ninja_lava_spurt"),
+                jka_ninja::lava_material_slang().unwrap_or_default()));
             let surface = pipeline(device, layout, &shader, target.0, target.2, false, diagnostic_depth);
             let glow = pipeline(device, layout, &shader, target.1, target.2, true, false);
             if let Err(error) = jka_river::river_ninja::checked_scope(scope) {

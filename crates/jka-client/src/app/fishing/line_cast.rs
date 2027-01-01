@@ -1,7 +1,7 @@
 //! Tenkara and fly rods. The line is the casting weight, so distance comes
 //! from letting each loop straighten before the next stroke, not from charge.
 use super::*;
-use super::mechanics::{Gear,Rig};
+use super::{mechanics::{Gear,Rig},species::FOODS};
 
 /// Tenkara has no reel: one line, tied to the tip.
 pub(super) const TENKARA_LINE:f32=5.5;
@@ -65,12 +65,41 @@ impl RodKind{
         // A click-pawl reel gives line early. Winding also palms the rim.
         Self::Fly=>Gear{compliance:0.70,traction:0.85,brake:0.52,slip:1.9,land_reach:2.95,..Gear::default()},
     }}
-    pub(super) fn rig(self)->Rig{match self{
-        Self::Spin=>Rig::default(),
-        // Bare hooks and feathers: one take, spat out quickly.
-        Self::Tenkara=>Rig{window:0.62,settle:0.8,single_take:true,light:1.0},
-        Self::Fly=>Rig{window:0.78,settle:0.8,single_take:true,light:0.45},
-    }}
+    pub(super) fn rig(self,tackle:Tackle)->Rig{
+        // For drift feeders, reef grazers, hunters and bottom feeders.
+        let taste=match (self,tackle){
+            // Bait under a float: nearly everything, but only near the surface.
+            (Self::Spin,Tackle::Bobber)=>[1.0,1.3,0.7,0.4],
+            // Metal that flashes like a small fish, down to the seabed.
+            (Self::Spin,Tackle::SinkingLure)=>[0.5,0.35,1.8,1.3],
+            (Self::Tenkara,Tackle::Bobber)=>[2.0,0.7,0.15,0.1],
+            (Self::Tenkara,Tackle::SinkingLure)=>[1.5,1.3,0.3,0.5],
+            (Self::Fly,Tackle::Bobber)=>[2.0,0.6,0.5,0.1],
+            // Stripped in, a wet fly passes for a small fish.
+            (Self::Fly,Tackle::SinkingLure)=>[1.3,0.8,1.3,0.5],
+        };
+        match self{
+            Self::Spin=>Rig{taste,..Rig::default()},
+            // Bare hooks and feathers: one take, spat out quickly.
+            Self::Tenkara=>Rig{window:0.62,settle:0.8,single_take:true,light:1.0,taste},
+            Self::Fly=>Rig{window:0.78,settle:0.8,single_take:true,light:0.45,taste},
+        }
+    }
+    /// What this tackle is good and bad at, read from the numbers that decide the bites.
+    pub(super) fn card(self,tackle:Tackle)->[String;3]{
+        let rig=self.rig(tackle);
+        let eaters=|wanted:fn(f32)->bool|FOODS.iter().filter(|&&f|wanted(rig.taste[f as usize])).map(|f|format!("{}s",f.eater())).collect::<Vec<_>>();
+        let (mut good,mut poor)=(eaters(|t|t>=1.25),eaters(|t|t<=0.5));
+        if rig.light>0.0{good.push("small fish".into());poor.push("big fish".into());}
+        else if tackle==Tackle::SinkingLure{good.push("big fish".into());}
+        let reach=match self{Self::Spin=>SPIN_REACH,_=>self.reach(1.0)};
+        let depth=match (tackle,self.max_depth()){
+            (Tackle::Bobber,_)=>"Stays on the surface".into(),
+            (_,d) if d.is_finite()=>format!("Sinks to {d:.1} m"),
+            _=>"Sinks to the bottom".to_owned(),
+        };
+        [format!("Good: {}",good.join(", ")),format!("Poor: {}",poor.join(", ")),format!("Reach {reach:.0} m     {depth}")]
+    }
     /// Laid-out distance from the angler for a networked 0..1 strength.
     pub(super) fn reach(self,power:f32)->f32{
         let p=power.clamp(0.0,1.0);
@@ -248,6 +277,13 @@ pub(super) fn forward_step(a:&mut Aerial,tip:Vec3,fly:Vec3,dt:f32)->(Vec3,bool){
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn the_card_says_what_the_bites_do(){
+        let lure=RodKind::Spin.card(Tackle::SinkingLure);
+        assert!(lure[0].contains("hunters")&&lure[1].contains("grazers")&&lure[2].contains("bottom"));
+        let dry=RodKind::Tenkara.card(Tackle::Bobber);
+        assert!(dry[0].contains("drift")&&dry[1].contains("hunters")&&dry[1].contains("big fish")&&dry[2].contains("surface"));
+    }
     #[test]
     fn waiting_for_the_loop_beats_rushing_or_stalling(){
         assert!(timing(1.1)>0.99 && timing(0.3)==0.0 && timing(0.6)<0.6 && timing(2.4)<0.3);

@@ -792,6 +792,10 @@ impl StudioDemoSource {
             vanilla_wake_contacts: session.water_wake.normal_contacts(),
             ocean_actors: session.ocean_actors.clone(),
             ninja_entities: session.ninja_entities.clone(),
+            vehicle_fx: session.vehicle_fx.clone(),
+            vehicle_vortices: video.vehicle_vortices,
+            vehicle_vortex_smoke: video.vehicle_vortex_smoke,
+            vehicle_wing_vapor: video.vehicle_wing_vapor,
             hud: None,
         };
         apply_scene_observer(&mut frame, observer, false);
@@ -2629,7 +2633,7 @@ mod scene_observer_tests {
         let shot=crate::camera::Camera::new_with_fov([10.0,20.0,30.0],0.0,80.0);
         let original=StudioSourceFrame{shot_camera:shot,camera:shot,lens:crate::renderer::StudioLens{aperture:Some(2.8),focus_distance:64.0},environment:None,
             id:1,revision:0,time:0.0,player_position:None,area_mask:None,dynamic_models:Arc::new(vec![]),inline_models:Arc::new(vec![]),
-            lights:Arc::new(vec![]),screen_fx:Arc::new(vec![]),cloud_foreground:Arc::new(vec![]),vanilla_wake_mode:0,vanilla_wake_contacts:Arc::new(vec![]),ocean_actors:Arc::new(vec![]),ninja_entities:None,hud:None};
+            lights:Arc::new(vec![]),screen_fx:Arc::new(vec![]),cloud_foreground:Arc::new(vec![]),vanilla_wake_mode:0,vanilla_wake_contacts:Arc::new(vec![]),ocean_actors:Arc::new(vec![]),ninja_entities:None,vehicle_fx:None,vehicle_vortices:0.0,vehicle_vortex_smoke:false,vehicle_wing_vapor:false,hud:None};
         let observer=StudioCameraKey{position:[200.0,80.0,100.0],..Default::default()};
         let mut preview=original.clone();apply_scene_observer(&mut preview,Some(observer),false);
         assert_eq!(preview.camera.position.to_array(),scene::render_position(observer.position));assert!(preview.lens.aperture.is_none());

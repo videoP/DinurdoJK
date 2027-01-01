@@ -65,9 +65,11 @@ mod air;
 mod detail;
 mod heat;
 mod shelter;
+mod sky_share;
 mod spread;
 pub(super) use spread::unpack as unpack_spread;
 pub(super) use air::build_air_gaps;
+pub(super) use sky_share::build_sky_share;
 pub(super) use detail::build_cover_detail;
 pub(super) use heat::{build_heat, BLOCK as HEAT_BLOCK};
 

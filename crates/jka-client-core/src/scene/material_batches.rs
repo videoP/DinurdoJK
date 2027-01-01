@@ -441,6 +441,7 @@ pub(in crate::scene) fn stage_batch(
         weather_ground_overlay: false,
         under_lightmap: false,
         seabed: material.seabed,
+        deep_snow: material.deep_snow,
         glass_primary: material.glass_promotion && first,
         glass_tint: material.glass_tint,
         glass_reflectance: material.glass_reflectance,

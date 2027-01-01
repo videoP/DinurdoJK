@@ -5,7 +5,7 @@ use super::ponlai::{bsp_shadow::{Caster,Pipelines},frozen_shadow::{Fit,Ticket}};
 use crate::pipeline_jobs::PipelineJobKey;
 
 pub(in crate::renderer) struct ShadowPending {
-    pub ticket:Ticket, pub request:Request, pub cache_root:std::path::PathBuf,
+    pub ticket:Ticket, pub request:Request,
 }
 impl crate::renderer::Renderer {
     /// Ask the existing pipeline worker for the BSP shadow PSOs. No new PSOs
@@ -23,20 +23,20 @@ impl crate::renderer::Renderer {
     /// Call only once pipelines are ready, using the actual classified static
     /// caster set, frozen material clock and map coordinate transform. No
     /// guessed closed-solid classification or fabricated shadow texture.
-    pub(in crate::renderer) fn begin_ponlai_bsp_capture(&mut self,cache_root:std::path::PathBuf,request:Request,fit:Fit,size:u32,engine_to_metres:glam::Mat4,eye:glam::Vec3,shader_time:f32,casters:&[Caster])->Result<(),String>{
+    pub(in crate::renderer) fn begin_ponlai_bsp_capture(&mut self,request:Request,fit:Fit,size:u32,engine_to_metres:glam::Mat4,eye:glam::Vec3,shader_time:f32,casters:&[Caster])->Result<(),String>{
         let pipelines=self.ponlai_shadow_pipelines.as_ref().ok_or("Ponlai BSP shadow pipelines not prepared")?;
         let world=self.world.as_ref().ok_or("Ponlai BSP shadow requires a loaded world")?;
         let ticket=pipelines.start(&self.device,&self.queue,world,fit,size,engine_to_metres,eye,shader_time,casters)?;
         // Supersede any older generation without removing its displayed cube.
         if let Some(host)=self.ponlai_host.as_mut(){host.suspend();}
-        self.ponlai_shadow_pending=Some(ShadowPending{ticket,request,cache_root});Ok(())
+        self.ponlai_shadow_pending=Some(ShadowPending{ticket,request});Ok(())
     }
     /// Single frozen capture entry for the future settings owner. Call on a
     /// settled settings change, not per frame; false means only PSO preparation
     /// was queued. The caller must supply a classified, current static caster
     /// set, a frozen material clock and explicit scene light placement.
     pub(in crate::renderer) fn begin_ponlai_environment_capture(
-        &mut self,cache_root:std::path::PathBuf,
+        &mut self,
         mut input:super::ponlai::frozen_request::Inputs,weather:&super::ponlai::weather::Weather,
         engine_eye:glam::Vec3,ground_reference:f32,target_metres:glam::Vec3,
         light_distance_metres:f32,receiver_floor_metres:f32,key_lift:bool,
@@ -54,7 +54,7 @@ impl crate::renderer::Renderer {
         let light=target_metres+key*light_distance_metres;
         let world=self.world.as_ref().ok_or("Ponlai capture requires a loaded world")?;
         let fit=super::ponlai::bsp_shadow::fit_casters(world,casters,transform,light,target_metres,key,receiver_floor_metres)?;
-        self.begin_ponlai_bsp_capture(cache_root,request,fit,shadow_size,transform,engine_eye,shader_time,casters)?;
+        self.begin_ponlai_bsp_capture(request,fit,shadow_size,transform,engine_eye,shader_time,casters)?;
         Ok(true)
     }
     pub(in crate::renderer) fn poll_ponlai_bsp_capture(&mut self){
@@ -62,14 +62,14 @@ impl crate::renderer::Renderer {
         let _=self.device.poll(wgpu::PollType::Poll);
         match pending.ticket.try_take(){
             Ok(None)=>{},
-            Ok(Some(sun))=>{let p=self.ponlai_shadow_pending.take().unwrap();if let Err(e)=self.request_ponlai_cached_sky(p.cache_root,p.request,sun){self.ponlai_selection.failed=true;eprintln!("[PONLAI] shadow request: {e}");}},
+            Ok(Some(sun))=>{let p=self.ponlai_shadow_pending.take().unwrap();if let Err(e)=self.request_ponlai_cached_sky(p.request,sun){self.ponlai_selection.failed=true;eprintln!("[PONLAI] shadow request: {e}");}},
             Err(e)=>{self.ponlai_shadow_pending=None;self.ponlai_selection.failed=true;eprintln!("[PONLAI] shadow snapshot: {e}");}
         }
     }
     /// Called by a future environment producer with a complete immutable scene
     /// snapshot. All normal sky settings still follow the existing renderer.
-    pub(in crate::renderer) fn request_ponlai_cached_sky(&mut self,cache_root:std::path::PathBuf,request:Request,sun:FrozenSun)->Result<(),String>{
-        if self.ponlai_host.is_none(){self.ponlai_host=Some(Host::new(cache_root));}
+    pub(in crate::renderer) fn request_ponlai_cached_sky(&mut self,request:Request,sun:FrozenSun)->Result<(),String>{
+        if self.ponlai_host.is_none(){self.ponlai_host=Some(Host::new());}
         self.ponlai_host.as_mut().unwrap().desire(request,sun)
     }
     pub(in crate::renderer) fn clear_ponlai_cached_request(&mut self){self.ponlai_shadow_pending=None;if let Some(host)=self.ponlai_host.as_mut(){host.clear();}self.ponlai_cached_sky=None;self.ponlai_relight.clear_installed();}
@@ -171,8 +171,8 @@ impl crate::renderer::Renderer {
         }
         if !eye.is_finite() { return; }
         let Some(world)=self.world.as_ref() else { return; };
-        // Nothing for the atmosphere to light, and no sky of its own to show.
-        if !world.has_sky && !self.ponlai_display_requested() { self.ponlai_selection.failed=true; return; }
+        // A map without sky faces shows no sky or clouds, and its light comes from its own lamps.
+        if !world.has_sky { self.ponlai_selection.failed=true; return; }
         let env=self.blue_water_environment;
         // The Moon editor's position (Blue Water's model), as upstream MOON elevation/turn.
         let (moon_elevation,moon_azimuth)=self.blue_water_moon_angles();
@@ -308,7 +308,7 @@ impl crate::renderer::Renderer {
         let extent=transform.transform_vector3(hi-lo).length().max(1.0);
         let (input,weather,sky)=match self.ponlai_inputs(&key){Ok(v)=>v,Err(e)=>{eprintln!("[PONLAI] {e}");return;}};
         let size=key.size;let wind_speed=f32::from_bits(key.wind[0]);
-        match self.begin_ponlai_environment_capture(self.ponlai_cache_root.clone(),input,&weather,eye,ground,centre,
+        match self.begin_ponlai_environment_capture(input,&weather,eye,ground,centre,
             extent*2.,0.,true,2048,shader_time,&casters){
             Ok(true)=>{self.ponlai_selection.failed=false;eprintln!("[PONLAI] queued frozen sky at {:.2} h, {}x{} faces, clouds={} {:?}, moon {:.1}/{:.1} deg, wind {:.1} m/s, {} caster batches",
                 self.ponlai_hour,size,size,key.clouds,sky,f64::from(key.moon_at[0])/100.,f64::from(key.moon_at[1])/100.,wind_speed/crate::ocean::OCEAN_UNITS_PER_METER,casters.len())},

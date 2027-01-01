@@ -342,6 +342,7 @@ fn prepare_frame_snapshot(renderer: &mut Renderer, snapshot: &RenderSnapshot) {
     if let Some(ocean) = renderer.ocean.as_mut() {
         ocean.set_lake_actors(&snapshot.ocean_actors);
     }
+    renderer.set_vehicle_fx(snapshot.vehicle_fx.clone(), snapshot.vehicle_vortices, snapshot.vehicle_vortex_smoke, snapshot.vehicle_wing_vapor);
     renderer.dynamic_model_renderer.entity_water = Arc::clone(&snapshot.player_water);
 }
 
@@ -1051,12 +1052,14 @@ pub(in crate::renderer) fn apply_scene_settings(renderer: &mut Renderer, video: 
     renderer.set_post_effects(PostEffects {
         view_projection: video.view_projection,
         view_projection_strength: video.view_projection_strength,
+        stylize: video.stylize,
         thermal_vision: video.thermal_vision,
         hdr: video.hdr,
             hdr_paper_white: video.hdr_paper_white,
             hdr_peak: video.hdr_peak,
         auto_exposure: video.auto_exposure,
         tone_mapping: video.tone_mapping,
+        tone_curve: video.tone_curve,
         glow: video.glow,
         halation: video.halation,
         ssao: video.ssao,
@@ -3242,6 +3245,8 @@ pub(in crate::renderer) fn render_thread_main(
                 renderer.dive_lamp_view = snapshot.player_view;
                 renderer.other_player_views = Arc::clone(&snapshot.other_player_views);
                 renderer.free_spectator = snapshot.free_spectator;
+                renderer.fish_wariness = snapshot.fish_wariness;
+                renderer.fish_alarm = snapshot.fish_alarm;
                 renderer.speed_blur = snapshot.speed_blur;
                 renderer.object_blur_sample = Some(object_blur_sample);
                 renderer.fish_seed = snapshot.fish_seed;
@@ -3539,6 +3544,10 @@ pub(in crate::renderer) fn render_thread_main(
                 let splashes = renderer.weather.rain.take_water_splashes();
                 if !splashes.is_empty() {
                     let _ = proxy.send_event(UserEvent::WaterSplashes(splashes));
+                }
+                let sounds = renderer.ocean.as_mut().map(|ocean| ocean.take_vehicle_water_sounds()).unwrap_or_default();
+                if !sounds.is_empty() {
+                    let _ = proxy.send_event(UserEvent::VehicleWaterSounds(sounds));
                 }
                 if perf_trace {
                     trace_frames += 1;
@@ -4314,7 +4323,7 @@ pub(in crate::renderer) fn render_thread_main(
                     shore_avg, gpu_window[0],
                 );
             }
-            if !renderer.live_rivers.is_empty() {
+            if !renderer.live_rivers.is_empty() || !renderer.source_rivers.is_empty() {
                 println!(
                     "[JKA RIVER PERF] avg/min/max_ms sim={} solve={} draw={} frame={} paused={}",
                     gpu_window[5].as_str(),

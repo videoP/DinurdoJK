@@ -31,7 +31,7 @@ impl Settings {
     /// Reuse the native water medium for opaque/viscous fluids. Distances
     /// remain editable through the shared river settings, scaled for density.
     /// A reserved uniform component identifies the actual fluid to the probe.
-    pub fn fluid_uniform(self, kind: crate::river_runtime::FluidKind, tint: Option<[f32; 3]>) -> [[f32; 4]; 24] {
+    pub fn fluid_uniform(self, kind: crate::river_runtime::FluidKind, tint: Option<[f32; 3]>) -> [[f32; 4]; 26] {
         let mut values = self.uniform();
         if let Some(color) = kind.thick_medium_color() {
             values[16][..3].copy_from_slice(&tint.unwrap_or(color));
@@ -43,7 +43,7 @@ impl Settings {
     }
 
     /// RiverAuthored: SLW, foam, surface detail and submerged optics.
-    pub fn uniform(self) -> [[f32; 4]; 24] {
+    pub fn uniform(self) -> [[f32; 4]; 26] {
         let p = self.water;
         let f = self.foam;
         // Treat the shared River controls as edits relative to their reset
@@ -140,6 +140,9 @@ impl Settings {
                 p.water_fresnel_specular / water_defaults.water_fresnel_specular,
             ],
             [f.roughness - foam_defaults.roughness, f.specular / foam_defaults.specular, f.opacity, 0.0],
+            // The map shader's water, per river (LiveRiver::set_source_hint).
+            [0.0; 4],
+            [0.0; 4],
         ]
     }
 }

@@ -375,7 +375,7 @@ impl App {
                         lights:Arc::new(timeline.lights_at(time)),
                         screen_fx:Arc::new(Vec::new()),cloud_foreground:Arc::new(Vec::new()),
                         vanilla_wake_mode:0,vanilla_wake_contacts:Arc::new(Vec::new()),
-                        ocean_actors:Arc::new(Vec::new()),ninja_entities:None,hud:None,
+                        ocean_actors:Arc::new(Vec::new()),ninja_entities:None,vehicle_fx:None,vehicle_vortices:0.0,vehicle_vortex_smoke:false,vehicle_wing_vapor:false,hud:None,
                     },
                     incoming:None,effect:0,progress:0.0,video:self.studio_scene_video(time),
                     offline_capture:self.render_studio.export.is_some() || self.render_studio.still.is_some(),
@@ -431,7 +431,8 @@ impl App {
                     .or_else(|| self.local_server.as_ref().and_then(|server| {
                         let view = server.view();
                         let policy = PlayerViewPolicyState::from_entity_view(server.entity_view(), view.legs_timer);
-                        rendering_third_person(self.third_person, self.fpls_mode != 0 || self.spearfishing.active(), policy).then(|| {
+                        let view_rule = self.view_rule();
+                        rendering_third_person(view_rule.0, view_rule.1, policy).then(|| {
                             let [x, y, z] = view.origin;
                             let eye = self.local_player_presenter.as_ref()
                                 .filter(|_| server.mode == jka_movement::JoinMode::Player)
@@ -449,6 +450,8 @@ impl App {
             },
             // Profile/preview cameras are not the player's eye: swapping to and
             // from them must not read as surfacing.
+            fish_wariness: self.spearfishing.wariness(),
+            fish_alarm: self.spearfishing.alarm(),
             free_spectator: isolated_preview || profile_scene || (!self.front_end
                 && (self.spectator_broadcast.free_active()
                     || (self.demo_playback_active() && self.demo_view_mode == DemoViewMode::Free)
@@ -462,6 +465,10 @@ impl App {
             grass_impacts: if isolated_preview || self.front_end || self.loading.is_some() { Arc::new(Vec::new()) } else { self.game_session.as_ref().map_or_else(|| Arc::new(Vec::new()), |s| Arc::clone(&s.grass_impacts)) },
             snow_impacts: if isolated_preview || self.front_end || self.loading.is_some() { Arc::new(Vec::new()) } else { self.game_session.as_ref().map_or_else(|| Arc::new(Vec::new()), |s| Arc::clone(&s.snow_impacts)) },
             ninja_entities: self.game_session.as_ref().and_then(|s| s.ninja_entities.clone()),
+            vehicle_fx: if isolated_preview || self.front_end || self.loading.is_some() { None } else { self.game_session.as_ref().and_then(|s| s.vehicle_fx.clone()) },
+            vehicle_vortices: self.video.vehicle_vortices,
+            vehicle_vortex_smoke: self.video.vehicle_vortex_smoke,
+            vehicle_wing_vapor: self.video.vehicle_wing_vapor,
             area_mask: self
                 .game_session
                 .as_ref()
@@ -687,7 +694,8 @@ impl App {
         }
         let entity_view = server.entity_view();
         let policy = PlayerViewPolicyState::from_entity_view(entity_view, player_view.legs_timer);
-        if rendering_third_person(self.third_person, self.fpls_mode != 0 || self.spearfishing.active(), policy)
+        let view_rule = self.view_rule();
+        if rendering_third_person(view_rule.0, view_rule.1, policy)
             && !matches!(self.render_view_latch, ViewLatchMode::ThirdPerson(_))
         {
             // Around a wall, during camera damping, or on the first camera frame,
@@ -888,6 +896,7 @@ impl App {
             else {self.demo_timeline_ui(Instant::now())};
         let prediction_debug = self.prediction_debug_ui();
         let mut crosshair_target = self.crosshair_target.clone();
+        crosshair_target.spread = self.spear_gun_spread();
         let mut follow_name = self.current_follow_name();
         let mut race_timer = self
             .game_session

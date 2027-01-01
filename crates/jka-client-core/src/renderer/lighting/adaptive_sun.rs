@@ -306,18 +306,20 @@ impl LocalFineBudget {
 // Accumulate only the correction from each fixture. Other fixtures still use
 // their own coarse bilinear contribution at these positions. This is linear
 // even when several differently colored lamps overlap the same shadow edge.
-pub(super) fn add_local_fine(size:[u32;2],layer:&[f32],color:[f32;3],fine:Vec<(usize,[f32;64])>,out:&mut RgbFine,cap:usize) {
+pub(super) fn add_local_fine(size:[u32;2],layer:&[f32],color:[f32;3],mut fine:Vec<(usize,[f32;64])>,out:&mut RgbFine,cap:usize) {
     let [w,h]=size.map(|v|v as usize);
+    fine.par_iter_mut().with_min_len(64).for_each(|(index,values)| {
+        for (j,value) in values.iter_mut().enumerate() {
+            let x=(*index%w*GRID+j%GRID) as f32;
+            let y=(*index/w*GRID+j/GRID) as f32;
+            // No unit clamp: local irradiance can be greater than one.
+            *value-=local_coarse(layer,w,h,x,y);
+        }
+    });
     for (index,values) in fine {
         if !out.contains_key(&index) && out.len()>=cap {continue;}
         let dest=out.entry(index).or_insert([[0.0;3];64]);
-        for j in 0..64 {
-            let x=(index%w*GRID+j%GRID) as f32;
-            let y=(index/w*GRID+j/GRID) as f32;
-            // No unit clamp: local irradiance can be greater than one.
-            let coarse=local_coarse(layer,w,h,x,y);
-            for c in 0..3 {dest[j][c]+=(values[j]-coarse)*color[c];}
-        }
+        for (dest,value) in dest.iter_mut().zip(values) {for c in 0..3 {dest[c]+=value*color[c];}}
     }
 }
 fn local_coarse(flux:&[f32],w:usize,h:usize,x:f32,y:f32)->f32 {

@@ -2,20 +2,16 @@
 // (Coast, Ocean2) and their whirlpool funnel. The private Ninja materials own
 // the displacement and the surface attributes; nothing here adds waves.
 //
-// The vertex stage is the camera-centred clipmap of
-// vendor/blue-water-sea-and-sky/ocean/shaders/surface.wgsl (MIT, Bill Yang):
-// its snapping, geomorph and far-plane guard, without that ocean's waves.
+// The vertex stage places the patches of cdlod.rs, as cdlod.slang does for the
+// other waters, without their extra levels of detail.
 #import naval::camera::{camera, world_to_clip, curved}
 #import naval_ocean::sky_environment::{SkyEnvironment, env_radiance, env_irradiance}
 #import naval_ocean::screen_reflection::screen_space_reflection
 
+const CDLOD_LEVELS: u32 = 10u;
 struct NinjaSurface {
-    // Per clipmap level: xy snapped centre, z cell (m), w 1 / cell.
-    frames: array<vec4<f32>, 10>,
-    // x: segments per level edge, y: levels, zw: the clipmap's centre (x, z).
-    clipmap: vec4<f32>,
-    // x: the finest level drawn, y: how far it has morphed onto the next.
-    detail: vec4<f32>,
+    // Per level of detail: where it starts to morph, 1 / the span, its vertex spacing (m).
+    lod: array<vec4<f32>, CDLOD_LEVELS>,
     // rgb: fog colour, w: fog depth (m).
     fog_color: vec4<f32>,
     // x: fog mode (0 none, 1 authored global, 2 manual), y: distance scale.
@@ -43,15 +39,15 @@ const TRACE_BELOW: f32 = 1.0;
 // The diffuse terms (in-scatter, BaseColor x Opacity) take the scene's scale; reflections and specular
 // keep the sky's.
 const NINJA_SCENE_LIGHT: f32 = 0.25;
-const SKIRT_ROWS: f32 = 6.0;
-// The share of the far plane water beyond it is drawn at.
-const BEYOND_DEPTH: f32 = 0.995;
+// Water past the far plane keeps this share of the near plane's depth, divided by its distance: behind
+// everything the far plane holds, before the sky (Tidewater's TW_HORIZON_CLIP_Z_SCALE).
+const BEYOND_DEPTH: f32 = 0.001;
 
 struct VertexIn {
-    // Lattice position (x, z) in the level's frame, metres at unit cell.
-    @location(0) position: vec2<f32>,
-    // x: clipmap level (levels and up for the horizon ring), y: the horizon ring's vertex spacing (m).
-    @location(1) level: vec2<f32>,
+    // Position in the patch, 0..1 (xz).
+    @location(0) grid: vec3<f32>,
+    // The patch: xy its corner (m), z its size, w its level + 8; w < 0: a plain rectangle, its depth.
+    @location(1) node: vec4<f32>,
 }
 
 struct VertexOut {
@@ -62,43 +58,34 @@ struct VertexOut {
     @location(1) world: vec3<f32>,
 }
 
-fn floor_mod(x: vec2<f32>, y: f32) -> vec2<f32> {
-    return x - y * floor(x / y);
+// cdlod.slang cdlodPlace: xy the vertex, z its spacing.
+fn cdlod_place(node: vec4<f32>, grid: vec2<f32>) -> vec3<f32> {
+    if node.w < 0.0 { return vec3<f32>(node.xy + grid * vec2<f32>(node.z, -node.w), node.z); }
+    let first = u32((i32(node.w) & 31) - 8);
+    let h = surface.lod[first].z;
+    var w = floor(round(node.xy / h * 64.0) / 64.0 + grid * node.z / h + 1.0 / 256.0) * h;
+    var spacing = h;
+    for (var j = first; j < CDLOD_LEVELS; j++) {
+        let m = surface.lod[j];
+        let k = clamp((length(camera.position - vec3<f32>(w.x, 0.0, w.y)) - m.x) * m.y, 0.0, 1.0);
+        spacing = m.z * (k + 1.0);
+        if k <= 0.0 { break; }
+        let cell = round(w / m.z);
+        w = (cell - fract(cell * 0.5) * 2.0 * k) * m.z;
+        // A partly collapsed level leaves every coarser level uncollapsed.
+        if k < 1.0 { break; }
+    }
+    return vec3<f32>(w, spacing);
 }
 
 @vertex
 fn vertex(input: VertexIn) -> VertexOut {
-    let levels = i32(surface.clipmap.y);
-    let segments = surface.clipmap.x;
-    let level = i32(clamp(input.level.x, 0.0, f32(levels - 1)));
-    let horizon = input.level.x > f32(levels) - 0.5;
-    let frame = surface.frames[level];
-    let finer = surface.frames[max(level - 1, 0)];
-    let cell = frame.z;
-    // Multiplying by the exact reciprocal keeps the lattice arithmetic exact.
-    let lattice = input.position * frame.w;
-    // A ring's inner edge sits on the finer level's outer edge, wherever that level snapped.
-    let inner = max(abs(lattice.x), abs(lattice.y)) <= segments / 4.0 && level > 0 && !horizon;
-    let index = lattice + select(vec2<f32>(0.0), (finer.xy - frame.xy) * frame.w, inner);
-    let snapped = frame.xy + index * cell;
-    // Geomorph by true distance from the centre; the outer row is always fully morphed. The finest level drawn
-    // also morphs as a whole as the view draws back.
-    let reach = max(abs(snapped.x - surface.clipmap.z), abs(snapped.y - surface.clipmap.w)) / (cell * (segments / 2.0));
-    let receding = select(0.0, surface.detail.y, level == i32(surface.detail.x));
-    let morph = select(max(smoothstep(0.6, 0.85, reach), receding), 0.0, horizon);
-    let grid = snapped - floor_mod(index, 2.0) * morph * cell;
-    let spacing = select(cell * (morph + 1.0), input.level.y, horizon);
-    let world = vec3<f32>(grid.x, 0.0, grid.y) + ninja_displacement(grid, spacing);
+    let placed = cdlod_place(input.node, input.grid.xz);
+    let grid = placed.xy;
+    let world = vec3<f32>(grid.x, 0.0, grid.y) + ninja_displacement(grid, placed.z);
     var output: VertexOut;
     output.clip = world_to_clip(world);
-    // Water beyond the far plane is drawn along its own line of sight just inside it, each skirt row
-    // behind the one before: it covers the pixels it would, behind what the far plane holds.
-    let skirt = max(input.level.x - f32(levels), 0.0);
-    let line = curved(world) - camera.position;
-    let limit = camera.far * (BEYOND_DEPTH + (0.9995 - BEYOND_DEPTH) * skirt / SKIRT_ROWS);
-    if length(line) > limit {
-        output.clip = camera.view_projection * vec4<f32>(camera.position + line * (limit / length(line)), 1.0);
-    }
+    if output.clip.w > 0.0 { output.clip.z = max(output.clip.z, camera.near * BEYOND_DEPTH); }
     output.grid = grid;
     output.world = world;
     return output;

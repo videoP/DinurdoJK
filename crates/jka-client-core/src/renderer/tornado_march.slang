@@ -18,6 +18,14 @@
 [[vk::binding(13, 0)]] Texture2DArray<float4> baked_decks;
 [[vk::binding(14, 0)]] SamplerState turning;
 #endif
+#ifdef DJK_SMOKE
+#ifdef DJK_FAST
+[[vk::binding(15, 0)]] Texture2D<float4> smoke_field;
+#else
+[[vk::binding(11, 0)]] Texture2D<float4> smoke_field;
+#endif
+// DJK_NINJA_SMOKE
+#endif
 // DJK_WATER_GRADE
 
 [shader("vertex")]
@@ -94,6 +102,36 @@ float baked_storm(float3 p, float ds, bool fine, out float dust, out float skin,
 }
 #endif
 
+#ifdef DJK_SMOKE
+// The smoke that whirls over the ground into the foot: Fluid Ninja's field of it (TornadoSmoke), raised by its own
+// material. `q` from the axis, not mirrored, `y` above the ground.
+// Low at its rim, and up into the funnel in the middle.
+float smoke_top(float r) { return params.smoke.y * lerp(1.0, 0.36, smoothstep(0.12, 0.75, r / params.smoke.x)); }
+// Where the field holds it. It winds up as the funnel does, and the field turns the other way about.
+float2 smoke_uv(float2 q, float y) {
+    float2 wind;
+    sincos(max(y, 0.0) * 0.0054, wind.y, wind.x);
+    return 0.5 + 0.5 * float2(q.x * wind.x - q.y * wind.y, -q.x * wind.y - q.y * wind.x) / params.smoke.x;
+}
+// What the material fills there, and `look`: how open it lies, how light its strands are.
+float smoke_filled(float2 q, float y, float2 since, out float2 look) {
+    look = 1.0;
+    float r = length(q);
+    float away = r / params.smoke.x;
+    float w = y / smoke_top(r);
+    if (away >= 1.0 || w >= 1.0 || w < -0.1) { return 0.0; }
+    float density = smoke_field.SampleLevel(clamp_linear, smoke_uv(q, y) - since, 0.0).z;
+    // It ends in shreds, not at the field's square border.
+    density = max(density - 0.24 * smoothstep(0.4, 1.0, away), 0.0) * (1.0 - smoothstep(0.8, 1.0, away));
+    float open;
+    float filled = ninja_tornado_smoke(density, away, max(w, 0.0), open);
+    look = float2(open, lerp(0.62, 1.25, smoothstep(0.12, 0.5, density)));
+    return filled;
+}
+// Only where there is enough of it: its thick strands stand higher than the gaps between them.
+float smoke_density(float filled) { return params.smoke.z * saturate((filled - 0.10) * 3.6); }
+#endif
+
 #ifdef DJK_FAST
 // As long as the bake's texels allow, longer still through clear air.
 float stride(float t) { return clamp(2.6 + t * 0.011, 3.2, 14.0); }
@@ -111,6 +149,10 @@ Layer march_storm(float3 ro, float3 rd, float end, float jitter, float3 haze, Ke
     // All of it stands within this of the middle of its lean.
     float2 lean = axis_at(560.0);
     float bound = 0.5 * length(lean) + params.bend.x * 1.4 + 0.2 * params.wander.x + 20.0 + max(storm_reach(388.0), storm_reach(600.0));
+#ifdef DJK_SMOKE
+    bool smoky = params.smoke.z > 0.0;
+    if (smoky) { bound = max(bound, 0.5 * length(lean) + params.smoke.x + 20.0); }
+#endif
     float2 o = ro.xz - 0.5 * lean;
     float A = dot(rd.xz, rd.xz);
     float B = dot(o, rd.xz);
@@ -151,19 +193,57 @@ Layer march_storm(float3 ro, float3 rd, float end, float jitter, float3 haze, Ke
         float ds = stride(t) * lerp(1.0, 2.0, smoothstep(330.0, 460.0, h));
         float2 q = p.xz - axis_at(h);
         float r = length(q);
-        float limit = storm_reach(h);
+        float column = storm_reach(h);
+        float limit = column;
+#ifdef DJK_SMOKE
+        bool low = smoky && p.y < GROUND_TOP;
+        if (low) { limit = max(limit, params.smoke.x); }
+#endif
         if (r > limit) {
             float skip = r - limit;
+#ifdef DJK_SMOKE
+            // Not over the smoke from above.
+            if (smoky && !low && rd.y < 0.0) { skip = min(skip, (p.y - GROUND_TOP) / max(-rd.y, 0.03) + 6.0); }
+#endif
             if (p.y < shoulder) { skip = min(skip, (shoulder - p.y) / max(abs(rd.y), 0.03) + 6.0); }
             t += max(skip * 0.72, ds);
             continue;
         }
+#ifdef DJK_SMOKE
+        float smoke = 0.0, smoke_y = 0.0, strands = 1.0;
+        float2 smoke_look = 1.0, smoke_since = 0.0;
+        if (low && r < params.smoke.x) {
+            smoke_y = standing(p);
+            float over = smoke_y - smoke_top(r);
+            if (over < 0.0) {
+                float2 at = float2(q.x, q.y * params.pose.w);
+                smoke_since = smoke_field.SampleLevel(clamp_linear, smoke_uv(at, smoke_y), 0.0).xy * params.smoke.w;
+                float filled = smoke_filled(at, smoke_y, smoke_since, smoke_look);
+                // Torn as finely as the funnel, by its noise, which adds no more than this.
+                if (filled > 0.034) {
+                    float4 n3 = t < 1100.0 ? fine_noise(atan2(at.y, at.x) + params.pose.y + smoke_y * 0.0054, r, smoke_y, 0.0, ds) : 0.4;
+                    smoke = smoke_density(filled - (n3.g - 0.3) * 0.22) * (0.74 + 0.55 * n3.r);
+                }
+            }
+            // Beside the funnel there is nothing else, and nothing in it that needs steps as short.
+            if (r > column) {
+                if (smoke <= 0.0) {
+                    t += max(over * 0.6, ds * 1.6);
+                    continue;
+                }
+                ds *= 1.5;
+            }
+        }
+#endif
         float dust, skin;
 #ifdef DJK_FAST
         float soft;
         float density = baked_storm(p, ds, t < 1100.0, dust, skin, soft);
 #else
         float density = storm(p, ds, t < 1100.0, dust, skin);
+#endif
+#ifdef DJK_SMOKE
+        density += smoke;
 #endif
         if (density > 0.008) {
 #ifdef DJK_FAST
@@ -181,6 +261,22 @@ Layer march_storm(float3 ro, float3 rd, float end, float jitter, float3 haze, Ke
             float soft = exp(-depth * SIGMA * SOFT_LIGHT);
             float hard = exp(-depth * SIGMA * HARD_LIGHT);
 #endif
+#ifdef DJK_SMOKE
+            if (smoke > 0.0) {
+                float share = smoke / density;
+                float2 unused;
+                float2 side = float2(to_sun.x, to_sun.z * params.pose.w), at = float2(q.x, q.y * params.pose.w);
+                float above = smoke_density(smoke_filled(at + side * 13.0, smoke_y + to_sun.y * 13.0, smoke_since, unused)) * 26.0
+                    + smoke_density(smoke_filled(at + side * 46.0, smoke_y + to_sun.y * 46.0, smoke_since, unused)) * 40.0;
+                soft = lerp(soft, exp(-above * SIGMA * SOFT_LIGHT), share);
+                hard = lerp(hard, exp(-above * SIGMA * HARD_LIGHT), share);
+                dust = lerp(dust, 1.0, share);
+                skin = lerp(skin, smoke_look.x, share);
+                strands = lerp(1.0, smoke_look.y, share);
+            }
+            // The column draws its earth up with it.
+            if (smoky) { dust = max(dust, 0.85 * params.smoke.z / (params.smoke.z + 0.3) * (1.0 - smoothstep(0.55, 1.7, p.y / params.smoke.y))); }
+#endif
             // Light this low does not reach far up under the cloud. It falls off over most of the column, so that the
             // column is as dark as the cloud where they meet; still less of it comes through the cloud's thin end.
             float out = smoothstep(0.1, 0.9, r / cloud_spread()) * smoothstep(380.0, 450.0, h);
@@ -196,6 +292,9 @@ Layer march_storm(float3 ro, float3 rd, float end, float jitter, float3 haze, Ke
             float3 cloud = float3(0.60, 0.615, 0.64) * lerp(0.60, 1.0, smoothstep(40.0, 380.0, h)) * params.tint.rgb;
             float3 skirt = lerp(float3(0.405, 0.282, 0.182), float3(0.66, 0.70, 0.74), params.tint.w);
             float3 albedo = lerp(cloud, skirt, dust);
+#ifdef DJK_SMOKE
+            albedo *= strands;
+#endif
             float3 S = albedo * (direct + ambient);
             // Toward its end the cloud takes on the shade of the deck it hangs under, and the column on its way up that of
             // the cloud: no ring where it opens into it.

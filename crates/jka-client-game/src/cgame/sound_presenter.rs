@@ -1313,6 +1313,11 @@ impl SoundPresenter {
         }
     }
 
+    /// Vehicles at the sea, as the renderer's wake simulation has them.
+    pub fn vehicle_water_sounds(&mut self, sounds: &[crate::vehicle_fx::WaterSound]) {
+        if self.backend.is_some() { self.water_sounds.report_vehicles(sounds); }
+    }
+
     fn water_at(&mut self, p: [f32; 3]) -> bool {
         use jka_movement::{TraceWorld, ENTITY_NONE};
         self.underwater_oceans.iter().any(|(lo, hi, z)| p[0]>=lo[0] && p[0]<=hi[0] && p[1]>=lo[1] && p[1]<=hi[1] && p[2]>=lo[2] && p[2]<=*z)

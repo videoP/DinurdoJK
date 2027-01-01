@@ -8,10 +8,12 @@
 //! the CPU. Until the trace is there, or
 //! while the world is not relit yet, the models keep the map's own light under the sky's gain.
 //!
+//! What the probes see of the lamps outlives a change of strength (`model_lamp_rays.rs`).
+//!
 //! A child of weather_light_sky.rs, not of lightmap_sun.rs: that file's text is part of every bake's cache key.
 use super::Probes;
 use super::super::{alpha_transmission, bake_worker_count, collect_sun_trace_casters, direct_bake_cache, Geometry, SunTraceCasters};
-use crate::renderer::lighting::{lightmap_local, sky_openness_cache};
+use crate::renderer::lighting::{cache_compat, lightmap_local, sky_openness_cache};
 use crate::renderer::{Arc, EntityAmbientLightingMode, Renderer, StaticAoBvh, Vec3};
 use crate::scene;
 use blue_water_gpu::water_grade::{Values, WaterGrade};
@@ -21,8 +23,12 @@ use std::sync::{atomic::{AtomicBool, Ordering}, mpsc};
 use std::time::Instant;
 use wgpu::util::DeviceExt;
 
+#[path = "model_lamp_rays.rs"]
+mod model_lamp_rays;
+
 const SKY_DISK: (&str, &str) = ("relighting", "modelsky");
-const LAMP_DISK: (&str, &str) = ("relighting", "modellamps");
+/// The lamps' light at one strength: no longer kept, only cleaned up.
+const OLD_LAMP_DISK: (&str, &str) = ("relighting", "modellamps");
 const DISK_VERSION: &[u8] = b"model-light-probes-v1";
 /// Sky rays per probe, over the whole sphere: every side weighs the same ones.
 const SKY_RAYS: usize = 96;
@@ -47,6 +53,9 @@ struct Traced {
     texels: Arc<Vec<[u16; 4]>>,
     /// `Lamps::key`, 0 without any.
     lamps: u64,
+    rays: Arc<model_lamp_rays::Records>,
+    /// How many of them are new.
+    traced_rays: usize,
 }
 
 struct Pending {
@@ -145,7 +154,8 @@ fn fill_sides<const N: usize>(values: &mut [[f32; N]], valid: &[bool], bounds: [
 }
 
 fn trace(
-    geometry: &Geometry, probes: &Probes, lamps: Option<&Lamps>, sky: Option<Arc<Vec<[f32; 6]>>>, cancel: &AtomicBool,
+    geometry: &Geometry, probes: &Probes, lamps: Option<&Lamps>,
+    previous: Option<(Arc<Vec<[f32; 6]>>, Arc<model_lamp_rays::Records>)>, cancel: &AtomicBool,
 ) -> Result<Traced, String> {
     let bounds = probes.bounds.map(|v| v as usize);
     let count = probes.positions.len();
@@ -183,8 +193,28 @@ fn trace(
         }
     };
     let split = |page: Vec<f32>| -> Vec<[f32; 6]> { page.chunks_exact(6).map(|side| std::array::from_fn(|i| side[i])).collect() };
+    let (sky, rays) = previous.unzip();
     let mut open = sky.or_else(|| read(SKY_DISK, 0, 6).map(|page| Arc::new(split(page))));
-    let mut lit = lamps.and_then(|lamps| read(LAMP_DISK, lamps.key, 18));
+    let valid: Vec<bool> = probes.positions.iter().map(Option::is_some).collect();
+    let origins: Vec<Option<Vec3>> = probes.positions.iter()
+        .map(|position| position.map(|position| Vec3::from_array(scene::render_position(position)))).collect();
+    let rays_file = lamps.and_then(|_| direct_bake_cache::model_lamps(geometry, inputs));
+    let mut rays = rays.filter(|rays| rays.made_with(inputs)).map(|rays| (*rays).clone())
+        .or_else(|| {
+            let cache = geometry.disk_cache.as_ref()?;
+            if let Some(folder) = sky_openness_cache::path(cache, OLD_LAMP_DISK, 0).parent() {
+                cache_compat::prune_versions(folder, OLD_LAMP_DISK.1, 0, cache_compat::named_key);
+            }
+            model_lamp_rays::Records::read(rays_file.as_ref()?, inputs)
+        })
+        .unwrap_or_else(|| model_lamp_rays::Records::new(inputs));
+    let mut lit = None;
+    if let Some(lamps) = lamps {
+        rays.make_room(lamps);
+        // Enough when every ray is known already.
+        lit = model_lamp_rays::light(lamps, &origins, &mut rays, None, cancel);
+        if cancel.load(Ordering::Relaxed) { return Err("cancelled".into()); }
+    }
     if open.is_none() || (lit.is_none() && lamps.is_some()) {
         let SunTraceCasters { triangles, filters, facing, patch_groups, sky, .. } = casters;
         let solid = (!triangles.is_empty())
@@ -201,7 +231,6 @@ fn trace(
             }));
             if blocked.is_some() { 0.0 } else { through }
         };
-        let valid: Vec<bool> = probes.positions.iter().map(Option::is_some).collect();
         if open.is_none() {
             let sky = (!sky.is_empty()).then(|| StaticAoBvh::build(Arc::new(sky))).transpose()?;
             let rays: Vec<Vec3> = (0..SKY_RAYS).map(|i| {
@@ -230,54 +259,25 @@ fn trace(
             open = Some(Arc::new(seen));
         }
         if let Some(lamps) = lamps.filter(|_| lit.is_none()) {
-            let reach: Vec<(Vec3, Vec3)> = lamps.lights.iter().zip(&lamps.shapes).map(|((_, light), shape)| if lamps.cutoff {
-                lightmap_local::gpu_fixture_bounds(light, shape.as_ref())
-            } else {
-                lightmap_local::fixture_bounds(light, shape.as_ref())
-            }).collect();
-            let mut sides: Vec<[f32; 18]> = probes.positions.par_iter().map_init(Vec::<(Vec3, f32)>::new, |rays, position| {
-                let mut sum = [0.0; 18];
-                let Some(position) = position else { return sum; };
-                if cancel.load(Ordering::Relaxed) { return sum; }
-                let origin = Vec3::from_array(scene::render_position(*position));
-                for (((_, light), shape), (low, high)) in lamps.lights.iter().zip(&lamps.shapes).zip(&reach) {
-                    if !(origin.cmpge(*low).all() && origin.cmple(*high).all()) { continue; }
-                    // The six sides ask for the same rays.
-                    rays.clear();
-                    let seen = std::cell::RefCell::new(&mut *rays);
-                    for (side, normal) in SIDES.into_iter().enumerate() {
-                        let whole = lightmap_local::fixture_unoccluded(light, shape.as_ref(), origin, normal);
-                        let weight = if lamps.cutoff { lightmap_local::gpu_cutoff_weight(light, whole) } else { 1.0 };
-                        if whole <= 0.0 || weight <= 0.0 { continue; }
-                        let (_, part) = lightmap_local::fixture_irradiance(light, shape.as_ref(), origin, normal, 0, |target| {
-                            let mut seen = seen.borrow_mut();
-                            if let Some((_, part)) = seen.iter().find(|(at, _)| *at == target) { return *part; }
-                            let delta = target - origin;
-                            let part = visibility(origin, delta.normalize_or_zero(), delta.length());
-                            seen.push((target, part));
-                            part
-                        });
-                        for c in 0..3 { sum[side * 3 + c] += part * weight * light.color[c]; }
-                    }
-                }
-                sum
-            }).collect();
-            if cancel.load(Ordering::Relaxed) { return Err("cancelled".into()); }
-            fill_sides(&mut sides, &valid, bounds);
-            write(LAMP_DISK, lamps.key, 18, sides.as_flattened());
-            lit = Some(sides.into_flattened());
+            lit = Some(model_lamp_rays::light(lamps, &origins, &mut rays, Some(&visibility), cancel).ok_or("cancelled")?);
+            if let Some(file) = rays_file.as_ref().filter(|_| lit.as_ref().is_some_and(|(_, traced)| *traced != 0)) { rays.write(file); }
         }
     }
+    let traced_rays = lit.as_ref().map_or(0, |(_, traced)| *traced);
+    let lit = lit.map(|(mut sides, _)| {
+        fill_sides(&mut sides, &valid, bounds);
+        sides
+    });
     let sky = open.ok_or("no sky trace")?;
     let half = crate::materials::f32_to_f16_bits;
     let mut texels = vec![[0u16; 4]; count * 6];
     for (cell, seen) in sky.iter().enumerate() {
         for side in 0..6 {
-            let lamp = |c: usize| lit.as_ref().map_or(0.0, |lit| lit[cell * 18 + side * 3 + c]);
+            let lamp = |c: usize| lit.as_ref().map_or(0.0, |lit| lit[cell][side * 3 + c]);
             texels[texel(bounds, cell, side)] = [half(lamp(0)), half(lamp(1)), half(lamp(2)), half(seen[side])];
         }
     }
-    Ok(Traced { sky, texels: Arc::new(texels), lamps: lamps.map_or(0, |lamps| lamps.key) })
+    Ok(Traced { sky, texels: Arc::new(texels), lamps: lamps.map_or(0, |lamps| lamps.key), rays: Arc::new(rays), traced_rays })
 }
 
 fn volume_pipeline(device: &wgpu::Device) -> wgpu::ComputePipeline {
@@ -302,10 +302,11 @@ impl Renderer {
                     else { world.static_sun.sky_ready() })
     }
 
-    /// Someone reads the light volume: models lit by it, rain or ground debris.
+    /// Someone reads the light volume: models lit by it, rain, ground debris or promoted lava and slime.
     fn light_volume_read(&self) -> bool {
         self.dynamic_model_renderer.entity_ambient_lighting == EntityAmbientLightingMode::BevyIrradianceVolume
             || (self.weather.rain.enabled && self.weather.rain.light_grid) || self.weather.ground_debris.active()
+            || self.ninja_lava.resident() || self.ninja_slime.resident()
     }
 
     /// The light volume for the models, the rain and the ground debris: the relit one or the map's own.
@@ -435,7 +436,7 @@ impl Renderer {
             lights: key.locals.clone(), shapes: key.local_shapes.clone(),
             cutoff: matches!(key.local_method, 2 | 3), key: wanted,
         });
-        let sky = light.traced.as_ref().map(|traced| Arc::clone(&traced.sky));
+        let previous = light.traced.as_ref().map(|traced| (Arc::clone(&traced.sky), Arc::clone(&traced.rays)));
         let device = light.pipeline.is_none().then(|| self.device.clone());
         let (tx, rx) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -448,12 +449,12 @@ impl Renderer {
                 .map_err(|error| error.to_string())
                 .and_then(|pool| pool.install(|| {
                     if let Some(open) = &open { probes.leave_solid(open); }
-                    trace(&geometry, &probes, lamps.as_ref(), sky, &worker_cancel)
+                    trace(&geometry, &probes, lamps.as_ref(), previous, &worker_cancel)
                 }))
                 .map(|traced| (traced, device.map(|device| volume_pipeline(&device))));
-            if result.is_ok() {
-                println!("[MODEL LIGHT] {} probes, {} lamps ready in {:.2}s ({workers} workers)", probes.positions.len(),
-                    lamps.as_ref().map_or(0, |lamps| lamps.lights.len()), started.elapsed().as_secs_f64());
+            if let Ok((traced, _)) = &result {
+                println!("[MODEL LIGHT] {} probes, {} lamps, {} new lamp rays, ready in {:.2}s ({workers} workers)", probes.positions.len(),
+                    lamps.as_ref().map_or(0, |lamps| lamps.lights.len()), traced.traced_rays, started.elapsed().as_secs_f64());
             }
             let _ = tx.send(result);
         });

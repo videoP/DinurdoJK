@@ -297,6 +297,7 @@ impl App {
         v.vignette = d.vignette;
         v.film_grain_strength = d.film_grain_strength;
         v.thermal_vision = d.thermal_vision;
+        v.stylize = d.stylize;
         v.crt_scope = d.crt_scope;
         v.crt_style = d.crt_style;
         v.crt_reference = d.crt_reference;

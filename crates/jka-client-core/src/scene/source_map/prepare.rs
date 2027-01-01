@@ -649,6 +649,7 @@ pub(in crate::scene) fn prepare_map_document_with_assets_options(
     let mark_surfaces = mark_surfaces_from_batches(&vertices, &batches);
     let world_effect_registrations = map_world_effect_registrations(&document.entities);
     Ok(PreparedMap {
+        deep_snow: Arc::default(),
         river_plans: Arc::default(),
         river_promotion_mode: 0,
         river_debug: Arc::default(),

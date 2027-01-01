@@ -82,6 +82,7 @@ impl App {
         let captured = captured
             && !self.renderer_restart_suspended
             && self.video_confirmation.is_none()
+            && self.native_dialog.view.is_none()
             && self.pending_video_confirmation.is_none()
             && !super::lifecycle::headless()
             && matches!(self.overlay, OverlayMode::None | OverlayMode::DevRadial | OverlayMode::EmoteRadial | OverlayMode::ForceRadial)

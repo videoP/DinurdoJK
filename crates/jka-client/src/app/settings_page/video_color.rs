@@ -131,11 +131,15 @@ impl App {
         rows.disable_last(hdr == 0);
         rows.slider(act(|app, value| if let Value::Number(n) = value { app.set_tone_mapping_strength(n) }),
             "Tone mapping",
-            "Highlight rolloff strength. SDR ACES or native HDR; 0% disables the effect, 100% keeps the original appearance.",
+            "Highlight rolloff strength, with the curve below or native HDR; 0% disables the effect.",
             "r_tonemap", v.tone_mapping, 0.0, 1.0, 0.01);
         rows.display_last(&percent(v.tone_mapping));
         rows.reset_by(&percent(d.tone_mapping), vreset(u::VIDEO_ROW_TONE_MAPPING));
         rows.disable_last(hdr == 0);
+        rows.cvar_choice("Tone curve",
+            "ACES keeps very bright colours pure. Unreal turns them toward yellow and white, as lava and fire look there.",
+            "r_tonemapCurve", &[("0", "ACES"), ("1", "Unreal")], &v.tone_curve.to_string());
+        rows.disable_last(v.tone_mapping <= 0.0);
         let exposure = self.auto_exposure_mode();
         rows.choice(act(|app, value| if let Value::Index(k) = value {
                 app.set_auto_exposure_mode(k.min(1) as u8);

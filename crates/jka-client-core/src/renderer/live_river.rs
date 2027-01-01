@@ -21,6 +21,9 @@ impl PromotionClaim {
         let area_mask = effective_area_mask(world, mode, area_mask);
         let visible = |batches: &[WorldBatch], owned: &[usize], indices: Option<&[usize]>| {
             owned.iter().any(|&index| {
+                if batches[index].is_inline_entity {
+                    return !super::hidden_inline_batch(&batches[index], &world.inline_models);
+                }
                 indices.is_none_or(|list| list.binary_search(&index).is_ok())
                     && batch_area_visible(&batches[index], area_mask)
             })
@@ -468,18 +471,20 @@ impl super::Renderer {
         if mode == 0 || plans.is_empty() {
             return;
         }
-        if let Err(error) = self.ensure_river_surface(None) {
-            eprintln!("[RIVER PROMOTION] resources unavailable: {error}");
-            return;
+        if plans.iter().any(|plan| plan.flow.is_none()) {
+            if let Err(error) = self.ensure_river_surface(None) {
+                eprintln!("[RIVER PROMOTION] resources unavailable: {error}");
+                return;
+            }
         }
         let Some(world) = self.world.as_ref() else {
             return;
         };
         let grid = world.entity_light_grid.as_ref();
-        let replace = mode == crate::scene::river_promotion::REPLACE;
+        let replace = crate::scene::river_promotion::replaces(mode);
         for plan in plans {
             let claim = if replace {
-                if !plan.replace || plan.world_ranges.is_empty() {
+                if !plan.replace || plan.world_ranges.is_empty() && plan.inline_ranges.is_empty() {
                     continue;
                 }
                 let owns = |batch: &WorldBatch| batch.river_owner == Some(plan.id);
@@ -530,6 +535,14 @@ impl super::Renderer {
             } else {
                 None
             };
+            if let Some(sheet) = &plan.flow {
+                // A preview of it would only lie in the map's own water.
+                if let Some(claim) = claim {
+                    self.river_promotion_claims.push(claim);
+                    self.source_rivers.install(&self.device, plan, sheet);
+                }
+                continue;
+            }
             match LiveRiver::spawn_promoted(
                 &self.device,
                 &self.queue,
@@ -558,6 +571,7 @@ impl super::Renderer {
         }
     }
 
+    /// `ready`: the simulated rivers can be drawn. The Source rivers know it of themselves.
     pub(in crate::renderer) fn refresh_river_ownership(
         &mut self,
         ready: bool,
@@ -568,12 +582,14 @@ impl super::Renderer {
         }
         let claims = &self.river_promotion_claims;
         let mut active = 0u8;
-        if let Some(world) = self.world.as_ref().filter(|_| ready) {
+        if let Some(world) = self.world.as_ref() {
             for (i, claim) in claims.iter().enumerate() {
-                if self
-                    .live_rivers
-                    .iter()
-                    .any(|r| r.id == claim.id && r.promoted_ready())
+                let able = if self.source_rivers.contains(claim.id) {
+                    self.source_rivers.drawable()
+                } else {
+                    ready && self.live_rivers.iter().any(|r| r.id == claim.id && r.promoted_ready())
+                };
+                if able
                     && claim.visible(world, self.pvs_mode, area_mask)
                 {
                     active |= 1 << i;
@@ -593,6 +609,7 @@ impl super::Renderer {
         for river in &mut self.live_rivers {
             river.promotion_active = is_active(river.id);
         }
+        self.source_rivers.set_active(is_active);
         if let Some(world) = self.world.as_mut() {
             for batch in world
                 .coarse_batches
@@ -618,6 +635,7 @@ impl super::Renderer {
             .filter(|claim| owned(&world.coarse_batches, &claim.coarse) || owned(&world.full_batches, &claim.full))
             .map(|claim| claim.id).collect();
         if lost.is_empty() { return; }
+        self.source_rivers.retain(|id| !lost.contains(&id));
         self.refresh_river_ownership(false, None);
         self.river_promotion_claims.retain(|claim| !lost.contains(&claim.id));
         self.live_rivers.retain(|river| !lost.contains(&river.id));
@@ -628,6 +646,7 @@ impl super::Renderer {
     }
 
     pub(in crate::renderer) fn clear_promoted_rivers(&mut self) {
+        self.source_rivers.clear();
         self.refresh_river_ownership(false, None);
         self.river_promotion_claims.clear();
         self.live_rivers
@@ -647,6 +666,7 @@ impl super::Renderer {
     }
 
     pub(in crate::renderer) fn clear_live_rivers(&mut self) {
+        self.source_rivers.clear();
         self.refresh_river_ownership(false, None);
         self.river_promotion_claims.clear();
         self.live_rivers.clear();
@@ -728,7 +748,7 @@ impl super::Renderer {
             if let Err(error) = water.encode_ocean(&self.device, encoder, clock as f32) {
                 eprintln!("[RIVER] FFT detail failed, water patches removed: {error}");
                 self.refresh_river_ownership(false, None);
-                self.river_promotion_claims.clear();
+                self.river_promotion_claims.retain(|claim| self.source_rivers.contains(claim.id));
                 let renderer = &*self;
                 let keep: Vec<bool> = renderer.live_rivers.iter().map(|r| !renderer.fluid_drawn_as_water(r.kind())).collect();
                 let mut keep = keep.into_iter();
@@ -773,7 +793,7 @@ impl super::Renderer {
                 view.right[3] = ninja_game_seconds.unwrap_or(clock) as f32;
             }
             view.up[3] = if self.waterline_wanted() { 2.0 } else { f32::from(self.tidewater_underwater_effects()) };
-            let (absorption, scattering) = crate::ocean::tidewater::medium(&self.ocean_settings);
+            let (absorption, scattering) = self.river_medium(camera.position);
             view.tidewater_absorption[..3].copy_from_slice(&absorption);
             view.tidewater_scattering[..3].copy_from_slice(&scattering);
             if self.river_surface.as_ref().is_some_and(RiverSurface::overlay_ready) {
@@ -811,7 +831,9 @@ impl super::Renderer {
             let grid = self.world.as_ref().and_then(|world| world.entity_light_grid.as_ref());
             let map_toward_sun = grid.and_then(|grid| grid.map_toward_sun());
             let slime_color = super::ninja_lava::slime_color();
+            let clarity = crate::river_runtime::source_hints().then(|| crate::ocean::tidewater::clarity(&self.ocean_settings));
             for river in &mut self.live_rivers {
+                river.set_source_hint(&self.queue, clarity);
                 if river.kind() == crate::river_runtime::FluidKind::Slime {
                     river.set_thick_medium_tint(&self.queue, slime_color);
                 }
@@ -884,7 +906,9 @@ impl super::Renderer {
             profiler.write_encoder_timestamp(encoder, super::GpuPass::RiverSolve, end);
         };
         self.live_rivers.retain_mut(|river| {
-            match river.encode_frame_with_ninja(device, encoder, frame_delta, clock, water, &mut solve_timestamp, ninja_source) {
+            // A settled map river that nobody can see rests, and runs on when it comes into view.
+            let delta = if river.promotion_resting() { 0.0 } else { frame_delta };
+            match river.encode_frame_with_ninja(device, encoder, delta, clock, water, &mut solve_timestamp, ninja_source) {
                 Ok(()) => true,
                 Err(error) => {
                     eprintln!("[RIVER] patch removed: {error}");

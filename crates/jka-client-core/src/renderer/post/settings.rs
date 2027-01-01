@@ -85,6 +85,7 @@ impl Renderer {
         self.hdr_enabled = effects.hdr || self.hdr_output.is_some();
         self.tone_mapping_strength = effects.tone_mapping.clamp(0.0, 1.0);
         self.tone_mapping_enabled = self.tone_mapping_strength > 0.0;
+        self.tone_mapping_unreal = effects.tone_curve == 1 && jka_ninja::INCLUDED;
         if let Some(output) = self.hdr_output.as_mut() {
             output.write_settings(&self.queue, effects.hdr_paper_white, effects.hdr_peak, self.tone_mapping_strength);
         }

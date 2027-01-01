@@ -22,6 +22,8 @@ pub mod wake_api;
 pub mod lake_api;
 pub mod lava_api;
 pub mod vortex_api;
+pub mod tornado_smoke_api;
+pub mod trail_smoke_api;
 pub mod slang_host;
 pub use blood_api::*;
 pub use flame_api::*;
@@ -35,6 +37,8 @@ pub use wake_api::*;
 pub use lake_api::*;
 pub use lava_api::*;
 pub use vortex_api::*;
+pub use tornado_smoke_api::*;
+pub use trail_smoke_api::*;
 
 #[cfg(djk_ninja_private)]
 #[path = "../../../../DinurdoJK-ninja/src/lib.rs"]

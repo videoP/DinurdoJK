@@ -3692,7 +3692,7 @@ impl EntityPresenter {
     fn is_noop_shader(&self, source: &str) -> bool {
         let effective = self.shader_remaps.effective_name(source);
         jka_assets::shader::find_shader(&self.shaders, &effective)
-            .is_some_and(md3_shader_is_color_depth_noop)
+            .is_some_and(|shader| md3_shader_has_no_passes(shader) || md3_shader_is_color_depth_noop(shader))
     }
 
     /// The `_n` and `_rmo` maps of an MD3 surface whose base is `image`, and its shader's PBR settings.
@@ -4763,6 +4763,13 @@ fn md3_two_sided_indices(source: &Arc<Vec<u32>>, two_sided: bool) -> Arc<Vec<u32
         indices.extend_from_slice(&[triangle[0], triangle[2], triangle[1]]);
     }
     Arc::new(indices)
+}
+
+/// TaystJK FinishShader gives a shader without stages (and without skyParms)
+/// zero passes and SS_FOG sort: it neither draws nor casts a model shadow.
+/// `surfaceparm nodraw` by itself is only honoured on BSP surfaces.
+fn md3_shader_has_no_passes(shader: &Shader) -> bool {
+    shader.stages.is_empty() && !shader.sky_parms
 }
 
 /// A no-op blend means `source * GL_ZERO + destination * GL_ONE`.

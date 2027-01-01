@@ -355,7 +355,7 @@ impl RegisteredSound {
         pcm[12_000] = 0.8;
         Arc::new(Self::from_mono(pcm, 48_000).expect("valid probe"))
     }
-    pub(crate) fn from_mono(samples: Vec<f32>, rate: u32) -> Option<Self> {
+    pub fn from_mono(samples: Vec<f32>, rate: u32) -> Option<Self> {
         if samples.is_empty() { return None; }
         Some(Self { samples: samples.into(), sample_rate: source::SampleRate::new(rate)?, legacy_asset: false, legacy_pcm: Default::default() })
     }
@@ -397,7 +397,7 @@ impl RegisteredSound {
         }))
     }
     /// Scale to the given absolute peak; silent input is returned unchanged.
-    pub(crate) fn normalized(self, peak: f32) -> Self {
+    pub fn normalized(self, peak: f32) -> Self {
         let max = self.samples.iter().fold(0.0f32, |max, sample| max.max(sample.abs()));
         if max <= 0.0 { return self; }
         let scale = peak / max;

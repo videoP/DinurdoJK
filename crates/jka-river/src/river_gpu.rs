@@ -199,6 +199,8 @@ pub struct Simulation {
     /// Native source/sink boxes, then up to MAX_DRAINS developer drains.
     boxes: wgpu::Buffer,
     base_boxes: u32,
+    /// Moving bodies and the state views they test, once something touched the water.
+    bodies: Option<(crate::river_tiles::BodyCollisions, [wgpu::TextureView; 2])>,
     #[cfg(any(test, feature = "test-support"))]
     trace: Option<(wgpu::Device, Vec<(Kernel, wgpu::Texture)>)>,
     bytes: u64,
@@ -769,6 +771,7 @@ impl Simulation {
             boundary_template,
             boxes,
             base_boxes,
+            bodies: None,
             #[cfg(any(test, feature = "test-support"))]
             trace: None,
             bytes: count * 100 + 128 + box_bytes,
@@ -892,6 +895,11 @@ impl Simulation {
         });
         encoder.copy_buffer_to_buffer(&upload, 0, &self.uniform, 0, 64);
         encoder.copy_buffer_to_buffer(&upload, 64, &self.boundary_uniform, 0, 48);
+        // Stage 5 PreSim: moving-body colliders before the sources (stage 6).
+        if let Some((bodies, views)) = &mut self.bodies {
+            let water = views.each_ref().map(wgpu::BindingResource::TextureView);
+            bodies.encode(device, encoder, 0, self.current, None, &self.geometry, water);
+        }
         self.encode_kernel(encoder, Kernel::SourceAndSink);
         if let Some(discharge)=self.discharge.as_ref().filter(|_| self.discharge_active) {
             discharge.encode(device,encoder,self.current,frame.hydraulic_duration());
@@ -928,6 +936,18 @@ impl Simulation {
     /// per-cell exchange (cm/s). Only this explicit flag activates the extension.
     pub fn enable_promoted_boundaries(&mut self) {
         self.boundary_template.flags[2] |= 2;
+    }
+
+    /// Moving bodies that push the water from the next solver frame on, in
+    /// grid-local cm. They stay until the next call.
+    pub fn set_bodies(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, bodies: &[crate::river_tiles::CollisionBody], velocity_scale: f32) {
+        if self.bodies.is_none() {
+            if bodies.is_empty() { return; }
+            let views = self.state.each_ref().map(|state| state.create_view(&wgpu::TextureViewDescriptor::default()));
+            self.bodies = Some((crate::river_tiles::BodyCollisions::new(device, self.parameters.dx, true), views));
+        }
+        let (collisions, _) = self.bodies.as_mut().expect("created above");
+        collisions.set(queue, bodies, velocity_scale, self.parameters.dx, [0; 4], self.dimensions);
     }
 
     /// Strength of a promoted domain's sources and drains, from the next solver frame.

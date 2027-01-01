@@ -779,7 +779,8 @@ impl App {
         self.rc_hit_table_restart_pending()
             || requested.patch_subdivisions_bits != prepared.patch_subdivisions_bits
             || requested.patch_stitching != prepared.patch_stitching
-            || requested.river_promotion != prepared.river_promotion
+            || (requested.river_promotion, requested.river_source) != (prepared.river_promotion, prepared.river_source)
+            || requested.deep_snow != prepared.deep_snow
             || requested.picmip != prepared.picmip
             || requested.gen_normal_maps != prepared.gen_normal_maps
             || requested.hmm != prepared.hmm
@@ -1021,8 +1022,16 @@ impl App {
                     ),
                 );
             }
-            if requested.river_promotion != prepared.river_promotion {
-                add("cvar:r_riverpromotion", "River promotion", format!("{} -> {}", prepared.river_promotion, requested.river_promotion));
+            if (requested.river_promotion, requested.river_source) != (prepared.river_promotion, prepared.river_source) {
+                let label = |options: &scene::MapPrepareOptions| {
+                    let detection = ["", " (conservative)", " (aggressive)", " (preview)"][usize::from(options.river_promotion.min(3))];
+                    let (rivers, _) = scene::river_promotion::cvars(options.river_promotion, options.river_source);
+                    format!("{}{detection}", ["Vanilla", "Source", "Fluid Ninja"][usize::from(rivers)])
+                };
+                add("cvar:r_rivers", "Rivers", format!("{} -> {}", label(&prepared), label(&requested)));
+            }
+            if requested.deep_snow != prepared.deep_snow {
+                add("cvar:r_deepsnow", "Deep snow", "Rebuild world geometry".to_owned());
             }
             if requested.shitter_world != prepared.shitter_world {
                 add("cvar:r_collisionworld", "Collision world", "Rebuild world geometry".to_owned());
@@ -1202,8 +1211,15 @@ impl App {
 
         if let Some(prepared) = self.loaded_map_prepare_options() {
             let requested = self.active_map_prepare_options();
-            if requested.river_promotion != prepared.river_promotion {
-                let _ = self.set_console_cvar("r_riverPromotion", &prepared.river_promotion.to_string());
+            if (requested.river_promotion, requested.river_source) != (prepared.river_promotion, prepared.river_source) {
+                let (rivers, detection) = scene::river_promotion::cvars(prepared.river_promotion, prepared.river_source);
+                let _ = self.set_console_cvar("r_rivers", &rivers.to_string());
+                if let Some(detection) = detection {
+                    let _ = self.set_console_cvar("r_riverDetection", &detection.to_string());
+                }
+            }
+            if requested.deep_snow != prepared.deep_snow {
+                scene::deep_snow::set_enabled(prepared.deep_snow);
             }
             if requested.patch_subdivisions_bits != prepared.patch_subdivisions_bits {
                 self.video.patch_subdivisions = f32::from_bits(prepared.patch_subdivisions_bits);

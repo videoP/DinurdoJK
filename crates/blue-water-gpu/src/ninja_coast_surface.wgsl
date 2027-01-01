@@ -96,7 +96,7 @@ fn ninja_cm(p: vec3<f32>) -> vec3<f32> {
     return vec3<f32>(p.x * 100.0, -p.z * 100.0, p.y * 100.0 + ninja_host.config.y);
 }
 // Undisplaced grid point (native metres xz) to its surface offset. `spacing` is
-// the clipmap's; the vendor vertex entry passes it.
+// the mesh's; ninja_host.wgsl's vertex entry passes it.
 fn ninja_displacement(grid: vec2<f32>, spacing: f32) -> vec3<f32> {
     let uv = ninja_uv(grid);
     // Everything below is scaled by the sim share: past the fade / window it adds

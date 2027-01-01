@@ -41,7 +41,7 @@ pub struct Cube {
     /// Layers 0..5 are the stationary dome; layers 5..10 store C.rgb and T.a.
     pub(super) faces:[wgpu::TextureView;5],
     pub(super) cloud_faces:[wgpu::TextureView;5],
-    /// Reconstructed from the frozen request on both generation and disk hit.
+    /// Reconstructed from the frozen request.
     pub(super) wind_origin:[f64;2],
     pub(super) cloud_height:f32,
     pub(super) down_texture:wgpu::Texture,
@@ -159,11 +159,6 @@ impl Capture {
         clear_background(encoder,&p.cube.down,state,f64::from(f32::from_bits(p.cube.key.pre_exposure_bits)))
     }
     pub fn next_camera(&self)->Option<(u32,FaceCamera)>{let p=self.pending.as_ref()?;let face=*VISIBLE_FACES.get(p.next as usize)?;Some((face,FaceCamera::new(face,p.cube.key.size,p.eye).ok()?))}
-    /// Install only a validated completed disk capture for the current desired key.
-    pub fn install_cached(&mut self, cube:Cube, desired:&CaptureKey)->bool {
-        if &cube.key!=desired{return false;}
-        self.pending=None;self.active=Some(cube);true
-    }
     pub fn progress(&self)->Option<(u32,u32)>{self.pending.as_ref().map(|p|(p.next,5))}
     /// One face per call: caller has already encoded its cloud/view/haze work and
     /// frozen the matching lighting state. We submit the encoder together with the

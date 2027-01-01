@@ -1,11 +1,10 @@
 //! The Fluid Ninja ocean (`ninja_ocean::Surface`) on the map's promoted pools: one material over the
-//! whole sea, on a camera-centred clipmap pruned to each pool's footprint and the camera's PVS.
-use super::{ninja_ocean, ninja_vortex, OceanGpu, OceanMasks, OceanPvsTileMask, OceanSlotMask, OCEAN_MAX_SURFACES,
+//! whole sea, on the shared CDLOD mesh, kept to each pool's footprint and the camera's PVS.
+use super::{ninja_ocean, ninja_vortex, OceanGpu, OceanPvsTileMask, OceanSlotMask, OCEAN_MAX_SURFACES,
     OCEAN_UNITS_PER_METER};
 use super::native_surface::{surface_camera, water_copy_top_row};
 use blue_water_gpu::{
-    clipmap::{PruneSegmentCache, PruneSource, SurfaceClipmap},
-    geometry::{Clipmap, OceanVertex},
+    cdlod::{self, Cdlod, CdlodConfig, NodeBuffer, PatchBuffers},
     ninja_surface::{SurfaceBindings, SurfaceLayouts, SurfaceParams},
     reflection_tiles::ReflectionTiles,
     scene_copy::SceneCopy,
@@ -15,27 +14,29 @@ use bytemuck::Zeroable;
 
 const SURFACE_JOB: &str = "ninja-ocean-surface";
 const VORTEX_JOB: &str = "ninja-vortex";
-/// Coast draws its WPO (a 100 m window of 19.5 cm cells) on the clipmap: 128 x 9 gives 0.25 m cells
-/// within 16 m, 0.5 m to 32 m and 1 m to 64 m. Ocean2's broad waves need no more than 64 x 6.
-const COAST_MESH: (u32, usize) = (128, 9);
-const OCEAN2_MESH: (u32, usize) = (64, 6);
+/// Bound (m) on how far the sim moves the sea off its plane.
+const SIM_LIFT_M: f32 = 8.1;
+/// Patches (`Cdlod`) a pool can draw at once.
+const MAX_NODES: usize = 1024;
+/// Rings past the quadtree: to the horizon, or only past the largest map.
+const HORIZON_RINGS: usize = 3;
+const FINITE_RINGS: usize = 1;
+
+/// Coast draws its WPO (a 100 m window of 19.5 cm cells) on 0.25 m cells within 16 m, 0.5 m to 32 m
+/// and 1 m to 64 m. Ocean2's broad waves need no more than 4 m within 128 m.
+fn mesh(coast: bool) -> CdlodConfig {
+    let (grid_size, leaf_size, levels) = if coast { (32, 8.0, 10) } else { (16, 64.0, 7) };
+    let lift = f64::from(SIM_LIFT_M);
+    CdlodConfig { grid_size, leaf_size, levels, range_factor: 2.0, min_y: -lift, max_y: lift, pad_xz: lift,
+        max_instances: MAX_NODES, ..Default::default() }
+}
+
 /// Coast swash runs past the authored water brushes (often a staircase under the sand): cells within
 /// this many map units of the footprint stay in the mesh, and `ninja_coast_contains`
 /// (ninja_coast_surface.wgsl) admits fragments there by the captured bed's run-up band.
 const COAST_ADMISSION_MARGIN: f32 = 400.0;
 const REFLECTION_STEPS: u32 = 16;
 const REFLECTION_REACH_M: f32 = 400.0;
-/// Bound (m) on how far the sim moves the sea off its plane.
-const SIM_LIFT_M: f32 = 8.1;
-/// Pruning reads frames snapped to this (m) and pads every test by it, so one prune stays valid over a
-/// ~16 m move instead of being rebuilt each time the finest lattice snaps.
-const PRUNE_QUANTUM_M: f32 = 16.0;
-/// Clipmap ring stride where nothing displaces the sea.
-const FLAT_RING_STEP: u8 = 16;
-/// The same where the ring meets the far plane. The vertex stage draws a vertex past it along its line of
-/// sight just inside it, so its triangle no longer lies on the plane: the smaller the triangle, the less
-/// its pattern and depth shift.
-const FAR_RING_STEP: u8 = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) struct Config {
@@ -57,152 +58,9 @@ impl Config {
     }
 }
 
-/// Changes only when the snapped lattice, the levels drawn or the visible-water tiles change.
-#[derive(Clone, PartialEq, Eq)]
-struct PruneKey {
-    centres: [[u32; 2]; 10],
-    first: usize,
-    outer: usize,
-    steps: [u8; 10],
-    horizon: bool,
-    sky_extension: bool,
-    /// `SkyExtension::open`: no cell is dry.
-    open: bool,
-    pvs: Option<OceanPvsTileMask>,
-    /// The `OceanMasks` allocation the footprint came from.
-    masks: usize,
-    /// Nothing displaces the pool and all of it is nearer than the far plane: `SurfaceClipmap::flat_mesh`.
-    flat: bool,
-}
-
-/// Everything one pool's prune reads, owned so it can run off the render thread.
-struct PruneJob {
-    source: PruneSource,
-    surface: super::OceanSurface,
-    masks: std::sync::Arc<OceanMasks>,
-    index: usize,
-    extension: Option<super::sky_extend::SkyExtension>,
-    frames: [[f32; 4]; 10],
-    margin: f32,
-    context: u64,
-    key: PruneKey,
-}
-
-struct PruneResult {
-    indices: Vec<u32>,
-    cache: PruneSegmentCache,
-    key: PruneKey,
-}
-
-impl PruneJob {
-    fn run(self, mut cache: PruneSegmentCache) -> PruneResult {
-        let Self { source, surface, masks, index, extension, frames, margin, context, key } = self;
-        let (indices, _) = source.prune(&mut cache, context, key.first, key.outer, &key.steps, key.horizon,
-            &frames, PRUNE_QUANTUM_M, |lo, hi| super::promoted_ocean_cell_may_contain(
-                surface, &masks, Some(index), key.pvs.as_ref(), extension.as_ref(),
-                lo.map(|v| v * OCEAN_UNITS_PER_METER - margin), hi.map(|v| v * OCEAN_UNITS_PER_METER + margin)));
-        PruneResult { indices, cache, key }
-    }
-}
-
-/// A pool's drawn indices, over the clipmap's vertices or (flat pools) its own.
-struct Mesh {
-    indices: wgpu::Buffer,
-    index_capacity: usize,
-    count: u32,
-    vertices: Option<wgpu::Buffer>,
-    key: Option<PruneKey>,
-    /// Per-level prune memo; `None` while a worker owns it.
-    cache: Option<PruneSegmentCache>,
-    /// Background prune. The current indices keep drawing until it lands.
-    job: Option<std::sync::mpsc::Receiver<PruneResult>>,
-}
-
-impl Mesh {
-    fn index_buffer(device: &wgpu::Device, capacity: usize) -> wgpu::Buffer {
-        device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Ninja ocean pruned pool indices"),
-            size: (capacity * std::mem::size_of::<u32>()) as u64,
-            usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        })
-    }
-
-    fn new(device: &wgpu::Device, capacity: usize) -> Self {
-        Self { indices: Self::index_buffer(device, capacity), index_capacity: capacity, count: 0, vertices: None,
-            key: None, cache: Some(PruneSegmentCache::default()), job: None }
-    }
-
-    fn write(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, indices: &[u32], key: PruneKey) {
-        if indices.len() > self.index_capacity {
-            self.index_capacity = indices.len().next_power_of_two();
-            self.indices = Self::index_buffer(device, self.index_capacity);
-        }
-        if !indices.is_empty() { queue.write_buffer(&self.indices, 0, bytemuck::cast_slice(indices)); }
-        self.count = indices.len() as u32;
-        self.key = Some(key);
-    }
-
-    fn apply(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, result: PruneResult) {
-        self.write(device, queue, &result.indices, result.key);
-        self.vertices = None;
-        self.cache = Some(result.cache);
-    }
-
-    fn apply_flat(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, vertices: &[OceanVertex], indices: &[u32],
-        key: PruneKey) {
-        self.write(device, queue, indices, key);
-        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Ninja ocean flat pool vertices"),
-            size: (vertices.len().max(1) * std::mem::size_of::<OceanVertex>()) as u64,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        if !vertices.is_empty() { queue.write_buffer(&buffer, 0, bytemuck::cast_slice(vertices)); }
-        self.vertices = Some(buffer);
-    }
-
-    /// Bring the mesh to `key`; `prune` builds the job for it. The first prune runs here, as there is
-    /// nothing to keep drawing; later ones run on a worker while the padded old indices draw.
-    fn update(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, key: &PruneKey,
-        flat: impl FnOnce() -> (Vec<OceanVertex>, Vec<u32>), prune: impl FnOnce() -> PruneJob) {
-        use std::sync::mpsc::TryRecvError;
-        match self.job.as_ref().map(|job| job.try_recv()) {
-            None | Some(Err(TryRecvError::Empty)) => {}
-            Some(Ok(result)) => {
-                self.job = None;
-                if key.flat { self.cache = Some(result.cache); } else { self.apply(device, queue, result); }
-            }
-            Some(Err(TryRecvError::Disconnected)) => {
-                self.job = None;
-                self.cache = Some(PruneSegmentCache::default());
-            }
-        }
-        if self.key.as_ref() == Some(key) { return; }
-        if key.flat {
-            let (vertices, indices) = flat();
-            self.apply_flat(device, queue, &vertices, &indices, key.clone());
-            return;
-        }
-        if self.job.is_some() { return; }
-        let (job, cache) = (prune(), self.cache.take().unwrap_or_default());
-        match crate::asset_jobs::pool().filter(|_| self.key.is_some()) {
-            // A full queue drops the job; its closed channel retries next frame with a fresh cache.
-            Some(pool) => {
-                let (sender, receiver) = std::sync::mpsc::channel();
-                pool.submit_task(crate::asset_jobs::AssetPriority::High, move || {
-                    let _ = sender.send(job.run(cache));
-                });
-                self.job = Some(receiver);
-            }
-            None => self.apply(device, queue, job.run(cache)),
-        }
-    }
-}
-
 struct Slot {
     bindings: SurfaceBindings,
-    mesh: Mesh,
+    mesh: NodeBuffer,
     ready: bool,
     /// Drawn to the horizon, also where the pool's own footprint is out of view.
     horizon: bool,
@@ -213,7 +71,7 @@ struct Slot {
 
 impl Slot {
     fn drawn(&self, admitted: OceanSlotMask, index: usize) -> bool {
-        self.ready && !self.absorbed && self.mesh.count > 0 && (admitted >> index & 1 != 0 || self.horizon)
+        self.ready && !self.absorbed && self.mesh.count() > 0 && (admitted >> index & 1 != 0 || self.horizon)
     }
 }
 
@@ -237,7 +95,8 @@ pub(super) struct Frame<'a> {
 pub(super) struct NinjaSurface {
     config: Config,
     layouts: SurfaceLayouts,
-    clipmap: SurfaceClipmap,
+    lod: Cdlod,
+    patch: PatchBuffers,
     pub(super) scene: SceneCopy,
     /// First screen row the scene copy must cover (0: all), `water_copy_top_row`.
     copy_top: u32,
@@ -259,11 +118,12 @@ impl NinjaSurface {
         let layouts = SurfaceLayouts::new(device);
         let ninja = ninja_ocean::Surface::new(config.coast, device, queue, &layouts, format, samples,
             REFLECTION_STEPS, config.ssr)?;
-        let (segments, levels) = if config.coast { COAST_MESH } else { OCEAN2_MESH };
+        let lod = Cdlod::new(mesh(config.coast));
+        let patch = PatchBuffers::new(device, "Ninja ocean patch", &lod);
         let scene = SceneCopy::new(device, width, height, samples);
         let tiles = config.ssr.then(|| ReflectionTiles::new(device, &scene.depth, (width, height)));
         Ok(Self {
-            config, layouts, clipmap: SurfaceClipmap::new(device, segments, levels), scene, copy_top: 0, tiles,
+            config, layouts, lod, patch, scene, copy_top: 0, tiles,
             sky_view: None, ninja, vortex_pipeline: None, vortex: Default::default(), vortex_wanted: false,
             slots: std::array::from_fn(|_| None),
         })
@@ -352,7 +212,6 @@ impl NinjaSurface {
         };
         // The reflection tiles' floor: the first drawn pool's camera and plane, and the lowest sea.
         let mut tile_floor: Option<([[f32; 4]; 4], f32, f32)> = None;
-        let map = self.clipmap.clipmap();
         for promoted in &ocean.promoted_surfaces {
             let index = promoted.descriptor.index;
             if index >= OCEAN_MAX_SURFACES { continue; }
@@ -371,19 +230,10 @@ impl NinjaSurface {
             let standoff = if extension.is_some() { (eye.y - source.plane_height).abs() } else {
                 super::promoted_footprint_distance(eye.to_array(), source, &ocean.masks, index)
             } / OCEAN_UNITS_PER_METER;
-            let radius = if extension.is_some() {
-                // The coverage radius is measured from the pool's own snapped centre.
-                let snapped = ocean.promoted_centres[index].unwrap_or(centre_units);
-                ocean.promoted_far_radii[index].unwrap_or(camera.far_distance())
-                    + (snapped[0] - centre_units[0]).hypot(snapped[1] - centre_units[1])
-            } else {
-                (0..2).flat_map(|axis| [source.minimum[axis] - centre_units[axis], source.maximum[axis] - centre_units[axis]])
-                    .map(f32::abs).fold(0.0, f32::max)
-            } / OCEAN_UNITS_PER_METER;
             let new_slot = self.slots[index].is_none();
             let slot = self.slots[index].get_or_insert_with(|| Slot {
                 bindings: SurfaceBindings::new(device, &self.layouts),
-                mesh: Mesh::new(device, self.clipmap.prune_source().capacity()),
+                mesh: NodeBuffer::new(device, "Ninja ocean nodes", MAX_NODES),
                 ready: false, horizon: false, absorbed: false,
             });
             if sky_changed || new_slot || grade_changed {
@@ -436,7 +286,7 @@ impl NinjaSurface {
 
             let view = surface_camera(camera, source.plane_height, width, height, frame.jitter, ocean.elapsed, frame.dt, frame.index);
             slot.bindings.write_camera(queue, &view);
-            let mut params = SurfaceParams::new(&self.clipmap, centre, f64::from(standoff));
+            let mut params = SurfaceParams::new(&self.lod);
             if let Some((color_depth, fog)) = frame.fog {
                 params.fog_color = color_depth;
                 params.fog_color[3] /= OCEAN_UNITS_PER_METER;
@@ -456,55 +306,39 @@ impl NinjaSurface {
             slot.horizon = extension.is_some() && ocean.sky_extend.infinite;
             slot.absorbed = frame.camera_water_surface > crate::renderer::NO_WATER_SURFACE && trough - eye.y > absorbed;
 
-            // The mesh. Outside the sim's window nothing moves the Coast sea, so its rings coarsen there.
-            let first = map.detail(f64::from(standoff)).first;
-            let frames: [[f32; 4]; 10] = params.frames.map(|frame| {
-                if frame[2] * 2.0 >= PRUNE_QUANTUM_M { return frame; }
-                let snap = |v: f32| (v / PRUNE_QUANTUM_M).round() * PRUNE_QUANTUM_M;
-                [snap(frame[0]), snap(frame[1]), frame[2], frame[3]]
-            });
-            let still = !self.ninja.sim_displaces(index);
-            let reach = if still { Some(0.0) } else { self.config.coast.then_some(f64::from(super::ninja_coast::EXTENT_M)) };
-            let far = camera.far_distance();
-            let corner = |axis: usize, at: f32| (source.minimum[axis] - at).abs().max((source.maximum[axis] - at).abs());
-            let farthest = glam::Vec3::new(corner(0, eye.x), eye.y - source.plane_height, corner(1, eye.z)).length()
-                + PRUNE_QUANTUM_M * OCEAN_UNITS_PER_METER * 2.0;
-            let key = PruneKey {
-                centres: frames.map(|frame| [frame[0].to_bits(), frame[1].to_bits()]),
-                first,
-                // Snapping displaces the outer frame by up to one cell.
-                outer: self.clipmap.outer_level_for_radius(f64::from(radius) * 1.05 + 1.0).max(first),
-                steps: ring_steps(map, reach, f64::from(far / OCEAN_UNITS_PER_METER)),
-                horizon: slot.horizon,
-                sky_extension: extension.is_some(),
-                open: extension.is_some_and(|sky| sky.open),
-                pvs: if extension.is_none() { frame.pvs[index] } else { None },
-                masks: std::sync::Arc::as_ptr(&ocean.masks) as usize,
-                flat: still && extension.is_none() && farthest < far * 0.99,
-            };
-            let margin = self.config.admission_margin();
-            slot.mesh.update(device, queue, &key,
-                || {
-                    let bounds = [source.minimum[0], source.minimum[1], source.maximum[0], source.maximum[1]]
-                        .map(|v| v / OCEAN_UNITS_PER_METER);
-                    self.clipmap.flat_mesh(&frames, bounds, PRUNE_QUANTUM_M + margin / OCEAN_UNITS_PER_METER)
-                },
-                || {
-                    // Only levels whose snapped frame moved are pruned again; the cell test is keyed by
-                    // everything else it reads.
-                    use std::hash::{Hash, Hasher};
-                    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-                    (index, key.pvs, key.sky_extension, key.masks).hash(&mut hasher);
-                    format!("{source:?}{extension:?}").hash(&mut hasher);
-                    PruneJob { source: self.clipmap.prune_source().clone(), surface: source, masks: ocean.masks.clone(),
-                        index, extension, frames, margin, context: hasher.finish(), key: key.clone() }
-                });
-
             let [x, y, z, _] = view.position_time;
             self.ninja.prepare(device, queue, encoder, index, centre.map(|v| v as f32), source.plane_height, [x, y, z],
                 ocean.elapsed, &ocean.masks);
+
+            // The mesh. Outside the sim's window nothing moves the sea, so its patches are drawn flat there; those
+            // the far plane cuts stay whole, as the vertex stage holds the depth past it.
+            let displaced = self.ninja.displaced(index);
+            let margin = self.config.admission_margin();
+            let bounds = [source.minimum[0] - margin, source.minimum[1] - margin, source.maximum[0] + margin,
+                source.maximum[1] + margin].map(|v| v / OCEAN_UNITS_PER_METER);
+            let position = glam::Vec3::new(x, y, z).as_dvec3();
+            let far = f64::from(camera.far_distance() / OCEAN_UNITS_PER_METER);
+            if displaced.is_none() && extension.is_none() && cdlod::farthest(position, bounds.map(f64::from)) < far * 0.99 {
+                slot.mesh.write_rect(queue, bounds);
+            } else {
+                let mut planes = cdlod::frustum_planes(view.view_projection);
+                let far_plane = planes[4];
+                if slot.horizon { planes[4] = cdlod::EVERYTHING; }
+                let pvs = if extension.is_none() { frame.pvs[index] } else { None };
+                let admit = |rect: [f64; 4]| {
+                    let [x0, z0, x1, z1] = rect.map(|v| v as f32 * OCEAN_UNITS_PER_METER);
+                    super::promoted_ocean_cell_may_contain(source, &ocean.masks, Some(index), pvs.as_ref(), extension.as_ref(),
+                        [x0 - margin, z0 - margin], [x1 + margin, z1 + margin])
+                };
+                let hooks = cdlod::Hooks { admit: Some(&admit), ..Default::default() };
+                self.lod.update(position, planes, hooks);
+                self.lod.add_horizon_rings(if slot.horizon { HORIZON_RINGS } else { FINITE_RINGS }, hooks);
+                let moves = |rect: [f64; 4]| displaced.is_some_and(|w| rect[0] < w[2] && rect[2] > w[0] && rect[1] < w[3] && rect[3] > w[1]);
+                let full = self.lod.partition(|rect| moves(rect) || cdlod::crosses(far_plane, rect));
+                slot.mesh.write(queue, &self.lod, full);
+            }
             if let (true, Some(Ok(pipeline))) = (vortex_items[0][2] > 0.0, self.vortex_pipeline.as_ref()) {
-                self.vortex.prepare_pool(device, queue, pipeline, index, &vortex_items, map.cell(first) as f32);
+                self.vortex.prepare_pool(device, queue, pipeline, index, &vortex_items, self.lod.spacing_at(f64::from(standoff)) as f32);
                 vortex_drawn = true;
             }
             slot.ready = self.ninja.group(index).is_some();
@@ -530,13 +364,13 @@ impl NinjaSurface {
     /// Pools that draw in place of their authored water.
     pub(super) fn owners(&self) -> OceanSlotMask {
         self.slots.iter().enumerate()
-            .filter(|(_, slot)| slot.as_ref().is_some_and(|slot| slot.ready && slot.mesh.count != 0))
+            .filter(|(_, slot)| slot.as_ref().is_some_and(|slot| slot.ready))
             .fold(0, |mask, (index, _)| mask | 1 << index)
     }
 
     pub(super) fn triangles(&self, index: usize) -> Option<u64> {
         let slot = self.slots.get(index)?.as_ref().filter(|slot| slot.ready)?;
-        Some(u64::from(slot.mesh.count) / 3)
+        Some(slot.mesh.triangles(&self.patch))
     }
 
     pub(super) fn capture_scene(&self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder,
@@ -585,12 +419,6 @@ impl NinjaSurface {
         pass.set_bind_group(3, group, &[]);
     }
 
-    fn draw_mesh<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, slot: &'a Slot) {
-        pass.set_vertex_buffer(0, slot.mesh.vertices.as_ref().unwrap_or(self.clipmap.vertices()).slice(..));
-        pass.set_index_buffer(slot.mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
-        pass.draw_indexed(0..slot.mesh.count, 0, 0..1);
-    }
-
     fn drawn_slots(&self, admitted: OceanSlotMask) -> impl Iterator<Item = (usize, &Slot, &wgpu::BindGroup)> {
         self.slots.iter().enumerate().filter_map(move |(index, slot)| {
             Some((index, slot.as_ref().filter(|slot| slot.drawn(admitted, index))?, self.ninja.group(index)?))
@@ -602,7 +430,7 @@ impl NinjaSurface {
         pass.set_pipeline(pipeline);
         for (_, slot, group) in self.drawn_slots(admitted) {
             Self::bind(pass, slot, group);
-            self.draw_mesh(pass, slot);
+            slot.mesh.draw(pass, &self.patch);
         }
     }
 
@@ -612,11 +440,11 @@ impl NinjaSurface {
         for (index, slot, group) in self.drawn_slots(admitted) {
             if admitted >> index & 1 == 0 {
                 horizon_only += 1;
-                horizon_triangles += u64::from(slot.mesh.count) / 3;
+                horizon_triangles += slot.mesh.triangles(&self.patch);
             }
             pass.set_pipeline(self.ninja.pipeline());
             Self::bind(pass, slot, group);
-            self.draw_mesh(pass, slot);
+            slot.mesh.draw(pass, &self.patch);
             // Whirlpool funnels in this pool's cut.
             if let Some(Ok(pipeline)) = self.vortex_pipeline.as_ref() {
                 self.vortex.draw(pass, pipeline, group, index);
@@ -631,17 +459,6 @@ impl NinjaSurface {
         }
         (drawn, horizon_only, horizon_triangles)
     }
-}
-
-/// Clipmap ring strides: full, but `FLAT_RING_STEP` for rings that begin past `reach` metres from the
-/// centre, where nothing displaces them, and at most `FAR_RING_STEP` where a ring meets the far plane
-/// `far` metres off. Seams keep every vertex, so the coarser rings stay watertight.
-fn ring_steps(map: Clipmap, reach: Option<f64>, far: f64) -> [u8; 10] {
-    std::array::from_fn(|level| {
-        let flat = reach.is_some_and(|reach| level < map.levels && map.half(level) * 0.5 >= reach);
-        // The ring's corners reach half x sqrt 2.
-        if !flat { 1 } else if map.half(level) * 1.5 > far { FAR_RING_STEP } else { FLAT_RING_STEP }
-    })
 }
 
 impl OceanGpu {
@@ -708,21 +525,5 @@ impl OceanGpu {
         let Some(mut ninja) = self.ninja.take() else { return; };
         ninja.prepare(self, device, queue, encoder, frame, load, vortex_load);
         self.ninja = Some(ninja);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn rings_coarsen_only_past_the_sim_window() {
-        let map = Clipmap::new(COAST_MESH.0, COAST_MESH.1);
-        let steps = ring_steps(map, Some(100.0), 866.0);
-        for level in 0..map.levels {
-            assert_eq!(steps[level] == 1, map.half(level) * 0.5 < 100.0);
-            assert_eq!(steps[level] == FAR_RING_STEP, map.half(level) * 1.5 > 866.0);
-        }
-        assert_eq!(ring_steps(map, None, 866.0), [1; 10]);
     }
 }

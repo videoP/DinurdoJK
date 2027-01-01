@@ -101,7 +101,7 @@ impl ShaderPromotionState {
         Self {
             directives,
             ocean_prepared,
-            river_prepared: map.river_promotion_mode == scene::river_promotion::REPLACE
+            river_prepared: scene::river_promotion::replaces(map.river_promotion_mode)
                 && !map.river_plans.is_empty()
                 && map.sub_bsp_boundary.is_none(),
             applied: None,

@@ -96,6 +96,12 @@ impl Fishing{
     pub(super) fn rebuild_draws(&mut self,cam:Camera,first_person:bool,frame:&RodFrame){
         let motion=&frame.motion;
         let Some(meshes)=self.mesh.take() else { self.draws=Arc::default(); return; };let eye=cam.position/U;let mut draws=Vec::with_capacity(3);
+        // Both hands are busy: the rod is put down.
+        if self.state==State::Grabbing {
+            self.draw_held(&meshes,cam,&mut draws);
+            self.draws=Arc::new(draws);self.mesh=Some(meshes);
+            return;
+        }
         meshes.draw_rod(self.rod,frame,first_person,&mut draws);
         if self.rod.casts_line() && matches!(self.state,State::Windup|State::Flick) {
             meshes.draw_aerial(self.rod,self.tackle,&self.aerial,eye,frame.tip,motion.bobber,&mut draws);

@@ -46,7 +46,10 @@ impl BodyDebug {
         } else if extent < 384.0 || body.area < 8192.0 {
             "too small for a river".to_owned()
         } else if body.elongation < 2.0 {
-            format!("broad water, not a channel (shape {:.1}, a river needs 3.5)", body.elongation)
+            format!(
+                "broad water without a fast steady flow (shape {:.1}, painted speed {:.0}, a river needs 3.5 or {:.0})",
+                body.elongation, body.speed, super::FAST_FLOW
+            )
         } else {
             format!(
                 "not enough river evidence (shape {:.1}, painted speed {:.0}, drop {:.0}, {} water effects)",

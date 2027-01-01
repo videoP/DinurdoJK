@@ -5,7 +5,7 @@ use super::{Atmosphere,Medium,cloud_runtime::CloudGpu,cloud_schedule::{MapUpdate
 fn completion(queue:&wgpu::Queue)->Arc<AtomicBool>{let flag=Arc::new(AtomicBool::new(false));let copy=flag.clone();queue.on_submitted_work_done(move||copy.store(true,Ordering::Release));flag}
 pub struct Prepared {pub(super) atmo:Atmosphere,pub(super) cloud:CloudGpu,pub(super) night:NightAssets,pub(super) bake:SkyBake,pub(super) capture:Capture,pub(super) haze:HazeGpu,pub(super) flight:Option<Arc<AtomicBool>>}
 impl Prepared {
-    /// Call on pipeline worker, on cache miss only. Reuse after finish/abandon.
+    /// Call on pipeline worker, once. Reuse after finish/abandon.
     pub fn new(device:&wgpu::Device,queue:&wgpu::Queue)->Result<Self,String>{
         let atmo=Atmosphere::new(device)?;
         let cloud=CloudGpu::new(device,queue,8,8)?;
@@ -38,9 +38,9 @@ pub fn take_prepared(manager:&mut crate::pipeline_jobs::PipelineJobManager,key:c
 /// grading, asset and shader identities). Do not hash just the hour.
 #[derive(Clone)]
 pub struct Request {pub key:CaptureKey,pub state:FrameState,pub look:std::sync::Arc<super::display_state::FrozenLook>,pub medium:Medium,pub view:FrozenView,pub view_size:[u32;2],pub band_push:f64,pub haze:HazeState,pub cloud_shadow:CloudShadowState,pub haze_subsamples:u32,
-    /// 16-slot settle cycles: SETTLE_CYCLES, or fewer for a motion capture (never cached).
+    /// 16-slot settle cycles: SETTLE_CYCLES, or fewer for a motion capture.
     pub settle_cycles:u32,
-    /// False for transient motion: no disk lookup or save; same visual quality.
+    /// The settings' own capture, at its full settle; false for motion and placed clouds.
     pub cached:bool}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]pub enum Advance{Waiting,Submitted,Complete}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]pub enum Progress{Atmosphere,Maps(u32,u32),SkyBake,Settle(u32,u32,u32),HazeAndDome(u32,u32,u32,u32),GpuCompletion,Complete}

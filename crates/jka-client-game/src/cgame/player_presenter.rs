@@ -50,6 +50,7 @@ pub mod state;
 pub mod submission;
 pub mod surface_materials;
 pub mod vehicles;
+mod vehicle_fx;
 pub mod view;
 #[cfg(test)]
 use assets::loading::{material_layers, resolved_stage, stage_uv_xform};
@@ -430,6 +431,7 @@ pub struct PlayerPresenter {
     monster_holds: HashMap<u16, Option<[f32; 3]>>,
     /// Persistent TaystJK CG_PlayerAnimation state for animal/vehicle NPCs.
     vehicle_animations: HashMap<u16, vehicles::VehicleAnimationRuntime>,
+    vehicle_fx: vehicle_fx::VehicleFx,
     assets: AssetSearchPath,
     pbr: bool,
     shaders: Arc<BTreeMap<String, Shader>>,

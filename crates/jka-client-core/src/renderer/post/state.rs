@@ -253,7 +253,7 @@ impl Renderer {
         self.weather.fog.legacy_global_fog_active()
             && (self.scene_depth_fog.failed()
                 || (self.ocean_in_world() && !matches!(self.ocean_settings.backend, 3 | 4))
-                || !self.live_rivers.is_empty()
+                || !self.live_rivers.is_empty() || !self.source_rivers.is_empty()
                 || crate::renderer::depth_format() != wgpu::TextureFormat::Depth32Float
                 || self.world.as_ref().is_some_and(|world| !world.global_fog_covers_depth))
     }
@@ -413,8 +413,10 @@ impl Renderer {
             color: PostColorSettings {
                 gamma: self.output_gamma(),
                 // The floating-point scene format and display tone mapping are
-                // independent: 0 off, 0..1 SDR ACES, 3 HDR output.
-                tone_mapping: if self.hdr_output.is_some() { 3.0 } else {
+                // independent: 0 off, 0..1 SDR ACES, -1..0 SDR Unreal film curve, 3 HDR output.
+                tone_mapping: if self.hdr_output.is_some() { 3.0 } else if self.tone_mapping_unreal {
+                    -self.tone_mapping_strength
+                } else {
                     self.tone_mapping_strength
                 },
                 bloom: if self.glow_mode.enabled() { 1.0 } else { 0.0 },

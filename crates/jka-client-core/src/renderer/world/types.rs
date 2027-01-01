@@ -1046,6 +1046,10 @@ pub(in crate::renderer) struct WorldGpu {
     /// snow contact. The source list retains the original (coarse) BSP snow
     /// triangles so the rest of the map never becomes a high-density mesh.
     pub(in crate::renderer) snow_shell: SnowShellGpu,
+    /// The raised snow's triangles, for the grid that stands for them near the player.
+    pub(in crate::renderer) deep_snow_ground: Arc<crate::renderer::deep_snow::MapGround>,
+    /// Ground that only has deep snow while it snows: its vertices with and without.
+    pub(in crate::renderer) deep_snow_weather: Vec<crate::renderer::deep_snow::WeatherVertices>,
     /// r_lavaPromotion source sheets (empty on maps without lava).
     pub(in crate::renderer) lava_faces: Arc<[crate::renderer::ninja_lava::LavaFace]>,
     /// Open-air mask over `lava_faces` (empty on maps without lava).

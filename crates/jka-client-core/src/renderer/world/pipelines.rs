@@ -694,6 +694,13 @@ pub(in crate::renderer) fn material_uniform(
     if source.seabed && !(source.thermal_lava || source.acid_slime || source.water || source.water_overlay) {
         out.header[3] |= crate::material_flags::MATERIAL_FLAG_SEABED;
     }
+    if source.deep_snow {
+        out.header[3] |= crate::material_flags::MATERIAL_FLAG_DEEP_SNOW;
+        // The falling snow fills its tracks; no second layer lies on it.
+        if u32::from(source.surface_material) == crate::renderer::MATERIAL_SNOW {
+            out.header[3] |= crate::material_flags::MATERIAL_FLAG_NO_WEATHER_GROUND;
+        }
+    }
     // Stage-level glow/additive emission is resolved by the authored thermal
     // capture at individual texels, not in the opaque depth prepass. Only an
     // explicit q3map_surfacelight has whole-surface heat (level 3).

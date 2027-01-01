@@ -15,6 +15,8 @@ pub struct WeatherOcclusionBuildResult {
     pub shelter: Vec<[f32; 4]>,
     /// Same grid: two lowest drawn undersides (see field.rs `build_sky_cover`).
     pub sky_cover: Vec<[f32; 2]>,
+    /// Mip 1 of it: how much sky the water sees past them (`field/sky_share.rs`).
+    pub sky_share: Vec<[u8; 2]>,
     /// Same grid, two layers: air under the cover (`field::build_air_gaps`).
     pub air_gaps: Vec<[u16; 4]>,
     pub brush_count: usize, pub triangle_count: usize, pub topography_triangle_count: usize, pub build_ms: f64,
@@ -67,10 +69,14 @@ pub fn build_weather_occlusion_cpu(source: &WeatherOcclusionSource) -> Option<We
     let brush_count = source.brushes.len();
     let triangle_count = source.triangles.len();
     let topography_triangle_count = source.topography_triangles.len();
-    let (layers, snow_ground, air_gaps, sky_cover) = thread::scope(|scope| {
+    let (layers, snow_ground, air_gaps, (sky_cover, sky_share)) = thread::scope(|scope| {
         let ground = scope.spawn(|| super::field::build_snow_ground(source));
         let gaps = scope.spawn(|| super::field::build_air_gaps(source));
-        let cover = scope.spawn(|| super::field::build_sky_cover(source));
+        let cover = scope.spawn(|| {
+            let cover = super::field::build_sky_cover(source);
+            let share = super::field::build_sky_share(source, &cover);
+            (cover, share)
+        });
         let layers = super::field::build_surface_layers(source);
         (
             layers,
@@ -93,6 +99,7 @@ pub fn build_weather_occlusion_cpu(source: &WeatherOcclusionSource) -> Option<We
         rain_surface,
         shelter,
         sky_cover,
+        sky_share,
         air_gaps,
         brush_count,
         triangle_count,

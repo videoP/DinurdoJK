@@ -149,7 +149,7 @@ fn trace_key(sizes: &[[u32; 2]]) -> Key {
         sizes: sizes.to_vec(), bake_sun: false, aa: 0, normals: 2, terminator: false, debug_layers: 0,
         sky: 2, sky_method: 0, sky_sizes: sizes.to_vec(), sky_transport: true,
         local_sources: 0, local_strengths: [0; 4], local_estimate: (0, 0), local_method: 0, lamp_shape_hash: 0,
-        local_sizes: Vec::new(), local_total_sizes: Vec::new(), locals: Vec::new(), local_shapes: Vec::new(),
+        local_sizes: Vec::new(), local_total_sizes: Vec::new(), locals: Vec::new(), local_trace: Vec::new(), local_shapes: Vec::new(),
     }
 }
 

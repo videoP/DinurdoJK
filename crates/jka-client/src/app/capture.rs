@@ -186,6 +186,8 @@ impl App {
         let mut hud = self.ui_snapshot();
         hud.mode = crate::ui::OverlayMode::None;
         hud.demo_browser = None;
+        hud.dialog = None;
+        hud.footer_tip = None;
         hud.shader_remap = None;
         hud.asset_mapping = None;
         hud.hud = snapshot.hud;

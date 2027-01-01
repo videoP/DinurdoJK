@@ -1,10 +1,10 @@
 //! Render-loop ownership of the cached Ponlai transaction. Only a host with
 //! real frozen map shadow inputs may submit work. SDR uses the original cached global grade.
-use std::{path::PathBuf,sync::Arc};
+use std::sync::Arc;
 use super::motion::{MotionClock,Refresh,CAPTURE_SECONDS};
 use super::display_state::FrozenLook;
 use crate::pipeline_jobs::{hash_config,PipelineJobKey,PipelineJobManager};
-use super::{bsp_display::{Display,Target},cache_owner::{Action,Owner},capture::{CaptureKey,Cube},generation::{self,Advance,Generation,Prepared,Progress,Request},haze_gpu::SunMaps};
+use super::{bsp_display::{Display,Target},cache_owner::Owner,capture::{CaptureKey,Cube},generation::{self,Advance,Generation,Prepared,Progress,Request},haze_gpu::SunMaps};
 
 /// The texture must be an immutable depth-array snapshot, not a view into a
 /// mutable live CSM atlas. The digest identifies its actual content and map.
@@ -28,9 +28,9 @@ fn refresh_from(now:f64)->Refresh{let mut r=Refresh::default();r.start(now);r.pu
 struct Wanted {request:Request,sun:FrozenSun,animated:bool}
 struct Build {generation:Generation,sun:FrozenSun}
 
-/// Drift aloft (m) up to which a settled capture, whose disk cache entry holds the clouds' starting
+/// Drift aloft (m) up to which a settled capture, which holds the clouds' starting
 /// place, is slid to where the clouds are now. Farther, they start over from that place.
-const CACHED_DRIFT:f64=500.;
+const RESTART_DRIFT:f64=500.;
 /// Degrees the sun turns before a live sky's clouds are captured again, and before that is hurried.
 const LIVE_TURN:f64=0.25;
 const LIVE_FAST:f64=1.;
@@ -60,7 +60,7 @@ pub struct Host {
     failed:bool,
 }
 impl Host {
-    pub fn new(root:PathBuf)->Self{Self{owner:Owner::new(root),wanted:None,pending:None,prepared:None,build:None,native_job:None,display_job:None,display_failure:None,cube:None,displayed:None,displayed_look:None,motion:MotionClock::default(),start:([0.;2],0.),refresh:Refresh::default(),motion_budget:32768,motion_seconds:8.,cadence:MotionClock::default(),live:false,wind_seconds:8.,unseen:false,failed:false}}
+    pub fn new()->Self{Self{owner:Owner::default(),wanted:None,pending:None,prepared:None,build:None,native_job:None,display_job:None,display_failure:None,cube:None,displayed:None,displayed_look:None,motion:MotionClock::default(),start:([0.;2],0.),refresh:Refresh::default(),motion_budget:32768,motion_seconds:8.,cadence:MotionClock::default(),live:false,wind_seconds:8.,unseen:false,failed:false}}
     /// No sky was ever shown, and none will be for these settings.
     pub fn failed(&self)->bool{self.displayed.is_none()&&(self.failed||self.display_failure.is_some())}
     pub fn set_unseen(&mut self,unseen:bool){
@@ -70,7 +70,7 @@ impl Host {
     pub fn desire(&mut self,mut request:Request,sun:FrozenSun)->Result<(),String>{
         if !sun.ready || sun.size.contains(&0) || !sun.coordinate.is_finite() || !sun.to_previous.is_finite() || !(0. ..=1.).contains(&sun.weight){return Err("Ponlai requires valid frozen map shadow inputs".into());}
         let [x,z]=super::sky_track::FrameState::cloud_wind_offset(self.drift().0);
-        let far=request.look.has_clouds&&x.hypot(z)>CACHED_DRIFT;
+        let far=request.look.has_clouds&&x.hypot(z)>RESTART_DRIFT;
         // After a live sky the clouds go on from where it drew them.
         if far&&self.live{self.place_clouds(&mut request)?;}
         request.settle_cycles=super::cloud_schedule::SETTLE_CYCLES;
@@ -82,13 +82,13 @@ impl Host {
             if let Some(w)=self.wanted.as_mut(){w.request.look=request.look;}
             return Ok(());
         }
-        // Placed by the drift, a capture could never be found on disk again: going back to an earlier
-        // weather would generate it anew each time. A cube still resident keeps its own start.
+        // Placed by the drift, a capture would never have the same key twice, and the map light
+        // made from it would be new each time. A cube still resident keeps its own start.
         if request.cached{
             if let Some((cube,_))=self.cube.as_ref().filter(|(cube,_)|cube.key==request.key){self.start.0=cube.wind_origin;}
             else if far{self.start=(self.motion.displacement,self.motion.seconds);}
         }
-        if request.cached{self.owner.desire(Some(request.key.clone()));}else{self.owner.desire_uncached(request.key.clone());}
+        self.owner.desire(Some(request.key.clone()));
         self.failed=false;
         self.wanted=Some(Wanted{request,sun,animated:false});Ok(())
     }
@@ -131,7 +131,7 @@ impl Host {
         if request.key==w.request.key{return Ok(());}
         self.motion_seconds=self.wind_seconds;
         self.refresh.start(self.cadence.seconds);
-        self.owner.desire_uncached(request.key.clone());
+        self.owner.desire(Some(request.key.clone()));
         self.wanted=Some(Wanted{request,sun:w.sun.clone(),animated:true});
         Ok(())
     }
@@ -153,7 +153,7 @@ impl Host {
         super::request_identity::seal(&mut request,&sun)?;
         self.motion_seconds=seconds;
         self.refresh.start(self.cadence.seconds);
-        self.owner.desire_uncached(request.key.clone());
+        self.owner.desire(Some(request.key.clone()));
         self.wanted=Some(Wanted{request,sun,animated:true});Ok(())
     }
     /// A newer shadow cut is pending; keep the displayed cube but reject obsolete work.
@@ -167,7 +167,7 @@ impl Host {
     }
     fn receive_cube(&mut self,mut cube:Cube){
         if let Some(w)=self.wanted.as_ref(){if w.request.key==cube.key{
-            // These are frozen request fields, also available on disk-cache hits.
+            // These are frozen request fields.
             // The display slides the whole layer on one shell, as Blue Water's does, so the shell must
             // stand where the seen clouds do or each crossfade pulls them back into place. From below that
             // is the layer's underside: in Fair captures (4000..9200 m) 80% of the opacity stood within
@@ -183,8 +183,8 @@ impl Host {
     pub fn sun_maps(sun:&FrozenSun)->SunMaps<'_>{sun.borrow()}
     /// The wanted capture is generated and shown: nothing pending, the display's cube is its.
     pub fn settled(&self,display:&Display)->bool{!self.busy()&&self.wanted.as_ref().is_some_and(|w|display.key()==Some(&w.request.key))}
-    /// A capture is being prepared or generated (disk lookup included).
-    pub fn busy(&self)->bool{self.build.is_some()||self.pending.is_some()||self.owner.lookup_pending()}
+    /// A capture is being prepared or generated.
+    pub fn busy(&self)->bool{self.build.is_some()||self.pending.is_some()||self.owner.waiting()}
     pub fn progress(&self)->Option<Progress>{self.build.as_ref().map(|b|b.generation.progress())}
     /// Stage-local submitted work, not an invented percentage of elapsed time.
     pub fn hud_progress(&self)->Option<(&'static str,u32,u32)>{
@@ -198,7 +198,6 @@ impl Host {
             Progress::GpuCompletion=>Some(("Waiting for GPU completion",0,0)),
             Progress::Complete=>None,
         };}
-        if self.owner.lookup_pending(){return Some(("Checking disk cache",0,0));}
         if self.pending.is_some(){return Some(("Preparing native pipelines",0,0));}
         if self.display_job.is_some(){return Some(("Preparing display pipeline",0,0));}
         None
@@ -224,11 +223,10 @@ impl Host {
         self.reconcile(jobs);
         // Drive completion even when the engine has no diagnostic poll enabled.
         // No poll is added to steady-state cached sky rendering.
-        if self.build.is_some()||self.pending.is_some()||self.owner.io_pending(){let _=device.poll(wgpu::PollType::Poll);}
-        match self.owner.poll(device,queue){
-            Ok(Action::Install(cube))=>{eprintln!("[PONLAI] disk cache hit");self.receive_cube(cube);self.pending=None;if let Some(key)=self.native_job.take(){jobs.cancel_slot(key.family,key.slot);}},
-            Ok(Action::Generate(key))=>{if !self.wanted.as_ref().is_some_and(|w|w.animated){eprintln!("[PONLAI] preparing native capture");}if self.wanted.as_ref().is_some_and(|w|w.request.key==key){self.pending=Some(key);}},
-            Ok(Action::Idle)=>{},Err(e)=>eprintln!("[PONLAI] cache poll: {e}"),
+        if self.build.is_some()||self.pending.is_some(){let _=device.poll(wgpu::PollType::Poll);}
+        if let Some(key)=self.owner.poll(){
+            if !self.wanted.as_ref().is_some_and(|w|w.animated){eprintln!("[PONLAI] preparing native capture");}
+            if self.wanted.as_ref().is_some_and(|w|w.request.key==key){self.pending=Some(key);}
         }
         if self.pending.is_some() && self.build.is_none(){
             if let Some(w)=self.wanted.as_ref(){
@@ -246,7 +244,7 @@ impl Host {
         if let Some(b)=self.build.as_mut().filter(|_|!held){
             let result=b.generation.advance(device,queue,&b.sun.borrow());
             match result{
-                Ok(Advance::Complete)=>{let b=self.build.take().unwrap();let key=b.generation.key().clone();match b.generation.finish(){Ok((p,cube))=>{self.prepared=Some(p);if let Some(cube)=self.owner.generated(device,queue,cube){self.receive_cube(cube);}},Err(e)=>self.fail(&key,e)}},
+                Ok(Advance::Complete)=>{let b=self.build.take().unwrap();let key=b.generation.key().clone();match b.generation.finish(){Ok((p,cube))=>{self.prepared=Some(p);if let Some(cube)=self.owner.generated(cube){self.receive_cube(cube);}},Err(e)=>self.fail(&key,e)}},
                 Ok(_)=>{},Err(e)=>{let b=self.build.take().unwrap();let key=b.generation.key().clone();self.prepared=Some(b.generation.abandon());self.fail(&key,e);}
             }
         }

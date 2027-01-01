@@ -1397,12 +1397,32 @@ app_cvars! {
         ]
     }
 
+    APP_R_TONEMAPCURVE {
+        runtime: CvarDef::new("r_tonemapCurve", "1", "0|1", "Curve of r_tonemap. 0: the short ACES fit, each colour channel by itself, so a very bright pure colour stays that colour. 1: the Unreal film curve, where very bright colours turn toward yellow and white (needs the private Ninja provider, else 0). HDR output keeps its own curve.", CvarType::Int { min: 0, max: 1 }, CvarFlags::ARCHIVE, LatchScope::None,
+            |app| CvarValue::Int(i32::from(app.video.tone_curve)),
+            |app, value| {
+                if let CvarValue::Int(v) = value { app.video.tone_curve = v.clamp(0, 1) as u8; }
+                app.sync_post_effects();
+                app.mark_config_dirty();
+                app.publish_ui();
+                Ok(())
+            }),
+        config: CvarBinding {
+            load_video: Some(|settings, _name, value, _context| {
+                if let Ok(v) = value.parse::<u8>() { settings.tone_curve = v.min(1); }
+            }),
+            archive: Some((56026, |state| state.video.tone_curve.to_string())),
+            ..CvarBinding::NONE
+        },
+        implementations: []
+    }
+
     APP_R_TONEMAP {
         runtime: CvarDef::new(
                 "r_tonemap",
                 "",
                 "custom",
-                "Tone mapping strength 0..1 (0 disabled, 1 original ACES/rolloff).",
+                "Tone mapping strength 0..1 (0 disabled, 1 full). r_tonemapCurve picks the curve.",
                 CvarType::String,
                 CvarFlags::ARCHIVE,
                 LatchScope::None,

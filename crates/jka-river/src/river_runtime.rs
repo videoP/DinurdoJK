@@ -7,9 +7,9 @@ use crate::river_capture::{BspCapture, DepthCaptures};
 mod river_solve;
 #[path = "river_wet_probe.rs"]
 mod river_wet_probe;
-use river_solve::SolveConvergence;
+use river_solve::{Event, Field, Goal, Probe};
 use river_wet_probe::WetSpotProbe;
-use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 // A 1-pixel GPU test of the *solved*, displaced water column feeds the
@@ -573,10 +573,16 @@ pub fn sim_rate_substeps(native: u32) -> u32 {
 // 1 lifts the source by 5% of its depth and lowers the drains by 10%.
 pub const PROMOTION_FLOW_MAX: f32 = 10.0;
 static PROMOTION_FLOW: AtomicU32 = AtomicU32::new(0x4080_0000); // 4.0
+// r_riverSourceHints (live): promoted rivers take the hue of the map shader they replace.
+static SOURCE_HINTS: AtomicBool = AtomicBool::new(true);
+pub fn source_hints() -> bool { SOURCE_HINTS.load(Ordering::Relaxed) }
+pub fn set_source_hints(on: bool) { SOURCE_HINTS.store(on, Ordering::Relaxed); }
 pub fn promotion_flow() -> f32 { f32::from_bits(PROMOTION_FLOW.load(Ordering::Relaxed)) }
 pub fn set_promotion_flow(flow: f32) { PROMOTION_FLOW.store(flow.clamp(0.0, PROMOTION_FLOW_MAX).to_bits(), Ordering::Relaxed); }
 /// The native 0.001 is g n^2 for metres, applied to speeds in cm/s: 100 times the
 /// drag. Placed rivers keep it (Unreal's look); a nearly flat map stream would stand still.
+/// A flat promoted river reaches `r_riverPromotionFlow` over this time.
+const PROMOTION_BUILD_UP_SECONDS: f32 = 30.0;
 const PROMOTED_HYDRAULICS: Hydraulics = Hydraulics { friction: 0.00001, ..Hydraulics::WATER };
 
 impl LocalSource {
@@ -649,6 +655,8 @@ pub struct LiveRiver {
     pub id: crate::river_authoring::Id,
     /// Replacement candidates stay hidden until the renderer admits their draw.
     promotion_replaces: bool,
+    /// Seconds into the build-up of a promoted river that started at rest; `None` = full flow.
+    promotion_start: Option<f32>,
     pub promotion_active: bool,
     /// r_riverDebug: (menu deformation toggle, presented actors) last frame.
     pub body_source: (bool, usize),
@@ -661,6 +669,10 @@ pub struct LiveRiver {
     pub authored: wgpu::Buffer,
     foam_minimum_depth: std::cell::Cell<f32>,
     thick_tint: std::cell::Cell<Option<[f32; 3]>>,
+    /// The authored water this river replaces.
+    source_water: Option<jka_render_core::source_water::SourceWater>,
+    /// The clarity at which `source_water` is in the material (`r_riverSourceHints`).
+    source_hinted: std::cell::Cell<Option<f32>>,
     pub source: LocalSource,
     /// Native actor origin (XY centre, minimum Z), centimetres.
     pub origin_cm: [f64; 3],
@@ -704,12 +716,29 @@ pub struct LiveRiver {
     debug: DebugStats,
     /// Accelerator releases to 1x after steady hydraulic flow.
     settled: bool,
-    convergence: Option<SolveConvergence>,
+    /// Steady-flow detection: first solved, then at rest.
+    probe: Probe,
+    /// The flow settled: the solver is stopped until something disturbs the
+    /// water. Waves, foam and everything else drawn on it go on.
+    at_rest: bool,
+    /// Speed of the solver's clock, 0 (stopped) to 1.
+    pace: f32,
+    /// Bodies that touch the water.
+    wading: Vec<crate::river_tiles::CollisionBody>,
+    /// Source strength of a promoted river in the last frame.
+    flow: f32,
     /// Debug-only readback of GPU water and reconstructed bed near source.
     wet_spot_probe: Option<WetSpotProbe>,
 }
 
 impl LiveRiver {
+    /// The flow itself changed: the solver runs until it is steady again.
+    fn disturb(&mut self) {
+        self.at_rest = false;
+        let goal = if self.settled || matches!(self.solver, Solver::Sparse(_)) { Goal::Rest } else { self.probe.goal() };
+        self.probe.restart(self.simulated_seconds, goal);
+    }
+
     pub fn promoted_ready(&self) -> bool {
         self.settled
             && self.body_group().is_some()
@@ -717,10 +746,15 @@ impl LiveRiver {
             && self.eye_state.is_some()
     }
 
+    /// A promoted river that could draw but whose water is out of sight.
+    pub fn promotion_resting(&self) -> bool {
+        self.promotion_replaces && !self.promotion_active && self.promoted_ready()
+    }
+
     /// Steps until a promoted river replaces the map's own water; `None` once its flow is steady.
     pub fn promotion_progress(&self) -> Option<(u32, u32)> {
         if !self.promotion_replaces || self.settled { return None; }
-        self.convergence.as_ref().map(SolveConvergence::progress)
+        Some(self.probe.progress())
     }
 
     pub fn draw_enabled(&self) -> bool {
@@ -801,6 +835,7 @@ impl LiveRiver {
             Solver::Dense(simulation) => simulation.set_drains(queue, &local),
             Solver::Sparse(sparse) => sparse.simulation.set_drains(queue, &local),
         }
+        self.disturb();
     }
 
     /// `riverdump` console diagnostics: a synchronous readback of the sparse
@@ -822,6 +857,30 @@ impl LiveRiver {
 enum Solver {
     Dense(Simulation),
     Sparse(Box<SparseRiver>),
+}
+
+impl Solver {
+    fn field(&self) -> Field<'_> {
+        match self {
+            Self::Dense(simulation) => Field::Dense(simulation),
+            Self::Sparse(sparse) => Field::Pool(&sparse.simulation),
+        }
+    }
+}
+
+/// A settled river slows down to a stop and picks up again when touched: water
+/// that stops or starts in one frame is seen.
+const SLOW_DOWN_SECONDS: f32 = 3.0;
+const PICK_UP_SECONDS: f32 = 0.5;
+/// Smaller moves of a body do not disturb the water (cm, cm/s).
+const STILL_MOVE_CM: f32 = 2.5;
+const STILL_SPEED_CM_S: f32 = 10.0;
+
+fn same_bodies(a: &[crate::river_tiles::CollisionBody], b: &[crate::river_tiles::CollisionBody]) -> bool {
+    let near = |a: [f32; 3], b: [f32; 3], limit: f32| a.iter().zip(&b).all(|(a, b)| (a - b).abs() <= limit);
+    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| {
+        near(a.centre, b.centre, STILL_MOVE_CM) && near(a.extent, b.extent, STILL_MOVE_CM) && near(a.velocity, b.velocity, STILL_SPEED_CM_S)
+    })
 }
 
 /// Sparse solver plus the camera window the dense presentation chain reads.
@@ -1223,7 +1282,7 @@ impl LiveRiver {
                     source.water_level, cfs);
             }
         }
-        let convergence = (source.rate != 1.0).then(|| SolveConvergence::new(device, &simulation));
+        let probe = Probe::new(device, Field::Dense(&simulation), if source.rate != 1.0 { Goal::Solved } else { Goal::Rest });
         let mesh = crate::river_grid_mesh::encode(
             device,
             &mut encoder,
@@ -1258,6 +1317,7 @@ impl LiveRiver {
         Ok(Self {
             id: 0,
             promotion_replaces: false,
+            promotion_start: None,
             promotion_active: false,
             body_source: (false, 0),
             body_debug: (0, None),
@@ -1266,6 +1326,8 @@ impl LiveRiver {
             authored,
             foam_minimum_depth: std::cell::Cell::new(60.0),
             thick_tint: std::cell::Cell::new(None),
+            source_water: None,
+            source_hinted: std::cell::Cell::new(None),
             source,
             origin_cm: domain.origin,
             grid,
@@ -1292,7 +1354,11 @@ impl LiveRiver {
             spray_group: None,
             debug: DebugStats::new(),
             settled: false,
-            convergence,
+            probe,
+            at_rest: false,
+            pace: 1.0,
+            wading: Vec::new(),
+            flow: 0.0,
             wet_spot_probe: None,
         })
     }
@@ -1347,7 +1413,7 @@ impl LiveRiver {
         };
         let controls = Controls {
             speed: 1.0,
-            hydraulics: PROMOTED_HYDRAULICS,
+            hydraulics: if plan.steep { Hydraulics::WATER } else { PROMOTED_HYDRAULICS },
             ..Controls::default()
         };
         let frame = Frame::new(grid, controls, 1.0 / 60.0)?;
@@ -1385,8 +1451,10 @@ impl LiveRiver {
                 // flow with the painted heading, bounded by the gravity wave speed.
                 let v = c.velocity.map(|v| v * cm);
                 let speed = v[0].hypot(v[1]);
-                let scale = if speed > 1e-5 {
-                    (0.5 * (p.gravity * depth).sqrt())
+                // Deep water set moving all at once would slosh between its banks for minutes.
+                let scale = if speed > 1e-5 && !plan.level {
+                    // A steep stream already runs at about twice the speed of its waves.
+                    (if plan.steep { 2.0 } else { 0.5 } * (p.gravity * depth).sqrt())
                         .min(128.0 * cm)
                         .min(p.max_velocity)
                         / speed.max(1.0)
@@ -1457,7 +1525,7 @@ impl LiveRiver {
             },
         )?;
         simulation.enable_promoted_boundaries();
-        simulation.set_promoted_flow(promotion_flow());
+        simulation.set_promoted_flow(if plan.level { 0.0 } else { promotion_flow() });
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("promoted river initial solve"),
         });
@@ -1502,17 +1570,15 @@ impl LiveRiver {
             mode: SourceMode::WaterLevel,
             discharge_cfs: None,
         };
-        let convergence = replace.then(|| {
-            let mut probe = SolveConvergence::new(device, &simulation);
-            probe.expect_authored(
-                seed.iter().filter(|w| w.depth > 0.1).count() as f64,
-                seed.iter().map(|w| f64::from(w.depth)).sum(),
-            );
-            probe
-        });
+        let mut probe = Probe::new(device, Field::Dense(&simulation), if replace { Goal::Solved } else { Goal::Rest });
+        probe.expect_authored(
+            seed.iter().filter(|w| w.depth > 0.1).count() as f64,
+            seed.iter().map(|w| f64::from(w.depth)).sum(),
+        );
         Ok(Self {
             id: plan.id,
             promotion_replaces: replace,
+            promotion_start: plan.level.then_some(0.0),
             promotion_active: false,
             body_source: (false, 0),
             body_debug: (0, None),
@@ -1521,6 +1587,8 @@ impl LiveRiver {
             authored,
             foam_minimum_depth: std::cell::Cell::new(4.0),
             thick_tint: std::cell::Cell::new(None),
+            source_water: plan.source_water,
+            source_hinted: std::cell::Cell::new(None),
             source,
             origin_cm: center.map(|v| f64::from(v) * f64::from(cm)),
             grid,
@@ -1552,7 +1620,11 @@ impl LiveRiver {
             spray_group: None,
             debug: DebugStats::new(),
             settled: !replace,
-            convergence,
+            probe,
+            at_rest: false,
+            pace: 1.0,
+            wading: Vec::new(),
+            flow: 0.0,
             wet_spot_probe: None,
         })
     }
@@ -1720,6 +1792,8 @@ impl LiveRiver {
             schedule_override: None,
             ambient_texels: None,
         };
+        // A long river keeps its authored rate (bounded by the residency margin) until it rests.
+        let probe = Probe::new(device, Field::Pool(&sparse.simulation), Goal::Rest);
         let origin_cm = sparse.window_origin_cm();
         let (ambient, texels) = window_ambient(device, queue, origin_cm, grid, source.water_level, light, map_toward_sun, None)?;
         sparse.ambient_texels = Some((texels, [origin_cm[0], origin_cm[1]]));
@@ -1741,6 +1815,7 @@ impl LiveRiver {
         Ok(Self {
             id: 0,
             promotion_replaces: false,
+            promotion_start: None,
             promotion_active: false,
             body_source: (false, 0),
             body_debug: (0, None),
@@ -1749,6 +1824,8 @@ impl LiveRiver {
             authored,
             foam_minimum_depth: std::cell::Cell::new(60.0),
             thick_tint: std::cell::Cell::new(None),
+            source_water: None,
+            source_hinted: std::cell::Cell::new(None),
             source,
             origin_cm,
             grid,
@@ -1775,9 +1852,11 @@ impl LiveRiver {
             spray_group: None,
             debug: DebugStats::new(),
             settled: false,
-            // Steady-state detection reads the dense state; sparse rivers keep
-            // the authored rate (still bounded by the residency margin).
-            convergence: None,
+            probe,
+            at_rest: false,
+            pace: 1.0,
+            wading: Vec::new(),
+            flow: 0.0,
             wet_spot_probe: None,
         })
     }
@@ -1830,17 +1909,22 @@ impl LiveRiver {
     }
 
     /// Moving player hulls for the PreSim collision stage (stage 5), map
-    /// units: absolute box corners and velocity in units/s. Sparse rivers
-    /// only; the native single rectangle keeps its static colliders. Bodies
-    /// outside the lattice are dropped; at most MAX_BODIES are used.
-    /// `velocity_scale` multiplies the body velocity (1 = native).
+    /// units: absolute box corners and velocity in units/s. Bodies outside
+    /// the lattice are dropped; at most MAX_BODIES are used.
+    /// `velocity_scale` multiplies the body velocity (1 = native). A body that
+    /// moves in resting water starts the solver again.
     pub fn set_bodies(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, bodies: &[MapBody], velocity_scale: f32) {
-        let Solver::Sparse(sparse) = &mut self.solver else { return };
+        if !self.draw_enabled() { return; }
         let cm = f64::from(CENTIMETRES_PER_MAP_UNIT);
-        let dims = sparse.simulation.lattice().dimensions();
-        let size = dims.map(|n| f64::from(n) * f64::from(sparse.dx_cm));
+        let (origin, dims, dx, window) = match &self.solver {
+            Solver::Dense(_) => {
+                let half = self.grid.world_size.map(|v| 0.5 * f64::from(v));
+                ([self.origin_cm[0] - half[0], self.origin_cm[1] - half[1], self.origin_cm[2]], self.grid.dimensions, self.grid.cell_size[0], Some([0, 0]))
+            }
+            Solver::Sparse(sparse) => (sparse.solver_origin_cm, sparse.simulation.lattice().dimensions(), sparse.dx_cm, sparse.window.origin_cell()),
+        };
+        let size = dims.map(|n| f64::from(n) * f64::from(dx));
         let margin = 64.0 * cm;
-        let origin = sparse.solver_origin_cm;
         let converted: Vec<crate::river_tiles::CollisionBody> = bodies
             .iter()
             .filter(|b| b.mins.iter().chain(&b.maxs).chain(&b.velocity).all(|v| v.is_finite()))
@@ -1854,8 +1938,7 @@ impl LiveRiver {
             .collect();
         self.body_debug = (converted.len(), converted.first().copied());
         // r_riverAdaptiveMesh: wake blocks keep the tile resolution.
-        if let (Some(blocks), Some(window)) = (self.blocks.as_mut(), sparse.window.origin_cell()) {
-            let dx = sparse.dx_cm;
+        if let (Some(blocks), Some(window)) = (self.blocks.as_mut(), window) {
             let margin = crate::river_blocks::WAKE_MARGIN_CELLS;
             let cell = |v: f32, a: usize| (v / dx).floor() as i32 - window[a];
             blocks.set_wake(queue, converted.iter().map(|b| {
@@ -1864,7 +1947,17 @@ impl LiveRiver {
                 [lo(0), lo(1), hi(0), hi(1)]
             }));
         }
-        sparse.simulation.set_bodies(device, queue, &converted, velocity_scale);
+        let touching: Vec<_> = converted.iter().filter(|b| self.probe.levels().touches(b, dx)).copied().collect();
+        if !same_bodies(&self.wading, &touching) {
+            if self.at_rest && debug_mode() > 0 { eprintln!("[RIVER SOLVE] river={} woken by {} bodies", self.id, touching.len()); }
+            self.wading = touching;
+            self.probe.touched(self.simulated_seconds, std::mem::take(&mut self.at_rest));
+        }
+        if self.at_rest { return; }
+        match &mut self.solver {
+            Solver::Dense(simulation) => simulation.set_bodies(device, queue, &converted, velocity_scale),
+            Solver::Sparse(sparse) => sparse.simulation.set_bodies(device, queue, &converted, velocity_scale),
+        }
     }
 
     pub fn update_view(
@@ -1965,6 +2058,8 @@ impl LiveRiver {
                 Solver::Sparse(sparse) => sparse.simulation.set_render_controls(device, encoder, &words),
             }
             self.render_controls = words;
+            // The drawn surface is the solver's own output.
+            self.disturb();
         }
         let diag = debug_mode();
         if diag < 2 || !matches!(self.solver, Solver::Dense(_)) {
@@ -1977,11 +2072,18 @@ impl LiveRiver {
                 probe.poll(device, self.origin_cm[2], self.source.water_level);
             }
         }
-        let became_stable = self.convergence.as_mut().is_some_and(|probe| probe.poll(device, self.source.rate, diag));
-        if became_stable {
-            self.settled = true;
-            self.convergence = None;
-            eprintln!("[RIVER SOLVE] STABLE: {}x solve speed -> 1x real-time flow; solver stays active", self.source.rate);
+        match self.probe.poll(device, self.solver.field(), if self.settled { 1.0 } else { self.source.rate }, diag) {
+            Some(Event::Solved) => {
+                self.settled = true;
+                eprintln!("[RIVER SOLVE] STABLE: {}x solve speed -> 1x real-time flow", self.source.rate);
+                self.disturb();
+            }
+            Some(Event::AtRest) => {
+                self.settled = true;
+                self.at_rest = true;
+                eprintln!("[RIVER SOLVE] AT REST: river={} solver stopped after {:.0} s until something disturbs the water", self.id, self.simulated_seconds);
+            }
+            None => {}
         }
         if diag == 0 { self.debug.active = false; }
         (ninja_requested, diag)
@@ -2001,7 +2103,16 @@ impl LiveRiver {
     ) -> Result<(), String> {
         let (ninja_requested, diag) = self.refresh_frame_inputs(device, encoder, ninja_source);
         if crate::river_promotion::is_promoted(self.id) {
-            if let Solver::Dense(simulation) = &mut self.solver { simulation.set_promoted_flow(promotion_flow()); }
+            let mut flow = promotion_flow();
+            if let Some(seconds) = self.promotion_start {
+                // At rest until it replaces the map's water, then up to full flow.
+                let seconds = if self.settled { seconds + engine_delta.clamp(0.0, 0.1) } else { 0.0 };
+                let t = seconds / PROMOTION_BUILD_UP_SECONDS;
+                flow *= t * t * (3.0 - 2.0 * t);
+                self.promotion_start = (t < 1.0).then_some(seconds);
+            }
+            if let Solver::Dense(simulation) = &mut self.solver { simulation.set_promoted_flow(flow); }
+            if std::mem::replace(&mut self.flow, flow) != flow { self.disturb(); }
         }
         let is_water = self.is_water();
         let start = (diag >= 2).then(Instant::now);
@@ -2019,7 +2130,11 @@ impl LiveRiver {
         // Paused: no solver frames and no simulated time; presentation below
         // still runs on the last solved state.
         let paused = paused();
-        let available = if paused { 0.0 } else { self.pending_seconds + f64::from(scaled) };
+        let change = engine_delta.min(0.1) / if self.at_rest { -SLOW_DOWN_SECONDS } else { PICK_UP_SECONDS };
+        self.pace = (self.pace + change).clamp(0.0, 1.0);
+        let available = if paused { 0.0 } else { self.pending_seconds + f64::from(scaled * self.pace) };
+        // Stopped: a frame in progress is completed, so that the drawn state is a whole one.
+        let stopped = self.at_rest && self.pace <= 0.0;
         let limit = step * f64::from(MAX_STEPS_PER_FRAME);
         let dropped = (available - limit).max(0.0);
         self.pending_seconds = available.min(limit);
@@ -2034,6 +2149,7 @@ impl LiveRiver {
             let (current, done) = match self.slice.take() {
                 Some(slice) => slice,
                 None => {
+                    if stopped { break; }
                     let due = if spread { step / f64::from(frame.substeps()) } else { step };
                     if self.pending_seconds < due {
                         break;
@@ -2059,7 +2175,7 @@ impl LiveRiver {
             };
             let substep = current.hydraulic_duration() / f64::from(current.substeps());
             let remaining = current.substeps() - done;
-            let count = if spread {
+            let count = if spread && !stopped {
                 ((self.pending_seconds / substep).floor().max(0.0) as u32).min(remaining)
             } else {
                 remaining
@@ -2085,14 +2201,15 @@ impl LiveRiver {
             steps += 1;
             moved = true;
         }
+        if stopped { self.pending_seconds = 0.0; }
         solve_timestamp(encoder, true);
+        if moved && !self.at_rest {
+            self.probe.encode_sample(device, encoder, self.solver.field(), self.simulated_seconds);
+        }
         let mut shifted = false;
         match &mut self.solver {
             Solver::Dense(simulation) => {
                 if moved {
-                    if let Some(probe) = self.convergence.as_mut() {
-                        probe.encode_sample(encoder, simulation, self.simulated_seconds);
-                    }
                     if let Some(probe) = self.wet_spot_probe.as_mut() {
                         probe.encode_sample(encoder, simulation);
                     }
@@ -2189,6 +2306,7 @@ impl LiveRiver {
             let resolution = [crate::river_ninja::resolution(); 2];
             let bridge = &mut self.ninja_inputs;
             let solver = &self.solver;
+            let margin = if crate::river_promotion::is_promoted(self.id) { crate::river_promotion::MARGIN_CELLS } else { 0 };
             let coherent = matches!(solver, Solver::Dense(_)) || moved || shifted || self.slice.is_none();
             if bridge.as_ref().is_some_and(|p| p.domain.resolution != resolution) {
                 *bridge = None;
@@ -2204,7 +2322,7 @@ impl LiveRiver {
                             (&sparse.window.state_textures()[0], sparse.simulation.ninja_geometry(origin))
                         }
                     };
-                    let inputs = Inputs { domain: Domain::new(self.origin_cm, self.grid, resolution)?, state, geometry,
+                    let inputs = Inputs { domain: Domain::new(self.origin_cm, self.grid, resolution, margin)?, state, geometry,
                         blocks: self.blocks.as_ref().map(|b| Blocks {
                             flags: b.flags(), grid: b.grid(), cells: self.mesh.geometry.cells(),
                         }) };
@@ -2339,7 +2457,7 @@ impl LiveRiver {
         let interval = now.duration_since(self.debug.last_report).as_secs_f64().max(0.001);
         let body_ready = self.body_groups.is_some();
         let status = if !copyable { "NOT DRAWN: scene not copyable" } else if !pipeline_ready { "NOT DRAWN: scene copy/pipeline unavailable" } else if !body_ready { "NOT DRAWN: material/foam/body bindings not ready" } else { "DRAW SUBMITTED (GPU depth/visibility unknown)" };
-        eprintln!("[RIVER DBG] patch={} at=({:.0},{:.0},{:.0}) age={:.1}s sim={:.2}s pending={:.4}s rate={}x solve_target={}x solve_state={} frames={} steps={} ({:.1}/s) zero_step={} capped={} dropped_sim={:.3}s material={} foam={} body={} status={}", index, self.source.center[0], self.source.center[1], self.source.center[2], age, self.simulated_seconds, self.pending_seconds, if self.settled { 1.0 } else { self.source.rate }, self.source.rate, if self.settled { "NORMAL" } else if self.convergence.is_some() { "SOLVING" } else { "NORMAL" }, self.debug.frames, self.debug.steps, self.debug.steps as f64 / interval, self.debug.zero_step_frames, self.debug.capped_frames, self.debug.dropped_seconds, self.material.is_some(), self.foam.is_some(), body_ready, status);
+        eprintln!("[RIVER DBG] patch={} at=({:.0},{:.0},{:.0}) age={:.1}s sim={:.2}s pending={:.4}s rate={}x solve_target={}x solve_state={} frames={} steps={} ({:.1}/s) zero_step={} capped={} dropped_sim={:.3}s material={} foam={} body={} status={}", index, self.source.center[0], self.source.center[1], self.source.center[2], age, self.simulated_seconds, self.pending_seconds, if self.settled { 1.0 } else { self.source.rate }, self.source.rate, if self.at_rest { "AT REST" } else if self.settled { "NORMAL" } else { "SOLVING" }, self.debug.frames, self.debug.steps, self.debug.steps as f64 / interval, self.debug.zero_step_frames, self.debug.capped_frames, self.debug.dropped_seconds, self.material.is_some(), self.foam.is_some(), body_ready, status);
         if let Solver::Sparse(sparse) = &self.solver {
             let tiles = sparse.simulation.lattice().tiles();
             eprintln!("[RIVER DBG SPARSE] patch={} resident_tiles={} queued={} lattice={}x{} solver_frames={} frames_available={} throttled_render_frames={} window_cell={:?} pool={:.1}MiB storage={} ({}B/cell, {} slots allocated, {} evicted) window={:.1}MiB", index, sparse.simulation.resident_tiles(), sparse.simulation.queued_tiles(), tiles[0], tiles[1], sparse.simulation.solver_frames(), sparse.simulation.frames_available(), sparse.throttled_frames, sparse.window.origin_cell(), sparse.simulation.logical_bytes() as f64 / 1048576.0, sparse.simulation.storage().name(), sparse.simulation.storage().bytes_per_cell(), sparse.simulation.pool_capacity(), sparse.simulation.evicted_tiles(), sparse.window.logical_bytes() as f64 / 1048576.0);
@@ -2361,6 +2479,20 @@ impl LiveRiver {
         self.foam_minimum_depth.set(settings.foam_minimum_depth);
         queue.write_buffer(&self.authored, 0, bytemuck::cast_slice(
             &settings.fluid_uniform(self.kind(), self.thick_tint.get())));
+        self.source_hinted.set(None);
+    }
+
+    /// Give the water the colour and the clarity (times `clarity`) of the map shader it replaces, or its own back.
+    pub fn set_source_hint(&self, queue: &wgpu::Queue, clarity: Option<f32>) {
+        let Some(water) = self.source_water else { return };
+        if self.source_hinted.replace(clarity) == clarity { return; }
+        let value = clarity.map_or([[0.0; 4]; 2], |clarity| {
+            // Per centimetre, as the material's.
+            let ([ar, ag, ab], [sr, sg, sb]) = water.single_layer(clarity);
+            [[sr * 0.01, sg * 0.01, sb * 0.01, 1.0], [ar * 0.01, ag * 0.01, ab * 0.01, 0.0]]
+        });
+        // RiverAuthored.source_scattering is vec4 #24, source_absorption #25.
+        queue.write_buffer(&self.authored, 24 * 16, bytemuck::cast_slice(&value));
     }
 
     /// Slime's colour may be edited live. Only upload the three RGB floats if
@@ -2428,6 +2560,7 @@ impl LiveRiver {
         if inlet_unchanged {
             self.controls.hydraulics = source.hydraulics;
             self.source = source;
+            self.disturb();
             return Ok(());
         }
         let cm = f64::from(CENTIMETRES_PER_MAP_UNIT);
@@ -2474,19 +2607,9 @@ impl LiveRiver {
         self.controls.hydraulics = source.hydraulics;
         self.source = source;
         self.settled = false;
-        let Solver::Dense(simulation) = &self.solver else {
-            self.convergence = None;
-            return Ok(());
-        };
-        if source.rate != 1.0 {
-            if self.convergence.is_none() {
-                self.convergence = Some(SolveConvergence::new(device, simulation));
-            }
-            let probe = self.convergence.as_mut().expect("created above");
-            probe.restart(self.simulated_seconds);
-        } else {
-            self.convergence = None;
-        }
+        self.at_rest = false;
+        let fast = matches!(self.solver, Solver::Dense(_)) && source.rate != 1.0;
+        self.probe.restart(self.simulated_seconds, if fast { Goal::Solved } else { Goal::Rest });
         Ok(())
     }
 

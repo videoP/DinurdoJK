@@ -251,7 +251,7 @@ pub(in crate::renderer) fn create_snow_shell_gpu(
     coarse_sources: &[DrawBatch],
 ) -> SnowShellGpu {
     let snow = collect_snow_source(vertices, coarse_sources, 0.35, |source| {
-        u32::from(source.surface_material) == MATERIAL_SNOW && source.pipeline.class != DrawClass::Sky
+        u32::from(source.surface_material) == MATERIAL_SNOW && source.pipeline.class != DrawClass::Sky && !source.deep_snow
     });
     let id_capacity = 1 << 16;
     let (results_tx, results_rx) = mpsc::channel();

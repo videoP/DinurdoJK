@@ -8,7 +8,7 @@ pub(super) fn version() -> u64 {
     static V: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *V.get_or_init(|| super::super::cache_compat::fingerprint(&[
         b"direct-cache-v2", include_bytes!("direct_bake_cache.rs"), include_bytes!("lightmap_sun.rs"),
-        include_bytes!("lightmap_local.rs"), include_bytes!("adaptive_sun.rs"), include_bytes!("sky_transport.rs"), include_bytes!("buried_luxels.rs"),
+        include_bytes!("lightmap_local.rs"), include_bytes!("adaptive_sun.rs"), include_bytes!("lamp_trace.rs"), include_bytes!("sky_transport.rs"), include_bytes!("buried_luxels.rs"),
         include_bytes!("../static_ao/bvh.rs"), include_bytes!("../static_ao/adaptive_density.rs"),
     ]))
 }
@@ -191,22 +191,88 @@ pub(super) fn lamps(geometry: &Geometry, common: Option<u64>, key: &Key) -> Opti
 }
 // A scalar irradiance layer, not RGB. Photon transport never reads emitted
 // RGB; gain changes can reuse its exact result. Receiver modes 2/3 have a
-// radiance-dependent cutoff, so their keys retain color. Keep the adaptive
-// full-grid product on the aggregate path: detail admission is shared.
+// radiance-dependent cutoff, so their keys retain color. Method 3 stores
+// strength-independent visibility instead (`lamp_trace`).
 pub(super) fn fixture(geometry: &Geometry, common: Option<u64>, key: &Key,
     li: usize, page: usize, sizes: &[[u32; 2]], product: &str, hardware: bool) -> Option<FileKey> {
     if key.run != 0 || key.debug_layers != 0 { return None; }
     let (index, light) = *key.locals.get(li)?;
     let light = fixture_key_light(light, key.local_method);
     let shape = key.local_shapes.get(li)?;
+    let backend = lamp_backend();
+    let inputs = format!("fixture-v1 {product} page={page} sizes={sizes:?} texel={} index={index} light={light:?} shape={shape:?} aa={} normals={} terminator={} method={} hardware={hardware} backend={backend:016x}", key.local_texel,key.aa,key.normals,key.terminator,key.local_method);
+    file_key(geometry, common, "fixtures", &inputs, page_counts(sizes, 1)?)
+}
+
+fn lamp_backend() -> u64 {
     static BACKEND: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    let backend = *BACKEND.get_or_init(|| super::super::cache_compat::fingerprint(&[
+    *BACKEND.get_or_init(|| super::super::cache_compat::fingerprint(&[
         include_bytes!("local_photons.rs"), include_bytes!("direct_gpu.rs"),include_bytes!("../../shader_modules/slang/lighting/direct_bake_rays.slang"),include_bytes!("../../shader_modules/slang/lighting/direct_bake_fixture.slang"),
         include_bytes!("resident_photons.rs"), include_bytes!("../../shader_modules/slang/lighting/direct_bake_photons.slang"),
         include_bytes!("path_traced_direct.rs"), include_bytes!("../../shader_modules/slang/lighting/direct_bake_paths.slang"),
-    ]));
-    let inputs = format!("fixture-v1 {product} page={page} sizes={sizes:?} texel={} index={index} light={light:?} shape={shape:?} aa={} normals={} terminator={} method={} hardware={hardware} backend={backend:016x}", key.local_texel,key.aa,key.normals,key.terminator,key.local_method);
-    file_key(geometry, common, "fixtures", &inputs, page_counts(sizes, 1)?)
+    ]))
+}
+
+/// One lamp's traced visibility on one page (`lamp_trace.rs`). The key holds the
+/// lamp's `trace_source`, so no strength step or colour is part of it.
+pub(super) struct TraceFile { path: PathBuf, key: u64 }
+pub(super) fn lamp_trace(geometry: &Geometry, common: Option<u64>, key: &Key, li: usize, page: usize, size: [u32; 2]) -> Option<TraceFile> {
+    if key.run != 0 || key.debug_layers != 0 { return None; }
+    let source = key.local_trace.get(li)?;
+    let shape = key.local_shapes.get(li)?;
+    let inputs = format!("lamp-trace-v1 page={page} size={size:?} texel={} light={source:?} shape={shape:?} aa={} normals={} terminator={} backend={:016x}",
+        key.local_texel, key.aa, key.normals, key.terminator, lamp_backend());
+    let file = file_key(geometry, common, "fixtures", &inputs, page_counts(&[size], 1)?)?;
+    Some(TraceFile { path: file.path, key: file.key })
+}
+/// The rays from the light grid's probes to the lamps (`model_lamp_rays.rs`), one file per map.
+/// `inputs` covers the geometry and the probes; the lamps are told apart inside the file.
+pub(super) fn model_lamps(geometry: &Geometry, inputs: Option<u64>) -> Option<TraceFile> {
+    let file = file_key(geometry, inputs, "fixtures", "model-lamps-v1", vec![1])?;
+    Some(TraceFile { path: file.path, key: file.key })
+}
+impl TraceFile {
+    const MAGIC: &'static [u8; 8] = b"JKALMP01";
+    /// Quiet on a miss. `decode` rejects a payload that does not fit the page.
+    pub(super) fn read<T>(&self, decode: impl FnOnce(&[u8]) -> Option<T>) -> Option<T> {
+        let file = std::fs::File::open(&self.path).ok()?;
+        let result = (|| -> io::Result<T> {
+            let bad = || io::Error::new(io::ErrorKind::InvalidData, "lamp trace payload");
+            let mut file = io::BufReader::new(file);
+            let mut header = [0u8; 24]; file.read_exact(&mut header)?;
+            if &header[..8] != Self::MAGIC || header[8..16] != self.key.to_le_bytes() { return Err(bad()); }
+            let mut payload = Vec::new();
+            flate2::read::DeflateDecoder::new(file).read_to_end(&mut payload)?;
+            let mut hash = scene::FoldHasher::default(); hash.write(&payload);
+            if header[16..] != hash.finish().to_le_bytes() { return Err(bad()); }
+            decode(&payload).ok_or_else(bad)
+        })();
+        match result {
+            Ok(value) => { touch(&self.path); Some(value) }
+            Err(e) => {
+                eprintln!("[LAMP TRACE CACHE] read failed {}: {e}", self.path.display());
+                super::super::cache_compat::remove_invalid(&self.path, &e);
+                None
+            }
+        }
+    }
+    pub(super) fn write(&self, payload: &[u8]) {
+        let tmp = temporary(&self.path);
+        let result = (|| -> io::Result<()> {
+            std::fs::create_dir_all(self.path.parent().unwrap())?;
+            let mut file = io::BufWriter::new(std::fs::OpenOptions::new().create_new(true).write(true).open(&tmp)?);
+            let mut hash = scene::FoldHasher::default(); hash.write(payload);
+            file.write_all(Self::MAGIC)?; file.write_all(&self.key.to_le_bytes())?; file.write_all(&hash.finish().to_le_bytes())?;
+            let mut w = flate2::write::DeflateEncoder::new(file, flate2::Compression::fast());
+            w.write_all(payload)?;
+            let mut file = w.finish()?; file.flush()?; drop(file);
+            publish(&tmp, &self.path)
+        })();
+        if let Err(e) = result {
+            let _ = std::fs::remove_file(&tmp);
+            eprintln!("[LAMP TRACE CACHE] save failed {}: {e}", self.path.display());
+        } else { bound_fixture_writes(&self.path); }
+    }
 }
 
 /// Scalar fixture layers never multiply by RGB. The only color dependence is
@@ -358,8 +424,7 @@ impl FileKey {
             eprintln!("[DIRECT LIGHTMAP CACHE] save skipped (adaptive atlas limits) {}", self.path.display());
             return;
         }
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let tmp = self.path.with_extension(format!("direct.{}.{}.tmp", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        let tmp = temporary(&self.path);
         let result = (|| -> io::Result<()> {
             std::fs::create_dir_all(self.path.parent().unwrap())?;
             let mut file = io::BufWriter::new(std::fs::OpenOptions::new().create_new(true).write(true).open(&tmp)?);
@@ -376,13 +441,7 @@ impl FileKey {
             w.write_all(&hash.finish().to_le_bytes())?;
             let mut file = w.finish()?; file.flush()?; drop(file);
             if cancel.load(Ordering::Relaxed) { return Err(io::Error::new(io::ErrorKind::Interrupted,"cancelled")); }
-            // On Windows rename cannot replace an existing corrupt cache. Only
-            // replace our own exact key, never a sibling or arbitrary file.
-            if let Err(e) = std::fs::rename(&tmp, &self.path) {
-                if !self.path.is_file() { return Err(e); }
-                std::fs::remove_file(&self.path)?; std::fs::rename(&tmp, &self.path)?;
-            }
-            Ok(())
+            publish(&tmp, &self.path)
         })();
         if let Err(e) = result {
             let _ = std::fs::remove_file(&tmp);
@@ -393,13 +452,29 @@ impl FileKey {
             println!("[DIRECT LIGHTMAP CACHE] saved {} raw_bytes={raw_bytes} disk_bytes={disk_bytes:?}", self.path.display());
             self.maintain_combined();
         } else {
-            // Fixture pages: bound the directory periodically during a long
-            // bake; maintain_fixtures() also runs at the start and end.
-            static WRITES: AtomicU64 = AtomicU64::new(0);
-            if WRITES.fetch_add(1, Ordering::Relaxed) % 16 == 15 {
-                if let Some(dir) = self.path.parent() { prune_dir(dir, "direct", Some(&self.path), FIXTURE_DISK_BYTES, FIXTURE_DISK_COUNT); }
-            }
+            bound_fixture_writes(&self.path);
         }
+    }
+}
+fn temporary(path: &Path) -> PathBuf {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    path.with_extension(format!("direct.{}.{}.tmp", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)))
+}
+fn publish(tmp: &Path, path: &Path) -> io::Result<()> {
+    // On Windows rename cannot replace an existing corrupt cache. Only
+    // replace our own exact key, never a sibling or arbitrary file.
+    if let Err(e) = std::fs::rename(tmp, path) {
+        if !path.is_file() { return Err(e); }
+        std::fs::remove_file(path)?; std::fs::rename(tmp, path)?;
+    }
+    Ok(())
+}
+/// Bound the fixture directory periodically during a long bake;
+/// maintain_fixtures() also runs at the start and end.
+fn bound_fixture_writes(path: &Path) {
+    static WRITES: AtomicU64 = AtomicU64::new(0);
+    if WRITES.fetch_add(1, Ordering::Relaxed) % 16 == 15 {
+        if let Some(dir) = path.parent() { prune_dir(dir, "direct", Some(path), FIXTURE_DISK_BYTES, FIXTURE_DISK_COUNT); }
     }
 }
 fn touch(path: &Path) {

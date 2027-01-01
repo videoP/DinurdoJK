@@ -1208,7 +1208,7 @@ impl GameSession {
             target_server_time);
         self.fishing_attachment = None;
         self.player_presenter.set_fishing_owner(
-            if self.fishing_active && sample_owns_camera && sample_third_person { followed_entity_num } else { None });
+            if self.fishing_active && sample_owns_camera && (sample_third_person || self.fishing_grab) { followed_entity_num } else { None });
         dynamic_models.extend(
             self.player_presenter.present_snapshot_players(
                 &self.presented_entities,
@@ -1305,10 +1305,12 @@ impl GameSession {
         // FPLS also applies when following a saber player: in spectator
         // first-person mode it hides the same surfaces and keeps the saber.
         // With cg_fpls 0 the camera is third person instead.
-        let first_person_saber = !self.fishing_active && sample_owns_camera
+        // Grabbing a landed fish shows the same body, with any weapon.
+        let first_person_saber = sample_owns_camera
             && !sample_third_person
-            && first_person_lightsaber
-            && matches!(sample.policy.weapon, WP_MELEE | WP_SABER);
+            && (self.fishing_grab || !self.fishing_active
+                && first_person_lightsaber
+                && matches!(sample.policy.weapon, WP_MELEE | WP_SABER));
         // The snapshot/predicted entity is special only while it actually owns
         // the camera. In demo fake-follow and freecam it is just another world
         // player and must be submitted so spectator outlines (and ordinary world
@@ -1558,7 +1560,7 @@ impl GameSession {
                 ghost_present_started.elapsed().as_secs_f64() * 1000.0;
         }
 
-        if self.fishing_active && sample_owns_camera && sample_third_person {
+        if self.fishing_active && sample_owns_camera && (sample_third_person || self.fishing_grab) {
             self.fishing_attachment = self.player_presenter.fishing_hand()
                 .map(|hand| (sample.eye_position, sample.view_angles, hand));
         }
@@ -1726,6 +1728,7 @@ impl GameSession {
         let (emote_draws, emote_lights) = self.player_presenter.drain_emote_fx();
         fx_frame.draws.extend(emote_draws);
         fx_frame.draws.extend(self.player_presenter.pod_binder_draws(target_server_time));
+        self.vehicle_fx = self.player_presenter.vehicle_fx_samples(target_server_time);
         fx_frame.lights.extend(emote_lights);
         // CG_EntityEffects runs once per presented entity on every cgame frame,
         // irrespective of the optional EFX promotion setting.

@@ -1119,6 +1119,7 @@ fn build_cut_model(
             surface_index: index,
             scalp_hair: false,
             default_visible: true,
+            no_passes: false,
             surface_name: format!("dyncut_cap{cut_id}"),
             texture: cap_texture,
             animation: None,

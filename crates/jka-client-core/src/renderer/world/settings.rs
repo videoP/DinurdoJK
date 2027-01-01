@@ -587,6 +587,7 @@ impl Renderer {
             runtime_celestial: self.runtime_celestial_enabled() && !source_map,
             water_caustics: !debug_maps && self.water_caustics_active(),
             seabed: !debug_maps && self.seabed_active(),
+            deep_snow: !debug_maps && self.deep_snow.is_some(),
             tidewater_lighting: self.ocean_enabled && !debug_maps && self.ocean.as_ref().and_then(crate::ocean::OceanGpu::tidewater_lighting).is_some(),
             planar_debug: self.planar_reflection_debug_mode != PlanarReflectionDebugMode::Off,
             deluxe: self.deluxe_shader_enabled(),
@@ -792,6 +793,7 @@ impl Renderer {
         let sky_debug = self.sky_debug_shader_needed();
         let water_caustics = self.water_caustics_active();
         let seabed = self.material_map_debug == 0 && self.seabed_active();
+        let deep_snow = self.material_map_debug == 0 && self.deep_snow.is_some();
         let cached_world_gi = self.material_map_debug == 0 && self.ray_tracing_supported
             && crate::renderer::cached_world_gi_requested(self.sun_override, self.relighting_mode);
         let live_gi = self.material_map_debug == 0 && self.ray_tracing_supported
@@ -819,6 +821,7 @@ impl Renderer {
                     || key.sky_debug != sky_debug
                     || (key.water_caustics != water_caustics && key.material_map_debug == 0)
                     || key.seabed != seabed
+                    || key.deep_snow != deep_snow
                     || key.tidewater_lighting != (self.material_map_debug == 0 && self.ocean.as_ref().and_then(crate::ocean::OceanGpu::tidewater_lighting).is_some())
                     || key.cached_world_gi != cached_world_gi
                     || key.live_gi != live_gi

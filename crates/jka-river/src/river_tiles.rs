@@ -38,7 +38,9 @@ pub(crate) use storage::override_for_thread as override_storage_for_thread;
 /// river_tiles.wgsl without its storage prelude; see `Storage::tiles_shader`.
 const TILES_BODY: &str = include_str!("slang/river_tiles.slang");
 /// PreSim (stage 5) moving-body collisions over the pool; see the file header.
-pub const COLLISIONS_SHADER: &str = include_str!("slang/river_collisions.slang");
+pub const COLLISIONS_SHADER: &str = concat!(include_str!("slang/river_collisions_sparse.slang"), include_str!("slang/river_collisions.slang"));
+/// The same stage over the dense rectangle of a promoted river.
+const DENSE_COLLISIONS_SHADER: &str = concat!(include_str!("slang/river_collisions_dense.slang"), include_str!("slang/river_collisions.slang"));
 /// Bodies stamped per solver frame (the ocean's interaction bound is 16 too).
 pub const MAX_BODIES: usize = 16;
 /// Largest footprint side in cells; a body wider than this at a tiny cell
@@ -60,7 +62,7 @@ pub struct CollisionBody {
 /// grid's collider attributes every PreSim; the pool keeps the static border
 /// and void colliders in the bed, so only body footprints are rewritten and
 /// restored (river_collisions.wgsl).
-struct BodyCollisions {
+pub(crate) struct BodyCollisions {
     side: u32,
     /// [first solver frame of a render frame, later solver frames].
     uniforms: [wgpu::Buffer; 2],
@@ -82,7 +84,8 @@ struct BodyCollisions {
 impl BodyCollisions {
     /// Footprints cover a 32-unit-wide body (a JKA player hull is 30) plus a
     /// cell of margin per side and the floor rounding, in whole workgroups.
-    fn new(device: &wgpu::Device, dx_cm: f32) -> Self {
+    /// `dense`: one rectangle with texture state instead of the tile pool.
+    pub(crate) fn new(device: &wgpu::Device, dx_cm: f32, dense: bool) -> Self {
         let width_cells = (32.0 * CENTIMETRES_PER_MAP_UNIT / dx_cm).ceil().max(1.0) as u32 + 3;
         let side = width_cells.div_ceil(8).saturating_mul(8).clamp(8, MAX_FOOTPRINT);
         let uniform_bytes = 4 * (16 + 4 * MAX_BODIES + 12 * MAX_BODIES) as u64;
@@ -100,16 +103,27 @@ impl BodyCollisions {
             usage: wgpu::BufferUsages::STORAGE,
             mapped_at_creation: false,
         });
+        let sparse_entries = [uniform_entry(0), storage_entry(1, true), storage_entry(2, false), storage_entry(3, false), storage_entry(4, true)];
+        let dense_entries = [uniform_entry(0), storage_entry(2, false), storage_entry(3, false), wgpu::BindGroupLayoutEntry {
+            binding: 4,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                view_dimension: wgpu::TextureViewDimension::D2Array,
+                multisampled: false,
+            },
+            count: None,
+        }];
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("sparse river body collisions"),
-            entries: &[uniform_entry(0), storage_entry(1, true), storage_entry(2, false), storage_entry(3, false), storage_entry(4, true)],
+            entries: if dense { &dense_entries } else { &sparse_entries },
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("sparse river body collisions"),
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
-        let shader_source = COLLISIONS_SHADER;
+        let shader_source = if dense { DENSE_COLLISIONS_SHADER } else { COLLISIONS_SHADER };
         let shader = |entry: &str| crate::shader_host::compute(device, &shader_source, entry);
         let make = |entry: &str| {
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
@@ -134,6 +148,93 @@ impl BodyCollisions {
             current: Vec::new(),
             first_done: false,
         }
+    }
+
+    /// Bodies for the coming solver frames, grid-local cm. `table` is the tile
+    /// lattice (unused on a dense grid); `dims` the grid in cells.
+    pub(crate) fn set(&mut self, queue: &wgpu::Queue, bodies: &[CollisionBody], velocity_scale: f32, dx: f32, table: [u32; 4], dims: [u32; 2]) {
+        let bodies = &bodies[..bodies.len().min(MAX_BODIES)];
+        let half = (self.side / 2) as i32;
+        self.current = bodies
+            .iter()
+            .map(|b| std::array::from_fn(|a| (b.centre[a] / dx).floor() as i32 - half))
+            .collect();
+        let scale = if velocity_scale.is_finite() { velocity_scale.max(0.0) } else { 1.0 };
+        let build = |stamp: &[[i32; 2]], restore: &[[i32; 2]], side: u32| -> Vec<u32> {
+            let mut w = Vec::with_capacity(16 + 4 * MAX_BODIES + 12 * MAX_BODIES);
+            w.extend([stamp.len() as u32, restore.len() as u32, side, 0]);
+            w.extend(table);
+            w.extend([dims[0], dims[1], 0, 0]);
+            w.extend([dx.to_bits(), scale.to_bits(), 0, 0]);
+            for i in 0..MAX_BODIES {
+                let s = stamp.get(i).copied().unwrap_or([0, 0]);
+                let r = restore.get(i).copied().unwrap_or([0, 0]);
+                w.extend([s[0] as u32, s[1] as u32, r[0] as u32, r[1] as u32]);
+            }
+            for i in 0..MAX_BODIES {
+                let (centre, extent, velocity) = bodies.get(i).map_or(([0.0; 3], [0.0; 3], [0.0; 3]), |b| (b.centre, b.extent, b.velocity));
+                for v in [centre, extent, velocity] {
+                    w.extend([v[0].to_bits(), v[1].to_bits(), v[2].to_bits(), 0]);
+                }
+            }
+            w
+        };
+        // First solver frame: restore what the last encoded stamp left in the
+        // bed. Later frames of the same render frame restore their own stamp.
+        let first = build(&self.current, &self.stamped, self.side);
+        let rest = build(&self.current, &self.current, self.side);
+        queue.write_buffer(&self.uniforms[0], 0, bytemuck::cast_slice(&first));
+        queue.write_buffer(&self.uniforms[1], 0, bytemuck::cast_slice(&rest));
+        self.first_done = false;
+    }
+
+    /// Restore the previous footprints and stamp the current ones. `water` is
+    /// the state of each ping-pong parity; `generation` renews the bindings.
+    pub(crate) fn encode(&mut self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, generation: u64, parity: usize,
+        table: Option<&wgpu::Buffer>, geometry: &wgpu::Buffer, water: [wgpu::BindingResource<'_>; 2]) {
+        let c = self;
+        let variant = usize::from(c.first_done);
+        let restore = if c.first_done { c.current.len() } else { c.stamped.len() } as u32;
+        let stamp = c.current.len() as u32;
+        if restore == 0 && stamp == 0 {
+            c.first_done = true;
+            return;
+        }
+        if c.groups.as_ref().is_none_or(|(g, _)| *g != generation) {
+            let groups = std::array::from_fn(|v| {
+                std::array::from_fn(|state| {
+                    let mut entries: Vec<_> = [(0, &c.uniforms[v]), (2, geometry), (3, &c.saved)]
+                        .into_iter()
+                        .chain(table.map(|table| (1, table)))
+                        .map(|(binding, buffer)| wgpu::BindGroupEntry { binding, resource: buffer.as_entire_binding() })
+                        .collect();
+                    entries.push(wgpu::BindGroupEntry { binding: 4, resource: water[state].clone() });
+                    device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("sparse river body collisions"),
+                        layout: &c.layout,
+                        entries: &entries,
+                    })
+                })
+            });
+            c.groups = Some((generation, groups));
+        }
+        let group = &c.groups.as_ref().expect("bound above").1[variant][parity];
+        let workgroups = c.side.div_ceil(8);
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("sparse river PreSim body collisions"), timestamp_writes: None });
+        pass.set_bind_group(0, group, &[]);
+        if restore > 0 {
+            pass.set_pipeline(&c.restore);
+            pass.dispatch_workgroups(workgroups, workgroups, restore);
+        }
+        if stamp > 0 {
+            pass.set_pipeline(&c.save);
+            pass.dispatch_workgroups(workgroups, workgroups, stamp);
+            pass.set_pipeline(&c.stamp);
+            pass.dispatch_workgroups(workgroups, workgroups, stamp);
+        }
+        drop(pass);
+        c.stamped = c.current.clone();
+        c.first_done = true;
     }
 }
 
@@ -1876,98 +1977,17 @@ impl SparseSimulation {
             if bodies.is_empty() {
                 return;
             }
-            self.collisions = Some(BodyCollisions::new(device, self.dx_cm));
+            self.collisions = Some(BodyCollisions::new(device, self.dx_cm, false));
         }
-        let lattice = self.lattice;
-        let dx = self.dx_cm;
-        let c = self.collisions.as_mut().expect("created above");
-        let bodies = &bodies[..bodies.len().min(MAX_BODIES)];
-        let half = (c.side / 2) as i32;
-        c.current = bodies
-            .iter()
-            .map(|b| std::array::from_fn(|a| (b.centre[a] / dx).floor() as i32 - half))
-            .collect();
-        let scale = if velocity_scale.is_finite() { velocity_scale.max(0.0) } else { 1.0 };
-        let [tw, th] = lattice.tiles();
-        let dims = lattice.dimensions();
-        let build = |stamp: &[[i32; 2]], restore: &[[i32; 2]], side: u32| -> Vec<u32> {
-            let mut w = Vec::with_capacity(16 + 4 * MAX_BODIES + 12 * MAX_BODIES);
-            w.extend([stamp.len() as u32, restore.len() as u32, side, 0]);
-            w.extend([tw, th, lattice.tile(), lattice.shift()]);
-            w.extend([dims[0], dims[1], 0, 0]);
-            w.extend([dx.to_bits(), scale.to_bits(), 0, 0]);
-            for i in 0..MAX_BODIES {
-                let s = stamp.get(i).copied().unwrap_or([0, 0]);
-                let r = restore.get(i).copied().unwrap_or([0, 0]);
-                w.extend([s[0] as u32, s[1] as u32, r[0] as u32, r[1] as u32]);
-            }
-            for i in 0..MAX_BODIES {
-                let (centre, extent, velocity) = bodies.get(i).map_or(([0.0; 3], [0.0; 3], [0.0; 3]), |b| (b.centre, b.extent, b.velocity));
-                for v in [centre, extent, velocity] {
-                    w.extend([v[0].to_bits(), v[1].to_bits(), v[2].to_bits(), 0]);
-                }
-            }
-            w
-        };
-        // First solver frame: restore what the last encoded stamp left in the
-        // bed. Later frames of the same render frame restore their own stamp.
-        let first = build(&c.current, &c.stamped, c.side);
-        let rest = build(&c.current, &c.current, c.side);
-        queue.write_buffer(&c.uniforms[0], 0, bytemuck::cast_slice(&first));
-        queue.write_buffer(&c.uniforms[1], 0, bytemuck::cast_slice(&rest));
-        c.first_done = false;
+        let [tw, th] = self.lattice.tiles();
+        let table = [tw, th, self.lattice.tile(), self.lattice.shift() as u32];
+        self.collisions.as_mut().expect("created above").set(queue, bodies, velocity_scale, self.dx_cm, table, self.lattice.dimensions());
     }
 
     fn encode_collisions(&mut self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder) {
-        let generation = self.generation;
-        let parity = self.current;
-        let pool = &self.pool;
-        let table = &self.table;
         let Some(c) = self.collisions.as_mut() else { return };
-        let variant = usize::from(c.first_done);
-        let restore = if c.first_done { c.current.len() } else { c.stamped.len() } as u32;
-        let stamp = c.current.len() as u32;
-        if restore == 0 && stamp == 0 {
-            c.first_done = true;
-            return;
-        }
-        if c.groups.as_ref().is_none_or(|(g, _)| *g != generation) {
-            let groups = std::array::from_fn(|v| {
-                std::array::from_fn(|state| {
-                    let entries = [
-                        (0, &c.uniforms[v]),
-                        (1, table),
-                        (2, &pool.geometry),
-                        (3, &c.saved),
-                        (4, &pool.state[state]),
-                    ]
-                    .map(|(binding, buffer)| wgpu::BindGroupEntry { binding, resource: buffer.as_entire_binding() });
-                    device.create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: Some("sparse river body collisions"),
-                        layout: &c.layout,
-                        entries: &entries,
-                    })
-                })
-            });
-            c.groups = Some((generation, groups));
-        }
-        let group = &c.groups.as_ref().expect("bound above").1[variant][parity];
-        let workgroups = c.side.div_ceil(8);
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("sparse river PreSim body collisions"), timestamp_writes: None });
-        pass.set_bind_group(0, group, &[]);
-        if restore > 0 {
-            pass.set_pipeline(&c.restore);
-            pass.dispatch_workgroups(workgroups, workgroups, restore);
-        }
-        if stamp > 0 {
-            pass.set_pipeline(&c.save);
-            pass.dispatch_workgroups(workgroups, workgroups, stamp);
-            pass.set_pipeline(&c.stamp);
-            pass.dispatch_workgroups(workgroups, workgroups, stamp);
-        }
-        drop(pass);
-        c.stamped = c.current.clone();
-        c.first_done = true;
+        let water = self.pool.state.each_ref().map(|buffer| buffer.as_entire_binding());
+        c.encode(device, encoder, self.generation, self.current, Some(&self.table), &self.pool.geometry, water);
     }
 
     /// Height-mode toggle and Height+CFS rise cap, copied with the next frame.
@@ -2026,6 +2046,17 @@ impl SparseSimulation {
     /// Bumped when the pool's buffers are replaced (bind groups go stale).
     pub fn pool_generation(&self) -> u64 {
         self.generation
+    }
+    /// State of each ping-pong parity and the current one.
+    pub(crate) fn state_buffers(&self) -> (&[wgpu::Buffer; 2], usize) {
+        (&self.pool.state, self.current)
+    }
+    /// Changes whenever a pool index may mean another cell: (buffers, slot numbering, slots).
+    pub(crate) fn state_identity(&self) -> (u64, u64, u32) {
+        (self.generation, self.residency_epoch, self.residency.slot_count() as u32)
+    }
+    pub(crate) fn slot_tile(&self, slot: u32) -> [i32; 2] {
+        self.residency.slot_tile(slot)
     }
     /// (tile slot table, PrepareSurface output, ComputeNormals output).
     /// Pool layout this river spawned with.

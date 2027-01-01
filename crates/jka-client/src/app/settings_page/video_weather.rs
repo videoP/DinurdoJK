@@ -203,6 +203,18 @@ impl App {
         rows.cvar_slider("Dust", "Dust or spray around the foot.", "r_tornadoDust", v.dust, 0.0, 2.0, 0.05);
         rows.display_last(&percent(v.dust));
         rows.reset_by(&percent(d.dust), act(|app, _| app.set_baked_field(|v| v.tornado_look.dust = VideoSettings::default().tornado_look.dust)));
+        rows.cvar_slider("Ground smoke", "Smoke that whirls over the ground into the foot. On land.", "r_tornadoSmoke", v.smoke, 0.0, 2.0, 0.05);
+        rows.display_last(&percent(v.smoke));
+        rows.reset_by(&percent(d.smoke), act(|app, _| app.set_baked_field(|v| v.tornado_look.smoke = VideoSettings::default().tornado_look.smoke)));
+        rows.cvar_slider("Smoke width", "How far the ground smoke and the debris over it reach out.", "r_tornadoSmokeWidth", v.smoke_width, 0.25, 2.0, 0.05);
+        rows.display_last(&percent(v.smoke_width));
+        rows.reset_by(&percent(d.smoke_width), act(|app, _| app.set_baked_field(|v| v.tornado_look.smoke_width = VideoSettings::default().tornado_look.smoke_width)));
+        rows.cvar_slider("Smoke height", "How high the ground smoke climbs the column.", "r_tornadoSmokeHeight", v.smoke_height, 0.25, 2.0, 0.05);
+        rows.display_last(&percent(v.smoke_height));
+        rows.reset_by(&percent(d.smoke_height), act(|app, _| app.set_baked_field(|v| v.tornado_look.smoke_height = VideoSettings::default().tornado_look.smoke_height)));
+        rows.cvar_slider("Debris", "Boards, sheet metal and earth carried round the foot. On land.", "r_tornadoDebris", v.debris, 0.0, 2.0, 0.05);
+        rows.display_last(&percent(v.debris));
+        rows.reset_by(&percent(d.debris), act(|app, _| app.set_baked_field(|v| v.tornado_look.debris = VideoSettings::default().tornado_look.debris)));
         rows.cvar_slider("Speed", "How fast it turns and moves.", "r_tornadoSpeed", v.speed, 0.25, 2.0, 0.05);
         rows.display_last(&percent(v.speed));
         rows.reset_by(&percent(d.speed), act(|app, _| app.set_baked_field(|v| v.tornado_look.speed = VideoSettings::default().tornado_look.speed)));

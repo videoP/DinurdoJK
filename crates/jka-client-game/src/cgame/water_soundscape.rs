@@ -3,6 +3,8 @@
 //! Adapted from Tidewater SoundScape.js / soundBank.js (MIT; see
 //! tidewater-water-soundscape.LICENSE). The open-sea ocean and wind beds are
 //! GodotOceanWaves' (MIT; see tidewater-open-sea.LICENSE).
+#[path = "vehicle_water_sounds.rs"]
+mod vehicle;
 use crate::audio::{AudioBackend, Listener, RegisteredSound, SoundAssets, SoundDecodeResult, SoundOrigin, SoundRequest};
 use jka_movement::{CollisionWorld, TraceWorld, ENTITY_NONE};
 use std::{collections::HashMap, sync::{Arc, mpsc}, time::{Duration, Instant}};
@@ -43,11 +45,20 @@ const BANK: &[ClipDef] = &[
     ClipDef { kind: "splash", path: "sound/japro/water/splash/splash_02.ogg", lufs: -18.0 },
     ClipDef { kind: "splash", path: "sound/japro/water/splash/splash_03.ogg", lufs: -14.1 },
     ClipDef { kind: "splash", path: "sound/japro/water/splash/splash_04.ogg", lufs: -15.5 },
-    // Last: decoded only once a Tidewater sea asks for them (`poll`).
+    // Decoded only once a Tidewater sea asks for them (`poll`).
     ClipDef { kind: "ocean_loop", path: OCEAN, lufs: -34.9 },
     ClipDef { kind: "wind_loop", path: WIND, lufs: -27.7 },
+    // And these once a vehicle has been at its water.
+    ClipDef { kind: "crash", path: "sound/japro/water/surf/surf_crash_01.ogg", lufs: -13.0 },
+    ClipDef { kind: "crash", path: "sound/japro/water/surf/surf_crash_02.ogg", lufs: -13.4 },
+    ClipDef { kind: "crash", path: "sound/japro/water/surf/surf_crash_03.ogg", lufs: -14.1 },
+    ClipDef { kind: "crash", path: "sound/japro/water/surf/surf_crash_04.ogg", lufs: -17.0 },
+    ClipDef { kind: "crash", path: "sound/japro/water/surf/surf_crash_05.ogg", lufs: -13.0 },
+    ClipDef { kind: "crash", path: "sound/japro/water/surf/surf_crash_06.ogg", lufs: -14.0 },
+    ClipDef { kind: "crash", path: "sound/japro/water/surf/surf_crash_07.ogg", lufs: -12.7 },
 ];
 const OPEN_SEA_CLIPS: usize = 2;
+const VEHICLE_CLIPS: usize = 7;
 const OCEAN: &str = crate::audio::OPEN_SEA_LOOPS[0];
 const WIND: &str = crate::audio::OPEN_SEA_LOOPS[1];
 const BUBBLES: ClipDef = ClipDef {
@@ -88,12 +99,14 @@ pub(super) struct WaterSoundscape {
     /// The lake heard (`nearest_lake`), and where its lapping last came from.
     lake: Option<Lake>,
     lap_origin: [f32;3],
+    vehicle: vehicle::VehicleWaterSounds,
+    last_vehicle: Option<Instant>,
 }
 impl Default for WaterSoundscape {
-    fn default() -> Self { Self { settings: Default::default(), marine: Default::default(), bed_origin: None, clips: vec![None; BANK.len()], next: 0, pending: None, serial: 0, previous: None, last_shore: None, last_bed: None, levels: [0.0;5], sea_winds: None, sea_pools: Vec::new(), sea: 0.0, transitions: HashMap::new(), shore: None, lake: None, lap_origin: [0.0;3] } }
+    fn default() -> Self { Self { settings: Default::default(), marine: Default::default(), bed_origin: None, clips: vec![None; BANK.len()], next: 0, pending: None, serial: 0, previous: None, last_shore: None, last_bed: None, levels: [0.0;5], sea_winds: None, sea_pools: Vec::new(), sea: 0.0, transitions: HashMap::new(), shore: None, lake: None, lap_origin: [0.0;3], vehicle: Default::default(), last_vehicle: None } }
 }
 impl WaterSoundscape {
-    pub fn reset(&mut self) { self.marine = Default::default(); self.bed_origin = None; self.previous = None; self.last_shore = None; self.last_bed = None; self.levels = [0.0;5]; self.sea = 0.0; self.transitions.clear(); self.shore = None; self.lake = None; }
+    pub fn reset(&mut self) { self.marine = Default::default(); self.bed_origin = None; self.previous = None; self.last_shore = None; self.last_bed = None; self.levels = [0.0;5]; self.sea = 0.0; self.transitions.clear(); self.shore = None; self.lake = None; self.vehicle.reset(); }
     pub fn retry(&mut self) { self.next = 0; self.pending = None; self.clips.fill(None); self.reset(); }
     pub fn ready(&self, kind: &str) -> bool {
         BANK.iter().zip(&self.clips).any(|(def, clip)| def.kind == kind && clip.is_some())
@@ -106,7 +119,9 @@ impl WaterSoundscape {
                 Err(mpsc::TryRecvError::Disconnected) => {}
             }
         }
-        if self.next >= BANK.len() || (self.next >= BANK.len() - OPEN_SEA_CLIPS && self.sea_winds.is_none()) { return; }
+        let vehicles = BANK.len() - VEHICLE_CLIPS;
+        if self.next >= BANK.len() || (self.next >= vehicles - OPEN_SEA_CLIPS && self.sea_winds.is_none())
+            || (self.next >= vehicles && !self.vehicle.wanted()) { return; }
         let i = self.next;
         self.next += 1;
         if let Some(job) = assets.stage_decode(BANK[i].path) {
@@ -159,6 +174,9 @@ impl WaterSoundscape {
         backend.play_water_shot(SoundRequest { qpath: def.path.into(), entity, channel: 0, origin }, Arc::clone(sound), volume, pitch, limit);
         true
     }
+    pub fn report_vehicles(&mut self, sounds: &[crate::vehicle_fx::WaterSound]) {
+        if self.settings.enabled { for sound in sounds { self.vehicle.report(sound); } }
+    }
     pub fn update(&mut self, assets: &mut SoundAssets, backend: &mut AudioBackend, listener: Listener,
         depth: Option<f32>, oceans: &[([f32;3], [f32;3], f32)], mut collision: Option<&mut CollisionWorld>) {
         if !self.settings.enabled { return; }
@@ -169,6 +187,8 @@ impl WaterSoundscape {
             backend.stop_marine_shots();
         }
         self.marine.poll(assets, backend, self.settings, wet);
+        let seconds = self.last_vehicle.replace(Instant::now()).map_or(0.0, |last| last.elapsed().as_secs_f32().min(0.1));
+        if self.vehicle.wanted() { self.vehicle.update(&self.clips, backend, listener, self.settings.movement, seconds); }
         let deep = (depth.unwrap_or(0.0) / 12.0).clamp(0.0, 1.0);
         let unit = crate::ocean::OCEAN_UNITS_PER_METER;
         if let Some((entity, origin, was_wet)) = self.previous {

@@ -30,6 +30,11 @@
 //! authored foam minimum depth like the foam field (see
 //! `foam_field::authored_depth_range`); at the default it is the native
 //! 150..500 cm.
+//!
+//! Added (not Unreal): `ledge_keep`. The depth-averaged solver bends the
+//! surface over every step of the bed, however deep, and the curvature
+//! criterion then sprays at full strength. Over deep ledges most of those
+//! spawns are dropped at random; everything else emits as before.
 use super::foam_field::{self, EmissionInputs};
 
 const KERNEL: &str = include_str!("slang/secondary.slang");
@@ -72,6 +77,13 @@ pub const MIN_WATER_DEPTH: f32 = 0.0;
 pub const NORMAL_VELOCITY_MAGNITUDE: f32 = 100.0;
 pub const FLUID_VELOCITY_MAGNITUDE: f32 = 1.0;
 pub const VELOCITY_MULT: f32 = 1.0;
+
+/// Host addition, see `ledge_keep`. Centimetres: height of a bed step, and the
+/// water over its top, from which spray thins out and where it is thinnest.
+pub const LEDGE_STEP: [f32; 2] = [100.0, 300.0];
+pub const LEDGE_DEPTH: [f32; 2] = [240.0, 290.0];
+/// Share of the strongest spray that stays over a deep ledge.
+pub const LEDGE_SPRAY: f32 = 0.15;
 
 /// Seeds baked into the CalculateRandomRange* functions (ScriptUsage5).
 pub const SEED_FLOAT: i32 = 83030449;
@@ -142,7 +154,9 @@ pub mod material {
 
 /// The update kernel (bindings at group 0) with the generated constants.
 pub fn shader() -> String {
-    format!("{}\n{KERNEL}", library())
+    let range = |name: &str, v: [f32; 2]| format!("static const float2 {name} = float2({:?},{:?});", v[0], v[1]);
+    format!("{}\n{}\n{}\nstatic const float RIVER_SPRAY_LEDGE_KEEP = {LEDGE_SPRAY:?};\n{KERNEL}",
+        library(), range("RIVER_SPRAY_LEDGE_STEP", LEDGE_STEP), range("RIVER_SPRAY_LEDGE_DEPTH", LEDGE_DEPTH))
 }
 
 /// Particle layout, random numbers, LUTs and constants without bindings, for
@@ -282,6 +296,14 @@ pub fn emission(position: [f32; 3], water: WaterSample, depth_range: [f32; 2]) -
     }
 }
 
+/// Host addition: chance that an admitted spawn stays. `step` is the height
+/// between the highest and lowest bed around it, `over` the mean water over the
+/// upper part of that step (cm). Weak spray thins more, which softens the edge.
+pub fn ledge_keep(amount: f32, step: f32, over: f32) -> f32 {
+    let ledge = foam_field::criterion(step, LEDGE_STEP, 1.0) * foam_field::criterion(over, LEDGE_DEPTH, 1.0);
+    1.0 + (LEDGE_SPRAY * amount - 1.0) * ledge
+}
+
 /// WhiteWaterVelocityAndForce: under the surface the particle rides the
 /// projected surface velocity and buoyancy replaces the accumulated force.
 pub fn whitewater(position: [f32; 3], velocity: [f32; 3], force: [f32; 3], water: WaterSample) -> ([f32; 3], [f32; 3]) {
@@ -410,6 +432,14 @@ mod tests {
         assert!(emission([0.0; 3], shallow, RESTRICT_DEPTH).recycle);
         let authored = foam_field::authored_depth_range(0.0);
         assert!(!emission([0.0; 3], shallow, authored).recycle);
+    }
+
+    #[test]
+    fn only_deep_ledges_thin_the_spray() {
+        assert_eq!(ledge_keep(1.0, 0.0, 500.0), 1.0, "flat bed");
+        assert_eq!(ledge_keep(1.0, 500.0, 100.0), 1.0, "shallow ledge");
+        assert!((ledge_keep(1.0, 500.0, 400.0) - LEDGE_SPRAY).abs() < 1e-6);
+        assert!(ledge_keep(0.1, 500.0, 400.0) < 0.5 * LEDGE_SPRAY);
     }
 
     #[test]

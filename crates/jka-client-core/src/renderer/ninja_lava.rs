@@ -1,19 +1,22 @@
 //! r_lavaPromotion: Fluid Ninja lava replaces authored `surfaceparm lava` sheets,
 //! following the water-promotion convention. The upward-facing sheet of a lava
-//! brush (all of its stages) is skipped in every colour pass and redrawn from a
-//! subdivided copy with the private Fluid Ninja lava material
+//! brush (all of its stages) is skipped in every colour pass and redrawn on a
+//! mesh of its own with the private Fluid Ninja lava material
 //! (`jka_ninja::lava_material_slang`, FNL 2 Lava_Sparse). The authored flat sheet
 //! stays in the depth prepasses (AO, fog and Hi-Z inputs). Collision, contents
 //! and lava damage are untouched. Off (the default) allocates nothing.
 //!
-//! The subdivided mesh is split into world-space chunks culled by frustum, PVS and
-//! areamask; triangles the exposure mask proves to lie inside solid BSP leaves are not
-//! tessellated (their flat authored sheet in the depth prepass is inside solid too).
+//! A level pool is drawn on the water surfaces' CDLOD mesh (`sheet`). Others keep a subdivided
+//! copy of their triangles, split into world-space chunks culled by frustum, PVS and areamask;
+//! triangles the exposure mask proves to lie inside solid BSP leaves are not tessellated
+//! (their flat authored sheet in the depth prepass is inside solid too).
+pub mod bloom;
 pub mod exposure;
 pub mod lights;
 pub mod lod;
 pub mod trail;
 pub mod patch;
+mod sheet;
 pub mod spurt;
 pub(in crate::renderer) use patch::draw_fluid_patches;
 
@@ -53,6 +56,18 @@ fn store_unit(slot: &AtomicU32, value: f32) {
 }
 pub use spurt::{enabled as spurt_enabled, set_enabled as set_spurt_enabled,
     debug_mode as spurt_debug_mode, set_debug_mode as set_spurt_debug_mode};
+/// r_lavaMaterial: 0 the demo's lava sea, 1 its lava pools.
+static MATERIAL: AtomicBool = AtomicBool::new(false);
+pub fn lava_material() -> u8 { u8::from(MATERIAL.load(Ordering::Relaxed)) }
+pub fn set_lava_material(value: u8) { MATERIAL.store(value == 1, Ordering::Relaxed); }
+/// r_lavaRedLight: the melt's red light on its crust and steam, 0..2 (f32 bits, default 1).
+static RED_LIGHT: AtomicU32 = AtomicU32::new(0x3f80_0000);
+pub fn red_light() -> f32 { load_unit(&RED_LIGHT) }
+pub fn set_red_light(value: f32) {
+    RED_LIGHT.store(if value.is_finite() { value.clamp(0.0, 2.0) } else { 1.0 }.to_bits(), Ordering::Relaxed);
+}
+/// Lava_Sparse's red point lights, (255, 47, 0) sRGB in linear. `MELT_LIGHT` in ninja_lava_surface.slang.
+pub(in crate::renderer) const MELT_LIGHT: glam::Vec3 = glam::Vec3::new(1.0, 0.0284, 0.0);
 pub fn crust_flow() -> f32 { load_unit(&CRUST_FLOW) }
 pub fn set_crust_flow(value: f32) { store_unit(&CRUST_FLOW, value) }
 pub fn crust_viscosity() -> f32 { load_unit(&CRUST_VISCOSITY) }
@@ -154,29 +169,6 @@ pub(in crate::renderer) struct LavaFace {
     pub(in crate::renderer) hue: [f32; 3],
 }
 
-/// Most saturated colour cue among a surface's authored stages, as a hue with peak 1.
-/// Multiplicative (DstColor/Zero source) shadow stages, lightmaps and environment
-/// stages carry no body colour. Same stage colour as ocean promotion hints.
-fn source_hue(source: &DrawBatch, vertices: &[GpuVertex], textures: &[crate::materials::TextureData]) -> Option<([f32; 3], f32)> {
-    use crate::{materials::BlendFactor, scene::BlendMode};
-    if source.texture_is_lightmap || matches!(source.tc_gen, jka_assets::shader::TcGen::Environment)
-        || matches!(source.pipeline.blend, BlendMode::Custom(BlendFactor::DstColor | BlendFactor::Zero, _))
-    {
-        return None;
-    }
-    let color = crate::ocean::appearance::from_stage(source, vertices, textures).color;
-    let rgb = [color[0], color[1], color[2]];
-    if !rgb.iter().all(|c| c.is_finite()) { return None; }
-    let peak = rgb.iter().copied().fold(0.0f32, f32::max);
-    let low = rgb.iter().copied().fold(1.0f32, f32::min);
-    let saturation = if peak > 0.02 { (peak - low) / peak } else { 0.0 };
-    if saturation <= 0.08 { return None; }
-    // Mean texels are washed out by highlights: deepen the hue a little.
-    let boost = ((saturation * 1.35).min(1.0)) / saturation;
-    let hue = rgb.map(|c| ((peak + (c - peak) * boost) / peak).clamp(0.0, 1.0));
-    Some((hue, saturation * peak))
-}
-
 /// Upward-facing sheets of `surfaceparm lava` world surfaces, once per
 /// surface (sibling stages share the key). Same face test as water promotion.
 pub(in crate::renderer) fn collect_lava_faces(vertices: &[GpuVertex], sources: &[DrawBatch], acid: bool,
@@ -190,7 +182,7 @@ pub(in crate::renderer) fn collect_lava_faces(vertices: &[GpuVertex], sources: &
     let mut hues = std::collections::BTreeMap::new();
     if acid {
         for source in sources.iter().filter(|source| fluid_matches(source, acid) && is_upward_water_face(source, vertices)) {
-            if let Some((hue, score)) = source_hue(source, vertices, textures) {
+            if let Some((hue, score)) = crate::ocean::appearance::stage_hue(source, vertices, textures) {
                 let best = hues.entry(key(source)).or_insert((hue, score));
                 if score > best.1 { *best = (hue, score); }
             }
@@ -244,6 +236,7 @@ struct LavaVertex {
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct LavaParams {
+    /// x: material time; y: r_lavaMaterial (lava); zw: pawn-trail window centre.
     time_origin: [f32; 4],
     /// x: pawn-trail window (cm); y: crust flow reduction; z: any activity event live; w: acid emission.
     window: [f32; 4],
@@ -251,11 +244,25 @@ struct LavaParams {
     lod_times: [f32; 4],
     /// Acid: r_slimeColor rgb; w 1 when r_slimeSourceHints uses the pool's source hue.
     acid_color: [f32; 4],
+    /// x: the map has a light grid; y: its values are encoded; z: r_lavaRedLight (lava).
+    light_grid: [f32; 4],
+    /// Relit light where the grid has none.
+    open_light: [f32; 4],
+    /// `Renderer::relit_weather_sky`; zero on a map that is not relit.
+    sky: [[f32; 4]; 8],
+}
+
+/// The light volume the relit light is read from: the atlas, the grid's cells, its sampler and its place.
+#[derive(Clone, PartialEq)]
+struct LightVolume {
+    faces: wgpu::TextureView,
+    cells: wgpu::TextureView,
+    sampler: wgpu::Sampler,
+    info: wgpu::Buffer,
 }
 
 /// One mesh chunk: index range, WPO-expanded bounds and the BSP leaves it touches.
 struct LavaDraw {
-    body: u32,
     indices: Range<u32>,
     min: [f32; 3],
     max: [f32; 3],
@@ -266,14 +273,24 @@ struct LavaDraw {
 struct LavaMesh {
     faces: Arc<[LavaFace]>,
     exposure: Arc<LavaExposure>,
+    sheets: sheet::Sheets,
+    uneven: Option<UnevenMesh>,
+    /// LavaSteam FVOL boxes, one per lava body.
+    steam_boxes: Vec<SteamBox>,
+}
+
+/// The sheets that are not level, as a fixed mesh.
+struct UnevenMesh {
     vertex: wgpu::Buffer,
     index: wgpu::Buffer,
     draws: Vec<LavaDraw>,
     /// Chunks passing the main view's frustum/PVS this frame (set by `encode_ninja_lava`).
     visible: Vec<u32>,
-    clipmaps: lod::Clipmaps,
-    /// LavaSteam FVOL boxes, one per lava body.
-    steam_boxes: Vec<SteamBox>,
+}
+
+impl LavaMesh {
+    fn is_empty(&self) -> bool { self.sheets.is_empty() && self.uneven.is_none() }
+    fn in_view(&self) -> bool { self.sheets.in_view() || self.uneven.as_ref().is_some_and(|mesh| !mesh.visible.is_empty()) }
 }
 
 /// One LavaSteam FVOL box in UE world centimetres, with the map light at its sheet.
@@ -290,12 +307,21 @@ pub(in crate::renderer) struct SteamBox {
 struct LavaPipelines {
     /// World pass colour format, authored-glow (scene) format, sample count.
     target: (wgpu::TextureFormat, wgpu::TextureFormat, u32),
+    /// Level pools; `None` until a map has one.
+    sheet: Option<SheetPipelines>,
+    /// The others: surface and authored-glow source.
+    uneven: Option<[wgpu::RenderPipeline; 2]>,
+    /// r_showtris lava bit: lines in the world pass format, created on first use. Level pools, others.
+    wire: Option<[wgpu::RenderPipeline; 2]>,
+    wire_failed: bool,
+}
+
+struct SheetPipelines {
+    /// Nodes inside a pool, and those along its outline.
     surface: wgpu::RenderPipeline,
+    edge: wgpu::RenderPipeline,
     /// Authored-glow source: same geometry and emissive, no depth write.
     glow: wgpu::RenderPipeline,
-    /// r_showtris lava bit: depth-tested lines in the world pass format, created on first use.
-    wire: Option<wgpu::RenderPipeline>,
-    wire_failed: bool,
 }
 
 struct LavaGpu {
@@ -303,7 +329,10 @@ struct LavaGpu {
     lod_cache: lod::DisplacementCache,
     _inputs: Vec<super::textures::GpuImage>,
     _flow: super::textures::GpuImage,
+    /// The pool material's flow map (lava only).
+    _pool_flow: Option<super::textures::GpuImage>,
     _idle_sim: wgpu::Texture,
+    light: LightVolume,
     uniform: wgpu::Buffer,
     /// Group 1 with the idle pawn-trail texel; `NinjaLavaState::trail` holds the live one.
     bind_group: wgpu::BindGroup,
@@ -312,6 +341,8 @@ struct LavaGpu {
     flow_sampler: wgpu::Sampler,
     sim_sampler: wgpu::Sampler,
     layout: wgpu::PipelineLayout,
+    /// Group 2 of `sheet` and the pipeline layout with it.
+    sheet_layout: (wgpu::BindGroupLayout, wgpu::PipelineLayout),
     shader: SlangSource,
     pipelines: Option<LavaPipelines>,
     /// spawnlava / spawnslime surfaces; compiled while a patch of the kind exists.
@@ -343,6 +374,8 @@ pub(in crate::renderer) struct NinjaLavaState {
     lights: lights::LavaLights,
     /// enhanced water wake: NinjaLive_PawnTrail window.
     trail: trail::LavaTrail,
+    /// r_lavaBloom (lava only).
+    bloom: bloom::LavaBloom,
 }
 
 /// Field-only form of `Renderer::fluid_drawn_as_water`, for use while a pass
@@ -362,6 +395,8 @@ impl NinjaLavaState {
     /// patches it draws, so it must be set before slime promotion is ever toggled.
     pub(in crate::renderer) fn slime() -> Self { Self { acid: true, ..Default::default() } }
     pub(in crate::renderer) fn is_acid(&self) -> bool { self.acid }
+    /// Its material exists, so it reads the relit light volume.
+    pub(in crate::renderer) fn resident(&self) -> bool { self.gpu.is_some() }
     /// A developer patch of this kind is drawn with the material this frame.
     pub(in crate::renderer) fn patches_wanted(&self) -> bool { self.dynamic }
     /// Bubble `index`'s ember anchor (above its collapsing dome) and whether it is in the
@@ -539,7 +574,7 @@ impl NinjaLavaState {
 
     fn ready(&self) -> Option<(&LavaGpu, &LavaPipelines, &LavaMesh)> {
         let gpu = self.gpu.as_ref()?;
-        Some((gpu, gpu.pipelines.as_ref()?, self.mesh.as_ref().filter(|mesh| !mesh.draws.is_empty())?))
+        Some((gpu, gpu.pipelines.as_ref()?, self.mesh.as_ref().filter(|mesh| !mesh.is_empty())?))
     }
 }
 
@@ -649,7 +684,8 @@ impl Renderer {
             let world = self.world.as_ref();
             let grid = world.and_then(|world| world.entity_light_grid.as_ref());
             let visibility = world.and_then(|world| world.visibility.as_ref());
-            state.mesh = Some(build_mesh(&self.device, faces, exposure, grid, visibility));
+            let layout = &state.gpu.as_ref().expect("created above").sheet_layout.0;
+            state.mesh = Some(build_mesh(&self.device, &self.queue, layout, faces, exposure, grid, visibility));
             // Events and vents were placed on the old mesh.
             state.activity = Default::default();
             state.bubble_mode = false;
@@ -667,7 +703,7 @@ impl Renderer {
 
     /// Once per frame, before the colour passes, with the frame encoder and the
     /// world pass colour format: advances the tile generator and the material
-    /// clock, and selects the mesh chunks the main view can see (frustum, PVS,
+    /// clock, and selects the nodes and chunks the main view can see (frustum, PVS,
     /// areamask). Returns whether lava replaces the authored sheets this frame.
     #[allow(clippy::too_many_arguments)]
     pub(in crate::renderer) fn encode_ninja_lava(&mut self, encoder: &mut wgpu::CommandEncoder,
@@ -677,6 +713,15 @@ impl Renderer {
         if if acid { self.ninja_slime.dynamic } else { self.ninja_lava.dynamic } {
             self.prepare_fluid_patch(acid, target);
         }
+        self.sync_lava_light(acid);
+        let sky = self.relit_weather_sky();
+        // From above, of the sky alone: as ground debris takes open ground (weather.rs).
+        let open_light = self.relit_model_sky_sides().filter(|_| self.model_light_volume_live()).map_or([0.35; 3], |sides| {
+            let ambient = self.relight_ambient_target();
+            std::array::from_fn(|c| sides[2][c] + ambient[c])
+        });
+        let light_grid = self.world.as_ref().is_some_and(|world| world._static_light_grid.enabled);
+        let encoded_light = self.jk2_legacy_color;
         let state = if acid { &mut self.ninja_slime } else { &mut self.ninja_lava };
         let mut cache_needed = false;
         if let Some(mesh) = state.mesh.as_mut() {
@@ -685,30 +730,34 @@ impl Renderer {
             let pvs = visibility.filter(|_| self.pvs_mode != super::PvsMode::Off);
             let cluster = pvs.and_then(|vis| vis.cluster_at(crate::scene::jka_position(camera_position.to_array())));
             let area_mask = area_mask.filter(|_| cluster.is_some());
-            mesh.visible.clear();
-            for (index, draw) in mesh.draws.iter().enumerate() {
-                if lava_draw_visible(draw, pvs, cluster, area_mask, view_proj) {
-                    mesh.visible.push(index as u32);
-                    // Match the distance blend in ninja_lava_surface.slang. A chunk
-                    // straddling the threshold also needs a valid snapshot.
-                    if !cache_needed {
-                        let far = (camera_position - glam::Vec3::from_array(draw.min)).abs()
-                            .max((camera_position - glam::Vec3::from_array(draw.max)).abs());
-                        cache_needed = far.length_squared() > 4096.0 * 4096.0;
+            // Match the distance blend in ninja_lava_surface.slang. A node or chunk
+            // straddling the threshold also needs a valid snapshot.
+            cache_needed = mesh.sheets.update(&self.queue, camera_position, view_proj, pvs, cluster, area_mask) > 4096.0;
+            if let Some(uneven) = mesh.uneven.as_mut() {
+                uneven.visible.clear();
+                for (index, draw) in uneven.draws.iter().enumerate() {
+                    if lava_draw_visible(draw, pvs, cluster, area_mask, view_proj) {
+                        uneven.visible.push(index as u32);
+                        if !cache_needed {
+                            let far = (camera_position - glam::Vec3::from_array(draw.min)).abs()
+                                .max((camera_position - glam::Vec3::from_array(draw.max)).abs());
+                            cache_needed = far.length_squared() > 4096.0 * 4096.0;
+                        }
                     }
                 }
             }
-            mesh.clipmaps.update(&self.device, &self.queue, &mesh.exposure,
-                world.and_then(|world| world.entity_light_grid.as_ref()), visibility,
-                &mesh.draws, &mesh.visible, camera_position, view_proj, pvs, cluster, area_mask);
         }
         // Without an authored mesh (patches only) the authored sheet pipelines,
         // events, splashes and lights are not needed.
         let authored = state.mesh.is_some();
         let Some(gpu) = state.gpu.as_mut() else { return false; };
-        if authored && gpu.pipelines.as_ref().is_none_or(|p| p.target != target) {
-            match lava_pipelines(&self.device, &gpu.layout, &gpu.shader, target) {
-                Ok(pipelines) => gpu.pipelines = Some(pipelines),
+        let wanted = state.mesh.as_ref().map(|mesh| (!mesh.sheets.is_empty(), mesh.uneven.is_some()));
+        if let Some((level, uneven)) = wanted.filter(|&(level, uneven)| gpu.pipelines.as_ref().is_none_or(|p|
+            p.target != target || level && p.sheet.is_none() || uneven && p.uneven.is_none())) {
+            let scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let pipelines = gpu.pipelines(&self.device, target, level, uneven);
+            match jka_river::river_ninja::checked_scope(scope) {
+                Ok(()) => gpu.pipelines = Some(pipelines),
                 Err(error) => {
                     if !acid { self.ninja_fire.set_lava_bursts(&[], false); }
                     return fail_fluid(state, "Fluid pipelines failed", &error);
@@ -719,9 +768,11 @@ impl Renderer {
         if self.wireframe_mask & crate::ui::wireframe::LAVA != 0
             && self.device.features().contains(wgpu::Features::POLYGON_MODE_LINE)
         {
-            if let Some(pipelines) = gpu.pipelines.as_mut().filter(|p| p.wire.is_none() && !p.wire_failed) {
+            if gpu.pipelines.as_ref().is_some_and(|p| p.wire.is_none() && !p.wire_failed) {
                 let scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
-                let wire = lava_pipeline(&self.device, &gpu.layout, &gpu.shader, target.0, target.2, LavaPipelineKind::Wire);
+                let wire = [LavaPipelineKind::SheetWire, LavaPipelineKind::Wire]
+                    .map(|kind| gpu.pipeline(&self.device, target.0, target.2, kind));
+                let pipelines = gpu.pipelines.as_mut().expect("checked above");
                 match jka_river::river_ninja::checked_scope(scope) {
                     Ok(()) => pipelines.wire = Some(wire),
                     Err(error) => {
@@ -788,7 +839,7 @@ impl Renderer {
         let origin = window_centre.unwrap_or(eye_cm);
         let gpu = state.gpu.as_ref().expect("checked above");
         let params = LavaParams {
-            time_origin: [time, 0.0, origin[0], origin[1]],
+            time_origin: [time, if acid { 0.0 } else { f32::from(lava_material()) }, origin[0], origin[1]],
             window: [PAWN_TRAIL_WINDOW_CM, if acid { 0.0 } else { crust_flow() },
                 if activity.iter().any(|e| e.phase_strength[1] > 0.0) { 1.0 } else { 0.0 },
                 if acid { slime_emission() } else { 0.0 }],
@@ -798,6 +849,10 @@ impl Renderer {
                 let c = slime_color();
                 [c[0], c[1], c[2], f32::from(u8::from(slime_source_hints()))]
             } else { [0.0; 4] },
+            light_grid: [f32::from(u8::from(light_grid)), f32::from(u8::from(encoded_light)),
+                if acid { 0.0 } else { red_light() }, 0.0],
+            open_light: [open_light[0], open_light[1], open_light[2], 0.0],
+            sky: sky.unwrap_or_default(),
         };
         self.queue.write_buffer(&gpu.uniform, 0, bytemuck::bytes_of(&params));
         if !acid && authored {
@@ -809,6 +864,28 @@ impl Renderer {
         let active = state.ready().is_some();
         active_slot(acid).store(active, Ordering::Relaxed);
         active
+    }
+
+    /// The volume rain and ground debris read, or an empty one on a map without a light grid.
+    fn lava_light_volume(&self) -> Option<LightVolume> {
+        let models = &self.dynamic_model_renderer;
+        let grid = &self.world.as_ref()?._static_light_grid;
+        Some(LightVolume {
+            faces: models.irradiance_volume_view.clone(),
+            cells: if grid.enabled { &grid.lighting_view } else { &models.irradiance_volume_view }.clone(),
+            sampler: grid.sampler.clone(),
+            info: models.irradiance_volume_info_buffer.clone(),
+        })
+    }
+
+    /// Binds the light volume again after it was replaced (relight on or off, another map).
+    fn sync_lava_light(&mut self, acid: bool) {
+        let Some(light) = self.lava_light_volume() else { return; };
+        let state = if acid { &mut self.ninja_slime } else { &mut self.ninja_lava };
+        let Some(gpu) = state.gpu.as_mut().filter(|gpu| gpu.light != light) else { return; };
+        gpu.light = light;
+        gpu.bind_group = gpu.bind_group_for(&self.device, &gpu._idle_sim.create_view(&Default::default()));
+        state.trail.bind_group = None;
     }
 
     fn create_ninja_lava(&self, acid: bool) -> Result<LavaGpu, String> {
@@ -827,11 +904,13 @@ impl Renderer {
         };
         let simulation = images.simulation.iter().map(|spec| decode(&mut assets, spec)).collect::<Result<Vec<_>, _>>()?;
         let flow = decode(&mut assets, &images.flow_map)?;
+        let pool_flow = if acid { None } else { Some(decode(&mut assets, &images.pool_flow_map)?) };
 
         let scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
         let inputs: Vec<_> = simulation.iter()
             .map(|data| super::textures::upload_texture(&self.device, &self.queue, data)).collect();
         let flow = super::textures::upload_texture(&self.device, &self.queue, &flow);
+        let pool_flow = pool_flow.map(|data| super::textures::upload_texture(&self.device, &self.queue, &data));
         let views: [&wgpu::TextureView; jka_ninja::LAVA_SIM_IMAGES] = std::array::from_fn(|i| &inputs[i].view);
         let mut field = jka_ninja::LavaField::new(&self.device, &self.queue, views)?;
         field.set_acid_preset(acid);
@@ -850,7 +929,8 @@ impl Renderer {
         let uniform = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("Ninja lava params"),
             contents: bytemuck::bytes_of(&LavaParams { time_origin: [0.0; 4], window: [PAWN_TRAIL_WINDOW_CM, 0.0, 0.0, 0.0],
-                activity: [bytemuck::Zeroable::zeroed(); ACTIVITY_SLOTS], lod_times: [0.0; 4], acid_color: [0.0; 4] }),
+                activity: [bytemuck::Zeroable::zeroed(); ACTIVITY_SLOTS], lod_times: [0.0; 4], acid_color: [0.0; 4],
+                light_grid: [0.0; 4], open_light: [0.0; 4], sky: [[0.0; 4]; 8] }),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
         let sampler = |label, address, mip| self.device.create_sampler(&wgpu::SamplerDescriptor {
@@ -881,6 +961,16 @@ impl Renderer {
             ty: wgpu::BindingType::Sampler(kind),
             count: None,
         };
+        let volume_entry = |binding| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::VERTEX,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::D3,
+                multisampled: false,
+            },
+            count: None,
+        };
         let layout = self.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Ninja lava"),
             entries: &[
@@ -903,25 +993,51 @@ impl Renderer {
                 sampler_entry(6, wgpu::SamplerBindingType::Filtering),
                 texture_entry(7, true),
                 texture_entry(8, true),
+                texture_entry(9, true),
+                // Relit light, read per vertex.
+                volume_entry(10),
+                volume_entry(11),
+                wgpu::BindGroupLayoutEntry { visibility: wgpu::ShaderStages::VERTEX,
+                    ..sampler_entry(12, wgpu::SamplerBindingType::Filtering) },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 13,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
             ],
         });
         let idle_view = idle_sim.create_view(&Default::default());
+        let light = self.lava_light_volume().ok_or("no map")?;
         // Niagara sim render target: TA_Clamp, bilinear (outside the window = edge texels,
         // which the export's edge mask holds at the idle value).
         let sim_sampler = sampler("Ninja lava pawn trail", wgpu::AddressMode::ClampToEdge, wgpu::MipmapFilterMode::Nearest);
         let bind_group = lava_bind_group(&self.device, &layout, &uniform, field.tile_view(), &tile_sampler,
-            &flow.view, &flow_sampler, &idle_view, &sim_sampler, &lod_cache);
+            &flow.view, &flow_sampler, &idle_view, &sim_sampler, &lod_cache,
+            &pool_flow.as_ref().unwrap_or(&flow).view, &light);
         let pipeline_layout = self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("Ninja lava"),
             bind_group_layouts: &[Some(&self.camera_layout), Some(&layout)],
             immediate_size: 0,
         });
-        let shader = fluid_source(acid, "")?;
+        let sheet_group = sheet::layout(&self.device);
+        let sheet_pipeline_layout = self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("Ninja lava sheet"),
+            bind_group_layouts: &[Some(&self.camera_layout), Some(&layout), Some(&sheet_group)],
+            immediate_size: 0,
+        });
+        let shader = fluid_source(acid, concat!("#define CDLOD_LEVELS 8\n#define CDLOD_ROW(j) sheet.lod[j]\n#define CDLOD_DETAIL(w) 0.0\n",
+            include_str!("../shader_modules/slang/tidewater/djk_shared/cdlod.slang"), "\n",
+            slang_file!("effects/ninja_lava_sheet")))?;
         jka_river::river_ninja::checked_scope(scope)?;
         Ok(LavaGpu {
-            field, lod_cache, _inputs: inputs, _flow: flow, _idle_sim: idle_sim, uniform, bind_group,
+            field, lod_cache, _inputs: inputs, _flow: flow, _pool_flow: pool_flow, _idle_sim: idle_sim, light, uniform, bind_group,
             group_layout: layout, tile_sampler, flow_sampler, sim_sampler,
-            layout: pipeline_layout, shader, pipelines: None, patch: None, patch_resources: None,
+            layout: pipeline_layout, sheet_layout: (sheet_group, sheet_pipeline_layout), shader, pipelines: None, patch: None, patch_resources: None,
         })
     }
 }
@@ -930,22 +1046,46 @@ impl Renderer {
 /// adds (hydraulic patches, heat haze).
 pub(super) fn fluid_source(acid: bool, extra: &str) -> Result<SlangSource, String> {
     let material = jka_ninja::lava_material_slang().ok_or("Fluid Ninja is not included in this build")?;
-    Ok(SlangSource::new(&format!("{}\nstatic const bool FLUID_ACID = {acid};\n{extra}\n{material}",
-        slang_file!("effects/ninja_lava_surface"))))
+    Ok(SlangSource::new(&format!("{}\n{}\nstatic const bool FLUID_ACID = {acid};\n{extra}\n{material}",
+        slang_file!("effects/ninja_lava_surface"),
+        include_str!("../shader_modules/slang/sky_weather/djk_shared/relit_light_volume.slang"))))
 }
 
 impl LavaGpu {
     /// Group 1 with `sim` (the live pawn-trail export) at binding 5.
     fn bind_group_for(&self, device: &wgpu::Device, sim: &wgpu::TextureView) -> wgpu::BindGroup {
         lava_bind_group(device, &self.group_layout, &self.uniform, self.field.tile_view(), &self.tile_sampler,
-            &self._flow.view, &self.flow_sampler, sim, &self.sim_sampler, &self.lod_cache)
+            &self._flow.view, &self.flow_sampler, sim, &self.sim_sampler, &self.lod_cache,
+            &self._pool_flow.as_ref().unwrap_or(&self._flow).view, &self.light)
+    }
+
+    fn pipelines(&self, device: &wgpu::Device, target: (wgpu::TextureFormat, wgpu::TextureFormat, u32),
+        level: bool, uneven: bool) -> LavaPipelines {
+        let (world, scene, samples) = target;
+        LavaPipelines {
+            target,
+            sheet: level.then(|| SheetPipelines {
+                surface: self.pipeline(device, world, samples, LavaPipelineKind::SheetSurface),
+                edge: self.pipeline(device, world, samples, LavaPipelineKind::SheetEdge),
+                glow: self.pipeline(device, scene, samples, LavaPipelineKind::SheetGlow),
+            }),
+            uneven: uneven.then(|| [self.pipeline(device, world, samples, LavaPipelineKind::Surface),
+                self.pipeline(device, scene, samples, LavaPipelineKind::Glow)]),
+            wire: None,
+            wire_failed: false,
+        }
+    }
+
+    fn pipeline(&self, device: &wgpu::Device, format: wgpu::TextureFormat, samples: u32, kind: LavaPipelineKind) -> wgpu::RenderPipeline {
+        lava_pipeline(device, if kind.is_sheet() { &self.sheet_layout.1 } else { &self.layout }, &self.shader, format, samples, kind)
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn lava_bind_group(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, uniform: &wgpu::Buffer,
     tile: &wgpu::TextureView, tile_sampler: &wgpu::Sampler, flow: &wgpu::TextureView, flow_sampler: &wgpu::Sampler,
-    sim: &wgpu::TextureView, sim_sampler: &wgpu::Sampler, lod_cache: &lod::DisplacementCache) -> wgpu::BindGroup {
+    sim: &wgpu::TextureView, sim_sampler: &wgpu::Sampler, lod_cache: &lod::DisplacementCache,
+    pool_flow: &wgpu::TextureView, light: &LightVolume) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("Ninja lava"),
         layout,
@@ -959,13 +1099,19 @@ fn lava_bind_group(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, unifor
             wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::Sampler(sim_sampler) },
             wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(lod_cache.view(0)) },
             wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(lod_cache.view(1)) },
+            wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(pool_flow) },
+            wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::TextureView(&light.faces) },
+            wgpu::BindGroupEntry { binding: 11, resource: wgpu::BindingResource::TextureView(&light.cells) },
+            wgpu::BindGroupEntry { binding: 12, resource: wgpu::BindingResource::Sampler(&light.sampler) },
+            wgpu::BindGroupEntry { binding: 13, resource: light.info.as_entire_binding() },
         ],
     })
 }
 
-/// IEEE half bits for the finite, normal-or-zero idle texel values.
+/// IEEE half bits of a finite value.
 fn f32_to_f16_bits(value: f32) -> u16 {
-    if value == 0.0 { return 0; }
+    // Smaller is a half without full precision, and nothing here.
+    if value.abs() < 6.104e-5 { return 0; }
     let bits = value.to_bits();
     let sign = ((bits >> 16) & 0x8000) as u16;
     let exponent = ((bits >> 23) & 0xff) as i32 - 127 + 15;
@@ -986,15 +1132,6 @@ fn fail_fluid(state: &mut NinjaLavaState, what: &str, error: &str) -> bool {
     false
 }
 
-fn lava_pipelines(device: &wgpu::Device, layout: &wgpu::PipelineLayout, shader: &SlangSource,
-    target: (wgpu::TextureFormat, wgpu::TextureFormat, u32)) -> Result<LavaPipelines, String> {
-    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-    let surface = lava_pipeline(device, layout, shader, target.0, target.2, LavaPipelineKind::Surface);
-    let glow = lava_pipeline(device, layout, shader, target.1, target.2, LavaPipelineKind::Glow);
-    jka_river::river_ninja::checked_scope(scope)?;
-    Ok(LavaPipelines { target, surface, glow, wire: None, wire_failed: false })
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LavaPipelineKind {
     /// Main colour pass, BLEND_Opaque.
@@ -1003,30 +1140,47 @@ enum LavaPipelineKind {
     Glow,
     /// r_showtris: lines that ignore depth, no depth write.
     Wire,
+    /// The same on the CDLOD mesh. All but the surface inside a pool test its outline.
+    SheetSurface,
+    SheetEdge,
+    SheetGlow,
+    SheetWire,
+}
+impl LavaPipelineKind {
+    fn is_sheet(self) -> bool { matches!(self, Self::SheetSurface | Self::SheetEdge | Self::SheetGlow | Self::SheetWire) }
 }
 
 fn lava_pipeline(device: &wgpu::Device, layout: &wgpu::PipelineLayout, shader: &SlangSource,
     format: wgpu::TextureFormat, samples: u32, kind: LavaPipelineKind) -> wgpu::RenderPipeline {
     let attributes = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x3, 3 => Float32x3, 4 => Float32x3, 5 => Float32x3];
-    let (label, fragment, depth_write, depth_compare, polygon_mode) = match kind {
-        LavaPipelineKind::Surface => ("Ninja lava surface (BLEND_Opaque)", "lava_fragment", true,
-            super::camera_depth_compare(), wgpu::PolygonMode::Fill),
-        LavaPipelineKind::Glow => ("Ninja lava authored-glow source", "lava_glow_fragment", false,
-            super::camera_depth_compare(), wgpu::PolygonMode::Fill),
-        LavaPipelineKind::Wire => ("Ninja lava wireframe", "lava_wire_fragment", false,
-            wgpu::CompareFunction::Always, wgpu::PolygonMode::Line),
+    let (label, fragment) = match kind {
+        LavaPipelineKind::Surface => ("Ninja lava surface (BLEND_Opaque)", "lava_fragment"),
+        LavaPipelineKind::Glow => ("Ninja lava authored-glow source", "lava_glow_fragment"),
+        LavaPipelineKind::Wire => ("Ninja lava wireframe", "lava_wire_fragment"),
+        LavaPipelineKind::SheetSurface => ("Ninja lava sheet (BLEND_Opaque)", "lava_fragment"),
+        LavaPipelineKind::SheetEdge => ("Ninja lava sheet outline (BLEND_Opaque)", "lava_edge_fragment"),
+        LavaPipelineKind::SheetGlow => ("Ninja lava sheet authored-glow source", "lava_edge_glow_fragment"),
+        LavaPipelineKind::SheetWire => ("Ninja lava sheet wireframe", "lava_edge_wire_fragment"),
     };
+    use LavaPipelineKind::{SheetEdge, SheetSurface, SheetWire, Surface, Wire};
+    let depth_write = matches!(kind, Surface | SheetSurface | SheetEdge);
+    let (depth_compare, polygon_mode) = if matches!(kind, Wire | SheetWire) {
+        (wgpu::CompareFunction::Always, wgpu::PolygonMode::Line)
+    } else { (super::camera_depth_compare(), wgpu::PolygonMode::Fill) };
+    let uneven_buffers = [Some(wgpu::VertexBufferLayout {
+        array_stride: std::mem::size_of::<LavaVertex>() as u64,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &attributes,
+    })];
+    let sheet_buffers = [Some(blue_water_gpu::cdlod::GRID_LAYOUT), Some(blue_water_gpu::cdlod::NODE_LAYOUT)];
+    let (vertex, buffers): (_, &[_]) = if kind.is_sheet() { ("lava_sheet_vertex", &sheet_buffers) } else { ("lava_vertex", &uneven_buffers) };
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some(label),
         layout: Some(layout),
         vertex: wgpu::VertexState {
-            module: &shader.vertex(device, "lava_vertex"),
-            entry_point: Some("lava_vertex"),
-            buffers: &[Some(wgpu::VertexBufferLayout {
-                array_stride: std::mem::size_of::<LavaVertex>() as u64,
-                step_mode: wgpu::VertexStepMode::Vertex,
-                attributes: &attributes,
-            })],
+            module: &shader.vertex(device, vertex),
+            entry_point: Some(vertex),
+            buffers,
             compilation_options: Default::default(),
         },
         // MI TwoSided.
@@ -1054,8 +1208,7 @@ fn lava_pipeline(device: &wgpu::Device, layout: &wgpu::PipelineLayout, shader: &
     })
 }
 
-// Shared by the original mesh and native clipmap adapter. Keep static
-// map lighting identical at a given world position.
+/// The map's light at a place of the sheet: ambient, directed and the direction towards it.
 fn lava_vertex_light(grid: Option<&crate::scene::ClassicEntityLightGrid>, render: glam::Vec3)
     -> ([f32; 3], [f32; 3], [f32; 3]) {
     let mut origin = crate::scene::jka_position(render.to_array());
@@ -1078,16 +1231,19 @@ fn lava_draw_visible(draw: &LavaDraw, visibility: Option<&jka_assets::bsp::Visib
     pvs && aabb_intersects_clip_frustum(draw.min, draw.max, view_proj)
 }
 
-/// Subdivides every promoted sheet triangle into a regular barycentric grid so the
+/// Level pools go to `sheet`. Of the others, subdivides every sheet triangle into a regular barycentric grid so the
 /// material's world position offset has vertices to move (UE: dense plane mesh), then
 /// groups the triangles into `CHUNK_UNITS` world chunks per body. Triangles whose
 /// surroundings the exposure mask proves solid are dropped.
-fn build_mesh(device: &wgpu::Device, faces: Arc<[LavaFace]>, exposure: Arc<LavaExposure>,
+fn build_mesh(device: &wgpu::Device, queue: &wgpu::Queue, layout: &wgpu::BindGroupLayout, faces: Arc<[LavaFace]>, exposure: Arc<LavaExposure>,
     grid: Option<&crate::scene::ClassicEntityLightGrid>,
     visibility: Option<&jka_assets::bsp::Visibility>) -> LavaMesh {
     let edge = |a: [f32; 3], b: [f32; 3]| ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt();
     let longest = |t: &[[f32; 3]; 3]| edge(t[0], t[1]).max(edge(t[1], t[2])).max(edge(t[2], t[0]));
-    let count = |cell: f32| faces.iter().flat_map(|f| &f.triangles)
+    let mut level_light = vec![[0.0f32; 3]; exposure.bodies.len()];
+    let sheets = sheet::Sheets::new(device, queue, layout, &exposure, grid, visibility, &mut level_light);
+    let level = |face: usize| exposure.body_of_face.get(face).and_then(|&b| exposure.bodies.get(b as usize)).is_some_and(sheet::is_level);
+    let count = |cell: f32| faces.iter().enumerate().filter(|&(i, _)| !level(i)).flat_map(|(_, f)| &f.triangles)
         .map(|t| ((longest(t) / cell).ceil().clamp(1.0, MAX_SUBDIVISION as f32)).powi(2))
         .sum::<f32>();
     let total = count(CELL_UNITS);
@@ -1096,7 +1252,7 @@ fn build_mesh(device: &wgpu::Device, faces: Arc<[LavaFace]>, exposure: Arc<LavaE
     let mut chunks = std::collections::BTreeMap::<(u32, i32, i32), Vec<u32>>::new();
     let mut body_light = vec![([0.0f32; 3], 0usize); exposure.bodies.len()];
     let mut omitted = 0usize;
-    for (face_index, face) in faces.iter().enumerate() {
+    for (face_index, face) in faces.iter().enumerate().filter(|&(i, _)| !level(i)) {
         let first_vertex = vertices.len();
         let body = exposure.body_of_face.get(face_index).copied().unwrap_or(u32::MAX);
         // The mask cell plus one mesh cell around each centroid must be solid.
@@ -1154,7 +1310,7 @@ fn build_mesh(device: &wgpu::Device, faces: Arc<[LavaFace]>, exposure: Arc<LavaE
     }
     let mut indices = Vec::<u32>::with_capacity(chunks.values().map(Vec::len).sum());
     let mut draws = Vec::with_capacity(chunks.len());
-    for ((body, _, _), chunk) in chunks {
+    for chunk in chunks.into_values() {
         let first = indices.len() as u32;
         let mut min = [f32::INFINITY; 3];
         let mut max = [f32::NEG_INFINITY; 3];
@@ -1170,33 +1326,31 @@ fn build_mesh(device: &wgpu::Device, faces: Arc<[LavaFace]>, exposure: Arc<LavaE
             let (lo, hi) = exposure::bsp_bounds(min, max);
             vis.box_leaves(lo, hi)
         });
-        draws.push(LavaDraw { body, indices: first..indices.len() as u32, min, max, leaves });
+        draws.push(LavaDraw { indices: first..indices.len() as u32, min, max, leaves });
     }
     let steam_boxes: Vec<SteamBox> = exposure.bodies.iter().zip(&body_light).enumerate().map(|(index, (body, (sum, count)))| {
-        let light = sum.map(|v| v / (*count).max(1) as f32);
+        let light = if sheet::is_level(body) { level_light[index] } else { sum.map(|v| v / (*count).max(1) as f32) };
         steam_box(body.min, body.max, body.plane, light, index)
     }).collect();
-    let count = vertices.len().max(1) as f32;
-    let mean = |pick: fn(&LavaVertex) -> [f32; 3]| {
-        let sum = vertices.iter().fold([0.0f32; 3], |acc, v| { let x = pick(v); [acc[0] + x[0], acc[1] + x[1], acc[2] + x[2]] });
-        sum.map(|v| v / count)
-    };
-    log::info!("[NINJA LAVA] {} sheets in {} bodies, {} triangles in {} chunks ({omitted} inside solid omitted, cell {cell:.1} units), \
-        light grid {}: mean ambient {:.3?} directed {:.3?} toward-light {:.2?}",
-        faces.len(), exposure.bodies.len(), indices.len() / 3, draws.len(), if grid.is_some() { "present" } else { "missing" },
-        mean(|v| v.ambient), mean(|v| v.directed), mean(|v| v.light_dir));
-    let vertex = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("Ninja lava sheet vertices"),
-        contents: bytemuck::cast_slice(&vertices),
-        usage: wgpu::BufferUsages::VERTEX,
+    log::info!("[NINJA LAVA] {} sheets in {} bodies: {} level pools; uneven {} triangles in {} chunks ({omitted} inside solid \
+        omitted, cell {cell:.1} units), light grid {}, mean light {:.3?}",
+        faces.len(), exposure.bodies.len(), sheets.len(), indices.len() / 3, draws.len(),
+        if grid.is_some() { "present" } else { "missing" }, steam_boxes.first().map_or([0.0; 3], |b| b.light));
+    let uneven = (!draws.is_empty()).then(|| UnevenMesh {
+        vertex: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("Ninja lava sheet vertices"),
+            contents: bytemuck::cast_slice(&vertices),
+            usage: wgpu::BufferUsages::VERTEX,
+        }),
+        index: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("Ninja lava sheet indices"),
+            contents: bytemuck::cast_slice(&indices),
+            usage: wgpu::BufferUsages::INDEX,
+        }),
+        draws,
+        visible: Vec::new(),
     });
-    let index = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("Ninja lava sheet indices"),
-        contents: bytemuck::cast_slice(&indices),
-        usage: wgpu::BufferUsages::INDEX,
-    });
-    let clipmaps = lod::Clipmaps::new(cell, exposure.bodies.len());
-    LavaMesh { faces, exposure, vertex, index, draws, visible: Vec::new(), clipmaps, steam_boxes }
+    LavaMesh { faces, exposure, sheets, uneven, steam_boxes }
 }
 
 /// The LavaSteam cube over one lava body (renderer bounds `min`..`max`, plane height):
@@ -1219,12 +1373,14 @@ fn steam_box(min: [f32; 3], max: [f32; 3], plane: f32, light: [f32; 3], body: us
 }
 
 /// Draws the promoted lava inside a world colour pass (main scene, or the
-/// authored-glow source with `glow`). Leaves world geometry bound again.
+/// authored-glow source with `glow`). Leaves world geometry and `lighting`, the
+/// pass's group 2, bound again.
 pub(in crate::renderer) fn draw_ninja_lava<'a>(
     pass: &mut wgpu::RenderPass<'a>,
     state: &'a NinjaLavaState,
     camera_bind_group: &'a wgpu::BindGroup,
     world: &'a super::WorldGpu,
+    lighting: &'a wgpu::BindGroup,
     view_proj: Mat4,
     glow: bool,
 ) -> bool {
@@ -1232,50 +1388,60 @@ pub(in crate::renderer) fn draw_ninja_lava<'a>(
         return false;
     }
     let Some((_, pipelines, _)) = state.ready() else { return false; };
-    draw_lava_chunks(pass, state, if glow { &pipelines.glow } else { &pipelines.surface }, camera_bind_group, world, view_proj, Some(glow))
+    let sheet = pipelines.sheet.as_ref().map(|p| if glow { (&p.glow, &p.glow) } else { (&p.surface, &p.edge) });
+    let uneven = pipelines.uneven.as_ref().map(|p| &p[usize::from(glow)]);
+    draw_lava_mesh(pass, state, sheet, uneven, camera_bind_group, world, lighting, view_proj, Some(glow))
 }
 
-/// r_showtris lava bit, in the diagnostics pass: the chunks the colour pass drew.
+/// r_showtris lava bit, in the diagnostics pass: the mesh the colour pass drew.
 pub(in crate::renderer) fn draw_ninja_lava_wire<'a>(
     pass: &mut wgpu::RenderPass<'a>,
     state: &'a NinjaLavaState,
     camera_bind_group: &'a wgpu::BindGroup,
     world: &'a super::WorldGpu,
+    lighting: &'a wgpu::BindGroup,
     view_proj: Mat4,
 ) -> bool {
     if !active_slot(state.acid).load(Ordering::Relaxed) {
         return false;
     }
-    let Some(wire) = state.ready().and_then(|(_, pipelines, _)| pipelines.wire.as_ref()) else { return false; };
-    draw_lava_chunks(pass, state, wire, camera_bind_group, world, view_proj, None)
+    let Some([sheet, uneven]) = state.ready().and_then(|(_, pipelines, _)| pipelines.wire.as_ref()) else { return false; };
+    draw_lava_mesh(pass, state, Some((sheet, sheet)), Some(uneven), camera_bind_group, world, lighting, view_proj, None)
 }
 
-fn draw_lava_chunks<'a>(
+#[allow(clippy::too_many_arguments)]
+fn draw_lava_mesh<'a>(
     pass: &mut wgpu::RenderPass<'a>,
     state: &'a NinjaLavaState,
-    pipeline: &'a wgpu::RenderPipeline,
+    sheet: Option<(&'a wgpu::RenderPipeline, &'a wgpu::RenderPipeline)>,
+    uneven: Option<&'a wgpu::RenderPipeline>,
     camera_bind_group: &'a wgpu::BindGroup,
     world: &'a super::WorldGpu,
+    lighting: &'a wgpu::BindGroup,
     view_proj: Mat4,
     spurt_glow: Option<bool>,
 ) -> bool {
     let Some((gpu, _, mesh)) = state.ready() else { return false; };
-    pass.set_pipeline(pipeline);
     pass.set_bind_group(0, camera_bind_group, &[]);
     pass.set_bind_group(1, state.trail.bind_group.as_ref().unwrap_or(&gpu.bind_group), &[]);
-    pass.set_vertex_buffer(0, mesh.vertex.slice(..));
-    pass.set_index_buffer(mesh.index.slice(..), wgpu::IndexFormat::Uint32);
-    // `visible` is the main view's frustum/PVS selection; re-test the frustum in case
-    // a caller passes another view.
-    for draw in mesh.visible.iter().filter_map(|&i| mesh.draws.get(i as usize)) {
-        if !mesh.clipmaps.active(draw.body) && aabb_intersects_clip_frustum(draw.min, draw.max, view_proj) {
-            pass.draw_indexed(draw.indices.clone(), 0, 0..1);
+    if let Some((inside, edge)) = sheet { mesh.sheets.draw(pass, inside, edge); }
+    if let (Some(pipeline), Some(uneven)) = (uneven, mesh.uneven.as_ref()) {
+        pass.set_pipeline(pipeline);
+        pass.set_vertex_buffer(0, uneven.vertex.slice(..));
+        pass.set_index_buffer(uneven.index.slice(..), wgpu::IndexFormat::Uint32);
+        // `visible` is the main view's frustum/PVS selection; re-test the frustum in case
+        // a caller passes another view.
+        for draw in uneven.visible.iter().filter_map(|&i| uneven.draws.get(i as usize)) {
+            if aabb_intersects_clip_frustum(draw.min, draw.max, view_proj) {
+                pass.draw_indexed(draw.indices.clone(), 0, 0..1);
+            }
         }
     }
-    mesh.clipmaps.draw(pass, view_proj);
     if let Some(glow) = spurt_glow {
         state.spurts.draw(pass, camera_bind_group, &gpu.bind_group, glow);
     }
+    // The sheets have a group 2 of their own.
+    if sheet.is_some() { pass.set_bind_group(2, lighting, &[]); }
     pass.set_vertex_buffer(0, world.vertex_buffer.slice(..));
     pass.set_vertex_buffer(1, world.legacy_dlight_surface_id_buffer.slice(..));
     pass.set_index_buffer(world.index_buffer.slice(..), wgpu::IndexFormat::Uint32);

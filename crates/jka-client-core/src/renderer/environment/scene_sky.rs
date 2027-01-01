@@ -121,6 +121,7 @@ impl Renderer {
     pub(in crate::renderer) fn scene_sky_wanted(&self) -> bool {
         self.world.as_ref().is_some_and(|world| self.ocean_enabled && !world.ocean_surfaces.is_empty())
             || (self.ocean_settings.sea_haze && !self.map_water.is_empty()) || self.tornado.shown() || (self.sun_override && !self.live_rivers.is_empty())
+            || !self.source_rivers.is_empty()
     }
 
     /// Resolves this frame's sky and light. After Ponlai's display took the frame's camera: `clouds` says that it
@@ -128,7 +129,7 @@ impl Renderer {
     pub(in crate::renderer) fn tick_scene_sky(&mut self, encoder: &mut wgpu::CommandEncoder, area_mask: Option<&[u8; 32]>, clouds: bool) {
         if !self.scene_sky_wanted() || !self.scene_sky.ready(&mut self.pipeline_jobs, &self.device) { return; }
         // Water on a map without a sun is lit by its rooms and shows no sky but the map's.
-        let rooms = self.ocean.as_ref().is_some_and(crate::ocean::OceanGpu::lit_by_rooms);
+        let rooms = self.ocean.as_ref().is_some_and(crate::ocean::OceanGpu::lit_by_rooms) || self.source_rivers.lit_by_rooms();
         let mut light = self.scene_light();
         if rooms { light.intensity = 0.0; }
         let ponlai = self.ponlai_lights_scene() && !rooms;

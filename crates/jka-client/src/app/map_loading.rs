@@ -716,6 +716,8 @@ impl App {
     }
 
     pub(in crate::app) fn current_map_prepare_options(&self) -> scene::MapPrepareOptions {
+        let river = self.video.ocean_settings.river;
+        let (river_promotion, river_source) = scene::river_promotion::requested(river.mode, river.detection);
         scene::MapPrepareOptions {
             visual_only: false,
             patch_subdivisions_bits: self.video.patch_subdivisions.to_bits(),
@@ -724,7 +726,9 @@ impl App {
             grass: self.video.grass,
             grass_population: crate::grass::GrassPopulation::for_style(self.video.grass_style()),
             ocean: self.video.ocean,
-            river_promotion: scene::river_promotion::mode(),
+            river_promotion,
+            river_source,
+            deep_snow: scene::deep_snow::enabled(),
             client_physics: self.video.client_physics || self.video.breakables_enhanced,
             gen_normal_maps: self.video.gen_normal_maps,
             hmm: self.video.hmm,

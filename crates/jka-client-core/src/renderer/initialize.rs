@@ -917,6 +917,7 @@ impl Renderer {
         shadow_receiver_layout_entries.push(texture_entry_stages(41, wgpu::ShaderStages::FRAGMENT));
         // Promoted seabed (seabed.slang).
         shadow_receiver_layout_entries.extend(super::lighting::seabed::SeabedBinding::layout_entries(42));
+        shadow_receiver_layout_entries.extend(super::deep_snow::DeepSnowBinding::layout_entries(45));
         let shadow_receiver_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("JKA cascaded-shadow receiver layout"),
             entries: &shadow_receiver_layout_entries,
@@ -2315,6 +2316,7 @@ impl Renderer {
             scene_time: None,
             photo_capture_active: false,
             view_projection_gpu: None,
+            stylize: Default::default(),
             weather_server_time_ms: None,
             vanilla_water_tint_time_ms: None,
             river_wake_debug_subject: None,
@@ -2389,6 +2391,7 @@ impl Renderer {
             detail_auto_textures,
             ocean: None,
             live_rivers: Vec::new(),
+            source_rivers: Default::default(),
             river_promotion_claims: Vec::new(),
             river_promotion_active: 0,
             ninja_blood: Default::default(),
@@ -2411,6 +2414,7 @@ impl Renderer {
             snow_impacts: Arc::new(Vec::new()),
             river_ninja_history: None,
             river_ninja_entities: None,
+            deep_snow: None,
             river_ninja_textures: None,
             river_interaction: (false, 1.0),
             river_surface: None,
@@ -2420,6 +2424,8 @@ impl Renderer {
             dive_lamp_view: None,
             other_player_views: Default::default(),
             free_spectator: false,
+            fish_wariness: 1.0,
+            fish_alarm: None,
             speed_blur: 0.0,
             object_blur_sample: None,
             object_blur_serial: 0,
@@ -2431,6 +2437,9 @@ impl Renderer {
             marine_fish: Default::default(),
             life_shadows: Default::default(),
             thunderstorm: Default::default(),
+            vortex_trails: Default::default(),
+            vortex_smoke: Default::default(),
+            wing_vapor: Default::default(),
             tornado: Default::default(),
             ocean_sky_extend: true,
             ocean_sky_infinite: true,
@@ -2635,6 +2644,7 @@ impl Renderer {
             hdr_enabled: false,
             tone_mapping_enabled: false,
             tone_mapping_strength: 0.0,
+            tone_mapping_unreal: false,
             auto_exposure_enabled: false,
             auto_exposure_strength: 0.0,
             glow_mode: GlowMode::Off,
@@ -2719,7 +2729,6 @@ impl Renderer {
             sky_fractal_override: false,
             sky_backend: 0,
             ponlai_hour: 15.0,
-            ponlai_cache_root: jka_assets::pk3::dinurdojk_cache_directory(base).join("sky"),
             ponlai_selection: Default::default(),
         blue_water_environment: crate::blue_water_environment::Settings::default(),
             post_neutral_depth,

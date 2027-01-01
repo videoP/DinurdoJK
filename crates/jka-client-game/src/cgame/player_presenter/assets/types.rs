@@ -95,6 +95,8 @@ pub(in crate::cgame::player_presenter) struct ResolvedMaterial {
     /// of alpha test and blend mode. Ghoul2 pipelines cull back faces, so
     /// two-sided meshes receive reversed-winding triangles at load time.
     pub(in crate::cgame::player_presenter) two_sided: bool,
+    /// See `PlayerSurfaceAsset::no_passes`.
+    pub(in crate::cgame::player_presenter) no_passes: bool,
     /// Exact `glow` marker for the single-stage/base path.
     pub(in crate::cgame::player_presenter) authored_glow: bool,
     /// OpenJK renderer `shader->timeOffset`, in seconds.
@@ -109,6 +111,10 @@ pub(in crate::cgame::player_presenter) struct PlayerSurfaceAsset {
     /// Ghoul2/skin default state. Dismemberment keeps authored `*off` cap
     /// surfaces resident and force-enables them only after a server sever event.
     pub(in crate::cgame::player_presenter) default_visible: bool,
+    /// The authored shader has no stages (`textures/system/nodraw` on a hit box).
+    /// TaystJK sorts it SS_FOG: no passes and no shadow, unless the entity's
+    /// customShader replaces it. The mesh stays resident for that case.
+    pub(in crate::cgame::player_presenter) no_passes: bool,
     /// Ghoul2 hierarchy name. Kept so runtime surface on/off rules such as
     /// TaystJK cg_fpls can be applied without rebuilding the model.
     pub(in crate::cgame::player_presenter) surface_name: String,
@@ -243,7 +249,7 @@ fn blob_bind_radius(glm: &GlmModel, surfaces: &[PlayerSurfaceAsset]) -> Option<f
     let mut radius = 0.0_f32;
     for surface in &lod.surfaces {
         if !surfaces.iter().any(|asset| asset.surface_index == surface.surface_index
-            && asset.default_visible && matches!(asset.alpha_mode,
+            && asset.default_visible && !asset.no_passes && matches!(asset.alpha_mode,
                 DynamicModelAlphaMode::Opaque | DynamicModelAlphaMode::Mask |
                 DynamicModelAlphaMode::MaskBlend | DynamicModelAlphaMode::StageMaskBlend |
                 DynamicModelAlphaMode::BlendDepthWrite | DynamicModelAlphaMode::BlendUnlitDepthWrite)) {

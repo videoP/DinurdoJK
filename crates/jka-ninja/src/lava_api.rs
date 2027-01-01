@@ -24,6 +24,8 @@ pub struct LavaImages {
     pub simulation: [LavaImage; LAVA_SIM_IMAGES],
     /// Material FlowMapTexture.
     pub flow_map: LavaImage,
+    /// The lava pools' (`ninja_lava_pool_*`) FlowMapTexture.
+    pub pool_flow_map: LavaImage,
     /// LavaSteam Noise1Texture (3D).
     pub steam_noise: crate::FogImage,
 }
@@ -85,6 +87,10 @@ pub struct LavaTrailFrame<'a> {
 ///   sim: vec4<f32>, sim_normal: vec3<f32>, inputs)`: the same graph with the
 ///   VelocityDensityBuffer sample (RG velocity, B density) and its height normal
 ///   supplied by the host (`inputs.sim_uv` unused).
+///
+/// - `ninja_lava_pool_wpo_cm(sim_density, tile1_b, vertex_normal_ws)` and
+///   `ninja_lava_pool_surface_with_sim(...)`: the same for the demo's lava pools
+///   (`MI_Lava5_single_local_spotted1`), with `LavaImages::pool_flow_map`.
 ///
 /// Sample the tile map with the explicit level 0 (render target, no mips).
 pub const LAVA_MATERIAL_CONTRACT: () = ();

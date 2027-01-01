@@ -821,7 +821,7 @@ impl App {
         self.render_command(RenderCommand::SetRiverDebugMesh(mesh));
         if let Some((rivers, mode)) = shown {
             if mode == 0 {
-                self.push_console_line("^3This map was loaded without river promotion:^7 set r_riverPromotion 1, then vid_restart.".to_owned());
+                self.push_console_line("^3This map was loaded with its own rivers:^7 set r_rivers 1 or 2, then vid_restart.".to_owned());
             } else {
                 for line in debug::describe(&rivers) {
                     self.push_console_line(line);

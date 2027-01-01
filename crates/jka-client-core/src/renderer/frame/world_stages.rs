@@ -209,9 +209,9 @@ impl Renderer {
         // Promoted lava: the chunks the colour pass drew (own bit, like ocean).
         if mask & ui::wireframe::LAVA != 0 {
             crate::renderer::ninja_lava::draw_ninja_lava_wire(
-                pass, &self.ninja_lava, &self.camera_bind_group, world, view_proj);
+                pass, &self.ninja_lava, &self.camera_bind_group, world, lighting, view_proj);
             crate::renderer::ninja_lava::draw_ninja_lava_wire(
-                pass, &self.ninja_slime, &self.camera_bind_group, world, view_proj);
+                pass, &self.ninja_slime, &self.camera_bind_group, world, lighting, view_proj);
         }
 
         if capture_api_calls { info.perf_encode_calls.set_vertex_buffer = info.perf_encode_calls.set_vertex_buffer.saturating_add(1); }
@@ -407,11 +407,15 @@ impl Renderer {
                 }
             }
 
-            // Promoted lava replaces the authored glow stages it skipped above.
+            // Promoted lava replaces the authored glow stages it skipped above. With its own
+            // bloom it is drawn after this pass instead.
+            let lava_layer = self.ninja_lava.bloom_layer();
             if fluid_sheets {
                 {
-                    draw_ninja_lava(&mut glow_pass, &self.ninja_lava, &self.camera_bind_group, world, view_proj, true);
-                    draw_ninja_lava(&mut glow_pass, &self.ninja_slime, &self.camera_bind_group, world, view_proj, true);
+                    if lava_layer.is_none() {
+                        draw_ninja_lava(&mut glow_pass, &self.ninja_lava, &self.camera_bind_group, world, lighting, view_proj, true);
+                    }
+                    draw_ninja_lava(&mut glow_pass, &self.ninja_slime, &self.camera_bind_group, world, lighting, view_proj, true);
                 }
             }
             self.dynamic_model_renderer
@@ -420,7 +424,9 @@ impl Renderer {
             if self.ninja_lava.patches_wanted() || self.ninja_slime.patches_wanted() {
                 {
                     let water = self.river_surface.as_ref();
-                    draw_fluid_patches(&mut glow_pass, &self.ninja_lava, &self.live_rivers, water, &self.camera_bind_group, world, true);
+                    if lava_layer.is_none() {
+                        draw_fluid_patches(&mut glow_pass, &self.ninja_lava, &self.live_rivers, water, &self.camera_bind_group, world, true);
+                    }
                     draw_fluid_patches(&mut glow_pass, &self.ninja_slime, &self.live_rivers, water, &self.camera_bind_group, world, true);
                 }
             }
@@ -433,6 +439,36 @@ impl Renderer {
                 if let Some(reef) = self.world.as_ref().and_then(|w| w.reef.as_ref()) {
                     reef.draw_glow(&mut glow_pass, over_water);
                 }
+            }
+            drop(glow_pass);
+            if let Some(layer) = lava_layer {
+                if capture_api_calls { info.perf_encode_calls.render_passes = info.perf_encode_calls.render_passes.saturating_add(1); }
+                // The glow source's multisampled colour is free again once it is resolved.
+                let (color, resolve) = match glow_target.msaa_view.as_ref() {
+                    Some(msaa_view) => (msaa_view, Some(layer)),
+                    None => (layer, None),
+                };
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("Ninja lava bloom source"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: color, depth_slice: None, resolve_target: resolve,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: if resolve.is_some() { wgpu::StoreOp::Discard } else { wgpu::StoreOp::Store },
+                        },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &self.targets.depth_view,
+                        depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store }),
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes: None, occlusion_query_set: None, multiview_mask: None,
+                });
+                tile_cost::scissor(&mut pass, glow_target._texture.width(), glow_target._texture.height());
+                draw_ninja_lava(&mut pass, &self.ninja_lava, &self.camera_bind_group, world, lighting, view_proj, true);
+                draw_fluid_patches(&mut pass, &self.ninja_lava, &self.live_rivers, self.river_surface.as_ref(), &self.camera_bind_group, world, true);
+                drop(pass);
+                self.ninja_lava.encode_bloom(encoder);
             }
         }
     }

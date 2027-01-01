@@ -340,6 +340,8 @@ pub struct SurfaceMaterial {
     pub acid_slime: bool,
     /// Set on the copy the world packs for a shader with ground on the ocean's bed (`scene::seabed`).
     pub seabed: bool,
+    /// Its ground was raised to the depth its shader asks for (`scene::deep_snow`).
+    pub deep_snow: bool,
     /// Set on the copy the world packs for ground split over two shaders (`scene::ground_layers`).
     pub ground_layer: crate::scene::ground_layers::GroundLayer,
     /// Thermal evidence, independent from ordinary JKA Dynamic Glow:
@@ -454,6 +456,7 @@ impl Default for SurfaceMaterial {
             thermal_lava: false,
             acid_slime: false,
             seabed: false,
+            deep_snow: false,
             ground_layer: Default::default(),
             thermal_emission: 0,
             glass_promotion: false,
@@ -3523,20 +3526,23 @@ pub fn describe(
     let surface_light = (definition.surface_light > 0.0).then(|| {
         // q3map uses q3map_lightimage for emitter color when present; without
         // one, its shader info falls back to the surface image's average color.
-        let color_image = definition.light_image.as_deref().or_else(|| {
-            definition
-                .stages
-                .iter()
-                .filter(|stage| !stage_is_omitted(stage))
-                .map(|stage| stage.image.as_str())
-                .find(|image| !image.is_empty() && !image.starts_with('$'))
-        });
-        let color = color_image
-            .and_then(|path| {
+        // Retail paks omit some light images that only the map compiler read
+        // (textures/taspir/lava00): use the visible image for those too, not white.
+        let stage_image = definition
+            .stages
+            .iter()
+            .filter(|stage| !stage_is_omitted(stage))
+            .map(|stage| stage.image.as_str())
+            .find(|image| !image.is_empty() && !image.starts_with('$'));
+        let color_index = [definition.light_image.as_deref(), stage_image]
+            .into_iter()
+            .flatten()
+            .find_map(|path| {
                 preferred_source
                     .and_then(|source| textures.load_from_source(assets, path, false, source))
                     .or_else(|| textures.load(assets, path, false))
-            })
+            });
+        let color = color_index
             .and_then(|index| textures.images.get(index))
             .map(normalized_texture_average)
             .unwrap_or([1.0; 3]);
@@ -4027,6 +4033,7 @@ pub fn describe(
         thermal_lava: definition.lava,
         acid_slime: definition.slime,
         seabed: false,
+        deep_snow: false,
         ground_layer: Default::default(),
         thermal_emission: if definition.surface_light > 0.0 {
             3 // explicit authored area emitter; unlike glow, affects the whole material

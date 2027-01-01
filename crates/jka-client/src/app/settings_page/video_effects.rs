@@ -86,6 +86,20 @@ impl App {
         rows.cvar_slider("Wall mark count",
             "Retained authored EFX wall marks. Default 100; zero disables them. BSP marks appear only on markable surfaces.",
             "r_markcount", v.mark_count as f32, 0.0, 4096.0, 1.0);
+        rows.cvar_slider("Vehicle wingtip vortices",
+            "Condensation trails off the wingtips of flying vehicles in turns and pull-ups, strongest in tight ones. Higher is thicker and longer. 0 is off (no cost).",
+            "r_vehicleVortices", v.vehicle_vortices, 0.0, 2.0, 0.05);
+        rows.preset_key(R::Cvar("r_vehicleVortices"));
+        if jka_ninja::INCLUDED {
+            rows.cvar_choice("Vortex look",
+                "Smoke rolls up behind each wingtip, simulated by Fluid Ninja for the three nearest vehicles. Lines are thin and cheaper.",
+                "r_vehicleVortexSmoke", &[("0", "Lines"), ("1", "Smoke")], if v.vehicle_vortex_smoke { "1" } else { "0" });
+            rows.preset_key(R::Cvar("r_vehicleVortexSmoke"));
+            rows.disable_last(v.vehicle_vortices <= 0.0);
+        }
+        rows.cvar_choice("Vehicle wing vapor",
+            "Vapor condenses over the wings of flying vehicles in hard turns, thicker in harder ones. Only on models with flat wings, such as the X-wing and Z-95. Off has no cost.",
+            "r_vehicleWingVapor", &[("0", "Off"), ("1", "On")], if v.vehicle_wing_vapor { "1" } else { "0" });
         rows.cvar_choice("Force Speed trail",
             "Classic leaves two afterimages behind a player using Force Speed. Modern smears the model along its own movement and, while Motion blur is on, blurs the world more as you run.",
             "cg_speedTrail", &[("0", "Off"), ("1", "Classic"), ("2", "Modern")], &self.speed_trail.to_string());

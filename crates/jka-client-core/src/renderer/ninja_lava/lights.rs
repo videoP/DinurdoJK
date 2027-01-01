@@ -115,6 +115,8 @@ pub(in crate::renderer) fn tile_mapping(time: f32) -> [f32; 3] {
 /// molten = 1 - alpha (Color 2 share). 0 = black crust, MOLTEN_MAX = brightest.
 fn molten(b: f32) -> f32 {
     let b = if b.is_finite() { b.clamp(0.0, 1.0) } else { 0.0 };
+    // The pools' crust breaks up over a narrow span of density (fitted to its flow map's mean over B).
+    if super::lava_material() == 1 { return MOLTEN_MAX * smoothstep(0.5, 0.85, b); }
     (1.0 - 1.04 * (1.0 - 0.5 * b * b).powf(1.75)).clamp(0.0, 1.0)
 }
 

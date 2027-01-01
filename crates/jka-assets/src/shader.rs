@@ -492,6 +492,9 @@ pub struct Shader {
     /// Explicit `material` / `q3map_material` name, also used by model shaders
     /// that have no compiled BSP surface flags.
     pub material_name: Option<String>,
+    /// `q3map_dinurdoSnowDepth <units>`: how high the snow lies on this snow material.
+    /// The `q3map` prefix keeps stock renderers and map compilers reading the shader.
+    pub snow_depth: Option<f32>,
     pub cull: String,
     /// Classic id Tech 3 portal/mirror surface. The renderer can use this as
     /// an authored planar-reflection mask instead of guessing from gloss.
@@ -1571,6 +1574,10 @@ fn parse_shader_directive(
                 .filter(|value| value.is_finite() && *value > 0.0);
         }
         "q3map_nofog" => shader.no_fog = true,
+        "q3map_dinurdosnowdepth" => {
+            shader.snow_depth = args.first().and_then(|value| value.parse::<f32>().ok())
+                .filter(|value| value.is_finite() && *value > 0.0);
+        }
         "q3map_dinurdopromoted" if !first.is_empty() => {
             // A second token other than `none`/`-` is the
             // replacement shader; keep its authored spelling.

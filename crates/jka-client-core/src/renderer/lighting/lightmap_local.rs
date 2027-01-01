@@ -83,6 +83,28 @@ pub(in crate::renderer) fn scaled_bake_source(mut light: scene::DynamicLight, ma
     light
 }
 
+/// The same lamp at the highest strength step and without the faint-light
+/// cutoff. Its visibility is traced once and serves every strength below it.
+pub(super) fn trace_source(light: &scene::DynamicLight, mask: u32, estimate: f32) -> scene::DynamicLight {
+    let mut out = scaled_bake_source(*light, mask, [crate::ui::MAP_LIGHT_GAIN_MAX; 4], estimate);
+    out.shader_promotion_mask = 0;
+    out.shadow_power = 0.0;
+    out.color = [1.0; 3];
+    out
+}
+
+/// Unshadowed light of a lamp at its own strength and as its `trace_source`.
+pub(super) fn strength_pair(light: &scene::DynamicLight, source: &scene::DynamicLight, shape: Option<&scene::LampShape>, p: Vec3, n: Vec3) -> (f32, f32) {
+    let traced = fixture_unoccluded(source, shape, p, n);
+    if traced <= 0.0 { return (0.0, 0.0); }
+    let shown = match bake_quad(light, shape) {
+        // The polygon integral is identical; only the envelopes differ.
+        Some(q) => traced * quad_scale(light, q, p) / quad_scale(source, q, p),
+        None => fixture_unoccluded(light, shape, p, n),
+    };
+    (shown, traced)
+}
+
 /// Zero power would switch `local_shadow_importance` to its point-light
 /// fallback; a lamp fitted to zero light keeps a negligible positive power.
 pub(in crate::renderer) fn shadow_gain(gain: f32) -> f32 { gain.max(1.0e-4) }
@@ -301,6 +323,17 @@ pub(super) fn quad_bake_grid(x: f32, y: f32) -> (u32, u32) {
     (axis(x, nx), axis(y, ny))
 }
 
+/// Strength and envelope of a rectangle lamp: all of its irradiance except the
+/// polygon integral.
+fn quad_scale(light: &scene::DynamicLight, q: scene::LampQuad, p: Vec3) -> f32 {
+    let ln=Vec3::from_array(light.emitter_normal).normalize_or_zero();
+    let distance=(Vec3::from_array(q.center)+ln*8.0-p).length();
+    let radius=quad_radius(light,q);
+    if distance>=radius {return 0.0;}
+    3.0*light.intensity/(4.0*Vec3::from_array(q.axis_x).length().max(1.0)*q.half_y.max(1.0))
+        *(1.0-(distance/radius).powi(8)).clamp(0.0,1.0)
+}
+
 /// Analytic unoccluded reference for the source-photon density estimator.
 /// Same rectangle normalization, cutoff and piece weights as receiver tracing.
 pub(super) fn fixture_unoccluded(light: &scene::DynamicLight, shape: Option<&scene::LampShape>, p: Vec3, n: Vec3) -> f32 {
@@ -308,17 +341,39 @@ pub(super) fn fixture_unoccluded(light: &scene::DynamicLight, shape: Option<&sce
         let ln=Vec3::from_array(light.emitter_normal).normalize_or_zero();
         let center=Vec3::from_array(q.center);
         if !light.emitter_two_sided && (p-center).dot(ln)<=0.0 {return 0.0;}
-        let distance=(center+ln*8.0-p).length();
-        let radius=quad_radius(light,q);
-        if distance>=radius {return 0.0;}
+        let scale=quad_scale(light,q,p);
+        if scale<=0.0 {return 0.0;}
         let ex=Vec3::from_array(q.axis_x);
         let ey=ln.cross(ex.normalize_or_zero())*q.half_y;
-        let scale=3.0*light.intensity/(4.0*ex.length().max(1.0)*q.half_y.max(1.0))
-            *(1.0-(distance/radius).powi(8)).clamp(0.0,1.0);
         return quad_form_factor(center,ex,ey,p,n)*scale;
     }
     let pieces=shape.filter(|_| light.falloff==scene::DynamicLightFalloff::InverseSquare).map_or(&[][..],|s|s.pieces.as_slice());
     if pieces.is_empty() {irradiance(light,p,n)} else {pieces.iter().map(|piece|irradiance(&piece_light(light,piece),p,n)).sum()}
+}
+
+fn quad_cell(center: Vec3, [sx, sy]: [Vec3; 2], [nx, ny]: [u32; 2], ix: u32, iy: u32) -> Vec3 {
+    center + sx*(2.0*ix as f32+1.0-nx as f32) + sy*(2.0*iy as f32+1.0-ny as f32)
+}
+
+/// Every point of a lamp that `fixture_irradiance` can look for from `p` at
+/// aa 0, in a fixed order. Strength and colour change neither.
+pub(super) fn fixture_targets(light: &scene::DynamicLight, shape: Option<&scene::LampShape>, p: Vec3, out: &mut Vec<Vec3>) {
+    out.clear();
+    if let Some(q) = bake_quad(light, shape) {
+        let ln = Vec3::from_array(light.emitter_normal).normalize_or_zero();
+        let center = Vec3::from_array(q.center);
+        let ex = Vec3::from_array(q.axis_x);
+        let ey = ln.cross(ex.normalize_or_zero()) * q.half_y;
+        let (nx,ny) = quad_bake_grid(ex.length(),q.half_y);
+        let cell = [ex/nx as f32, ey/ny as f32];
+        let offset = ln * if (p-center).dot(ln) >= 0.0 { 0.1 } else { -0.1 };
+        for iy in 0..ny { for ix in 0..nx { out.push(quad_cell(center, cell, [nx, ny], ix, iy)+offset); } }
+        return;
+    }
+    let pieces = shape.filter(|_| light.falloff == scene::DynamicLightFalloff::InverseSquare)
+        .map_or(&[][..], |s| s.pieces.as_slice());
+    if pieces.is_empty() { out.push(Vec3::from_array(light.position)); }
+    else { out.extend(pieces.iter().map(|piece| Vec3::new(piece[0], piece[1], piece[2]))); }
 }
 
 /// Returns unoccluded and visible irradiance in engine lightmap units. The
@@ -343,9 +398,7 @@ pub(super) fn fixture_irradiance(light: &scene::DynamicLight, shape: Option<&sce
         // Refine emitter-space visibility independently of receiver-space AA.
         // The original 16-cell pilot remains the cheap fully-lit/blocked path.
         let offset = ln * if side >= 0.0 { 0.1 } else { -0.1 };
-        let cell_center = |ix: u32, iy: u32| {
-            center + sx*(2.0*ix as f32+1.0-nx as f32) + sy*(2.0*iy as f32+1.0-ny as f32)
-        };
+        let cell_center = |ix: u32, iy: u32| quad_cell(center, [sx, sy], [nx, ny], ix, iy);
         let mut pilot = [(0.0f32, 0.0f32); 16];
         let mut total = 0.0; let mut visible = 0.0;
         let full = quad_form_factor(center,ex,ey,p,n)*scale;
@@ -473,9 +526,16 @@ mod tests {
         let l = scene::DynamicLight {position:[0.0;3],color:[1.0;3],radius:64.0,intensity:4.0,shadow_power:1.0,
             falloff:scene::DynamicLightFalloff::InverseSquare,surface_lighting:true,emitter_normal:[0.0,1.0,0.0],emitter_two_sided:false,
             angle_attenuation:true,angle_scale:0.0,extra_distance:4.0,shader_promotion_mask:crate::materials::SHADER_LIGHT_GLOW};
-        let bright = scaled_bake_source(l,crate::materials::SHADER_LIGHT_GLOW,[6,0,0,0],1.0);
-        assert_eq!((bright.color,bright.intensity),(l.color,200.0));
-        assert!((bright.radius - (200.0_f32*255.0).sqrt()).abs() < 1e-3);
+        let bright = scaled_bake_source(l,crate::materials::SHADER_LIGHT_GLOW,[5,0,0,0],1.0);
+        assert_eq!((bright.color,bright.intensity),(l.color,100.0));
+        assert!((bright.radius - (100.0_f32*255.0).sqrt()).abs() < 1e-3);
+        // The traced lamp is the same at every strength and the pair recovers each one.
+        let source = trace_source(&l,crate::materials::SHADER_LIGHT_GLOW,1.0);
+        assert_eq!((source.intensity,source.radius),(bright.intensity,bright.radius));
+        let (p,n) = (Vec3::new(3.0,20.0,0.0),-Vec3::Y);
+        for (lamp,expected) in [(l,irradiance(&l,p,n)),(bright,irradiance(&bright,p,n))] {
+            assert_eq!(strength_pair(&lamp,&source,None,p,n).0,expected);
+        }
     }
     #[test]
     fn world_flare_provenance_does_not_enable_other_source_classes() {

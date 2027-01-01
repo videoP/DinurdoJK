@@ -236,6 +236,7 @@ impl App {
             .and_then(|session| session.race_timer_ui.clone());
         let mut vote_line = self.vote_hud_line();
         let mut crosshair_target = self.crosshair_target.clone();
+        crosshair_target.spread = self.spear_gun_spread();
         let mut surface_inspector = self.surface_inspector.clone();
         let mut speedometer = self.speedometer_ui.clone();
         let scoreboard = self.visible_scoreboard();
@@ -426,6 +427,9 @@ impl App {
             // loading HUD must never replace the editing canvas.
             loading,
             update_notice: self.native_update_notice_ui(),
+            dialog: self.native_dialog.view.clone(),
+            footer_tip: self.native_dialog.tip.clone()
+                .filter(|_| self.front_end && self.egui_display_overlay() == OverlayMode::Video),
             shader_compile_hud: None, // Render thread owns worker progress.
             sun_bake_progress: self.sun_bake_progress.and_then(|(completed, stage)| {
                 (!matches!(stage, crate::renderer::SunBakeStage::Off | crate::renderer::SunBakeStage::Ready | crate::renderer::SunBakeStage::Fallback | crate::renderer::SunBakeStage::Failed))

@@ -4,26 +4,61 @@ use jka_assets::{
     bsp::{Bsp, Mesh, SurfaceKind, SURF_NODRAW, SURF_SKY},
     shader::{Shader, TcGen, TcMod},
 };
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::atomic::{AtomicU8, Ordering},
-};
+use std::collections::{BTreeMap, BTreeSet};
 
 pub mod debug;
+pub(in crate::scene) mod flow;
 pub mod ownership;
 pub mod plan;
 
-/// `r_riverPromotion`.
-pub const REPLACE: u8 = 1;
-pub const PREVIEW: u8 = 2;
+/// `r_rivers`: who draws the map's rivers.
+pub const VANILLA: u8 = 0;
+/// Source water that runs along the painted flow, without a simulation (`flow`).
+pub const SOURCE: u8 = 1;
+/// The simulated river (Fluid Ninja).
+pub const NINJA: u8 = 2;
 
-static MODE: AtomicU8 = AtomicU8::new(0);
-pub fn mode() -> u8 {
-    MODE.load(Ordering::Relaxed)
+/// How rivers are recognised (`r_riverDetection` + 1; 0 is off). Conservative takes channels and fast painted
+/// flow; aggressive also wide water with weaker signs of a river. Preview finds what aggressive finds and keeps
+/// the authored water.
+pub const CONSERVATIVE: u8 = 1;
+pub const AGGRESSIVE: u8 = 2;
+pub const PREVIEW: u8 = 3;
+
+/// The mode takes the authored water over.
+pub fn replaces(mode: u8) -> bool {
+    matches!(mode, CONSERVATIVE | AGGRESSIVE)
 }
-pub fn set_mode(mode: u8) {
-    MODE.store(mode.min(PREVIEW), Ordering::Relaxed);
+
+/// What the cvars ask of the map loader: `MapPrepareOptions::river_promotion` and `river_source`.
+pub fn requested(rivers: u8, detection: u8) -> (u8, bool) {
+    let mode = (detection + 1).min(PREVIEW);
+    match rivers {
+        VANILLA => (0, false),
+        // There is nothing to preview without a simulation.
+        SOURCE => (mode.min(AGGRESSIVE), true),
+        _ => (mode, false),
+    }
 }
+
+/// `r_rivers` of a map that was prepared with these options, and `r_riverDetection` unless it has no rivers.
+pub fn cvars(mode: u8, source: bool) -> (u8, Option<u8>) {
+    match (mode, source) {
+        (0, _) => (VANILLA, None),
+        (_, false) => (NINJA, Some(mode - 1)),
+        (_, true) => (SOURCE, Some(mode - 1)),
+    }
+}
+
+/// Painted speed (units/s) that makes water a river whatever its shape.
+/// Lakes on the stock maps drift at up to 64, the fast river of t3_hevil at 154.
+const FAST_FLOW: f32 = 96.0;
+/// Small pools are often painted with a fast scroll too.
+const FAST_FLOW_AREA: f32 = 512.0 * 512.0;
+/// Painted speed below which the scroll says nothing.
+const SLOW_FLOW: f32 = 12.0;
+/// Painted stages and faces must agree on a heading this well to steer water.
+const STEADY_FLOW: f32 = 0.9;
 
 impl crate::scene::PreparedMap {
     /// The map's river plans are gone: its water may be promoted by the ocean again.
@@ -55,10 +90,22 @@ pub(super) struct Face {
     pub complete: bool,
     pub min: [f32; 3],
     pub max: [f32; 3],
+    /// Seen from above.
     pub area: f32,
+    /// True area, vertical triangles included.
+    pub surface_area: f32,
 }
 
 impl Face {
+    /// Water coming down, also where a curved sheet spans more ground than it drops.
+    fn falls(&self) -> bool {
+        let drop = self.max[2] - self.min[2];
+        drop > 96.0 && (self.is_fall() || self.surface_area > self.area * 2.0)
+    }
+    fn flat(&self) -> bool {
+        self.max[2] - self.min[2] < 2.0
+    }
+
     fn is_fall(&self) -> bool {
         self.max[2] - self.min[2] > (self.max[0] - self.min[0]).max(self.max[1] - self.min[1])
     }
@@ -75,6 +122,16 @@ pub(super) struct Body {
     pub speed: f32,
     pub evidence: usize,
     pub candidate: bool,
+    /// Wide water: its ends follow the flow, not the shape of a channel.
+    pub wide: bool,
+}
+
+impl Body {
+    /// The painted scroll is strong and even enough to steer the water.
+    fn steered(&self, mode: u8) -> bool {
+        let slowest = if mode == CONSERVATIVE { FAST_FLOW } else { SLOW_FLOW };
+        self.coherence >= STEADY_FLOW && self.speed >= slowest
+    }
 }
 
 fn vec3(bytes: &[u8]) -> Option<[f32; 3]> {
@@ -110,6 +167,10 @@ fn static_origins(bsp: &Bsp) -> BTreeMap<u32, [f32; 3]> {
             .get(b"classname")
             .is_some_and(|s| s.eq_ignore_ascii_case(b"func_static"))
         {
+            continue;
+        }
+        // A named one can be switched off by the map.
+        if entity.get(b"targetname").is_some_and(|name| !name.is_empty()) {
             continue;
         }
         if entity
@@ -245,6 +306,7 @@ fn collect_faces(
                 min: [f32::INFINITY; 3],
                 max: [f32::NEG_INFINITY; 3],
                 area: 0.0,
+                surface_area: 0.0,
             };
             for ids in mesh.indices[batch.indices.clone()].chunks_exact(3) {
                 let v = [0, 1, 2].map(|i| mesh.vertices[ids[i] as usize]);
@@ -264,6 +326,9 @@ fn collect_faces(
                         face.max[i] = face.max[i].max(p[i]);
                     }
                 }
+                let [a, b] = [1, 2].map(|k| -> [f32; 3] { std::array::from_fn(|i| points[k][i] - points[0][i]) });
+                face.surface_area += 0.5
+                    * (a[1] * b[2] - a[2] * b[1]).hypot(a[2] * b[0] - a[0] * b[2]).hypot(a[0] * b[1] - a[1] * b[0]);
                 // Vertical water can mark a spill into a reach, but has no
                 // footprint in a height field and must keep its authored draw.
                 if area < 0.01 {
@@ -339,7 +404,13 @@ fn components(faces: Vec<Face>) -> Vec<Vec<Face>> {
                         && f.area > 1_000_000.0
                         && f.max[2] - f.min[2] < 2.0
                 };
-                if broad(a) != broad(b) || a.is_fall() != b.is_fall() {
+                // The map compiler cuts one flat sheet into wide and narrow pieces.
+                let one_sheet = a.shader == b.shader
+                    && a.model == b.model
+                    && a.flat()
+                    && b.flat()
+                    && (a.min[2] - b.min[2]).abs() < 1.0;
+                if broad(a) != broad(b) && !one_sheet || a.is_fall() != b.is_fall() {
                     continue;
                 }
                 let count = shared.entry((i, j)).or_default();
@@ -392,6 +463,7 @@ pub(super) fn detect(
     inline: &Mesh,
     inline_models: &[u32],
     library: &BTreeMap<String, Shader>,
+    mode: u8,
 ) -> Result<Vec<Body>, String> {
     let markers = water_markers(bsp);
     let mut bodies = Vec::new();
@@ -432,9 +504,8 @@ pub(super) fn detect(
         let drop = max[2] - min[2];
         // A geometry prior plus at least one independent motion/elevation/FX
         // signal. Names are reported, never sufficient to select a river.
-        let candidate = drop <= extent
-            && extent >= 384.0
-            && area >= 8192.0
+        let sized = drop <= extent && extent >= 384.0 && area >= 8192.0;
+        let channel = sized
             && ((elongation >= 3.5
                 && (coherence >= 0.55 && speed >= 12.0 || drop >= 32.0 || evidence >= 3))
                 || (elongation >= 2.0 && drop >= 128.0 && coherence >= 0.55));
@@ -447,8 +518,33 @@ pub(super) fn detect(
             coherence,
             speed,
             evidence,
-            candidate,
+            candidate: channel,
+            wide: false,
         });
+        let body = bodies.last_mut().expect("just pushed");
+        body.wide = sized && !channel && body.coherence >= STEADY_FLOW && body.speed >= FAST_FLOW
+            && area >= FAST_FLOW_AREA;
+        body.candidate |= body.wide;
+    }
+    if mode != CONSERVATIVE {
+        // Slow wide water needs a second sign of a river: water sounds, effects or a waterfall.
+        let falls: Vec<_> = bodies.iter().flat_map(|b| &b.faces).filter(|f| f.falls()).map(|f| (f.min, f.max)).collect();
+        for body in bodies.iter_mut().filter(|b| !b.candidate) {
+            let extent = (body.max[0] - body.min[0]).max(body.max[1] - body.min[1]);
+            let flows = body.max[2] - body.min[2] <= extent
+                && extent >= 384.0
+                && body.area >= 8192.0
+                && body.coherence >= STEADY_FLOW
+                && body.speed >= SLOW_FLOW;
+            let fed = || body.faces.iter().any(|f| falls.iter().any(|(min, max)| {
+                let near = |k: usize| f.min[k] <= max[k] + 64.0 && f.max[k] >= min[k] - 64.0;
+                f.flat() && near(0) && near(1) && ((f.min[2] - min[2]).abs() < 64.0 || (f.min[2] - max[2]).abs() < 64.0)
+            }));
+            if flows && (body.evidence > 0 || fed()) {
+                body.candidate = true;
+                body.wide = true;
+            }
+        }
     }
     Ok(bodies)
 }

@@ -1,5 +1,6 @@
 // DJK_ROW_MAJOR
 #include "full_compat.slang"
+#include "djk_shared/ninja_lava_relief.slang"
 struct Camera {
     float4x4 view_proj;
     float4 camera_pos_time;
@@ -14,6 +15,14 @@ struct LavaParams {
     LavaActivity activity[8];
     float4 lod_times;
     float4 acid_color;
+    float4 light_grid; // x: the map has a light grid, y: its values are encoded, z: r_lavaRedLight
+    float4 open_light; // relit light where the grid has none
+    float4 sky[8];     // the relit sky as models take it (lighting/model_sky_light.slang); [6].w 0 = not relit
+};
+struct LavaLightVolume {
+    float4 from_world[4]; // columns
+    float4 falloff_intensity;
+    float4 enabled;
 };
 struct LavaVertexOut {
     float4 clip : SV_Position;
@@ -36,6 +45,13 @@ struct LavaVertexOut {
 [[vk::binding(6, 1)]] SamplerState lava_sim_sampler : register(s6, space1);
 [[vk::binding(7, 1)]] Texture2D<float4> lava_lod_medium : register(t7, space1);
 [[vk::binding(8, 1)]] Texture2D<float4> lava_lod_far : register(t8, space1);
+[[vk::binding(9, 1)]] Texture2D<float4> lava_pool_flow : register(t9, space1);
+[[vk::binding(10, 1)]] Texture3D<float4> light_volume : register(t10, space1);
+[[vk::binding(11, 1)]] Texture3D<float4> light_cells : register(t11, space1);
+[[vk::binding(12, 1)]] SamplerState light_sampler : register(s12, space1);
+[[vk::binding(13, 1)]] ConstantBuffer<LavaLightVolume> light_volume_info : register(b13, space1);
+// The renderer adds sky_weather/djk_shared/relit_light_volume.slang.
+#define RELIT_SKY lava.sky
 static const float LAVA_CM_PER_UNIT = 2.54;
 static const float LAVA_PI = 3.14159265;
 float3 lava_ue_cm(float3 render);
@@ -54,6 +70,59 @@ float3 lava_env_brdf_approx(float3 f0, float roughness, float nov);
 float3 lava_lit(LavaVertexOut in, NinjaLavaSurface s);
 NinjaLavaSurface acid_shade(LavaVertexOut in, bool front);
 NinjaLavaSurface acid_shade_with_sim(float2 world_xy, float4 sim, float3 trail_n, float2 event_slope, float3 tint, float2 flow_velocity, bool front);
+// On a relit map: the light at a point of the sheet from the light volume rain and ground debris read, in place of
+// the map's own light in the vertices.
+void lava_relight(float3 render, inout float3 ambient, inout float3 directed, inout float3 light_dir) {
+    if (!relit_sky_on()) { return; }
+    let up = float3(0.0, 1.0, 0.0);
+    let facing = max(RELIT_SKY[7].y, 0.0);
+    var light = lava.open_light.rgb * relit_gain(relit_side(up), facing, 1.0);
+    var share = 1.0;
+    if (lava.light_grid.x > 0.5) {
+        // Above the sheet, as `lava_vertex_light` takes it.
+        let at = render + up * 16.0;
+        let p = at.x * light_volume_info.from_world[0].xyz + at.y * light_volume_info.from_world[1].xyz
+            + at.z * light_volume_info.from_world[2].xyz + light_volume_info.from_world[3].xyz;
+        if (all(abs(p) <= 0.5)) {
+            uint width, height, depth;
+            light_cells.GetDimensions(width, height, depth);
+            let cells = float3(width, height, depth);
+            let uvw = clamp((p + 0.5) * cells, 0.5, cells - 0.5) / cells;
+            // Probes in a wall hold their neighbours' light; far inside one there is none.
+            let lit = smoothstep(0.02, 0.2, light_cells.SampleLevel(light_sampler, uvw, 0.0).a);
+            let atlas = uvw / float3(1.0, 2.0, 3.0);
+            var map_sun = 0.0;
+            var here = grid_faces(atlas, up, map_sun) * light_volume_info.falloff_intensity.w;
+            if (lava.light_grid.y > 0.5) { here *= here; }
+            let here_share = relit_share(atlas, map_sun);
+            light = lerp(light, here * relit_gain(relit_side(up), facing, here_share), lit);
+            share = lerp(1.0, here_share, lit);
+        }
+    }
+    ambient = light;
+    directed = RELIT_SKY[6].rgb * share;
+    light_dir = float3(RELIT_SKY[7].x, -RELIT_SKY[7].z, RELIT_SKY[7].y);
+}
+// The demo's red point lights, (255, 47, 0) at places of their own 20 to 30 m wide. No map has them, so patches of
+// that size over the lava take it.
+static const float3 MELT_LIGHT = float3(1.0, 0.0284, 0.0) * 2.0;
+float3 lava_melt_light(float2 world_xy_cm) {
+    if (FLUID_ACID || lava.light_grid.z <= 0.0) { return float3(0.0); }
+    let patches = smoothstep(0.25, 0.8, lava_value_noise(world_xy_cm / 1800.0));
+    return MELT_LIGHT * (lava.light_grid.z * lerp(0.3, 1.0, patches));
+}
+// r_lavaMaterial 1: the demo's lava pools instead of its lava sea.
+bool lava_pool_material() { return lava.time_origin.y > 0.5; }
+NinjaLavaSurface lava_material(float4 sim, float3 sim_normal, NinjaLavaInputs i) {
+    if (lava_pool_material()) {
+        return ninja_lava_pool_surface_with_sim(lava_pool_flow, lava_flow_sampler, lava_tile, lava_tile_sampler, sim, sim_normal, i);
+    }
+    return ninja_lava_surface_with_sim(lava_flow, lava_flow_sampler, lava_tile, lava_tile_sampler, sim, sim_normal, i);
+}
+float lava_emissive_mult() {
+    if (lava_pool_material()) { return NINJA_LAVA_POOL_EMISSIVE_MULT; }
+    return NINJA_LAVA_EMISSIVE_MULT;
+}
 float3 lava_ue_cm(float3 render) {
 return float3(render.x, -render.z, render.y) * LAVA_CM_PER_UNIT;
 }
@@ -174,8 +243,8 @@ if ((lava.lod_times.x == 0.0)) {
     let far = textureSampleLevel(lava_lod_far, lava_tile_sampler, ninja_lava_tile1_uv(xy, lava.lod_times.z), 0.0).b;
     return lerp(medium, far, smoothstep(8192.0, 8704.0, d));
 }
-[shader("vertex")]
-LavaVertexOut lava_vertex([[vk::location(0)]] float3 position : TEXCOORD0, [[vk::location(1)]] float3 normal : TEXCOORD1, [[vk::location(2)]] float3 ambient : TEXCOORD2, [[vk::location(3)]] float3 directed : TEXCOORD3, [[vk::location(4)]] float3 light_dir : TEXCOORD4, [[vk::location(5)]] float3 tint : TEXCOORD5) {
+// A point of the still sheet, displaced.
+LavaVertexOut lava_place(float3 position, float3 normal, float3 ambient, float3 directed, float3 light_dir, float3 tint) {
 let world_cm = lava_ue_cm(position);
     let normal_ws = normalize(float3(normal.x, -normal.z, normal.y));
     let time = lava.time_origin.x;
@@ -192,7 +261,7 @@ let world_cm = lava_ue_cm(position);
         
         wpo += normal_ws * (clamp(sim.b, 0.0, 1.0) - 1.0) * 28.0;
     } else {
-        wpo = ninja_lava_wpo_cm(sim.b, tile_density, normal_ws);
+        wpo = lava_relief_cm(lava_pool_material(), sim.b, tile_density, normal_ws, 1.0);
     }
     let displaced = world_cm + wpo + float3(0.0, 0.0, activity_sample.x);
     let render = float3(displaced.x, displaced.z, -displaced.y) / LAVA_CM_PER_UNIT;
@@ -202,16 +271,23 @@ let world_cm = lava_ue_cm(position);
     djk_out.ambient = ambient;
     djk_out.directed = directed;
     djk_out.light_dir = light_dir;
+    lava_relight(position, djk_out.ambient, djk_out.directed, djk_out.light_dir);
+    djk_out.ambient += lava_melt_light(world_cm.xy);
     djk_out.slope = activity_sample.yz;
     djk_out.flow_shift = flow_shift;
     djk_out.base_z = world_cm.z;
     djk_out.tint = tint;
     return djk_out;
 }
+[shader("vertex")]
+LavaVertexOut lava_vertex([[vk::location(0)]] float3 position : TEXCOORD0, [[vk::location(1)]] float3 normal : TEXCOORD1, [[vk::location(2)]] float3 ambient : TEXCOORD2, [[vk::location(3)]] float3 directed : TEXCOORD3, [[vk::location(4)]] float3 light_dir : TEXCOORD4, [[vk::location(5)]] float3 tint : TEXCOORD5) {
+    return lava_place(position, normal, ambient, directed, light_dir, tint);
+}
 NinjaLavaSurface lava_shade_at(float3 world_cm, float2 flow_shift, float2 slope, bool front) {
-var s = ninja_lava_surface(lava_flow, lava_flow_sampler, lava_tile, lava_tile_sampler,
-        lava_sim, lava_sim_sampler,
-        djk_make_NinjaLavaInputs(world_cm.xy + flow_shift, lava.time_origin.x, lava_sim_uv(world_cm.xy),
+let sim_uv = lava_sim_uv(world_cm.xy);
+    var s = lava_material(ninja_lava_sim(lava_sim, lava_sim_sampler, sim_uv),
+        ninja_river_height_normal_level(lava_sim, lava_sim_sampler, sim_uv, 0.004, -2.0, float4(0.0, 0.0, 1.0, 0.0)),
+        djk_make_NinjaLavaInputs(world_cm.xy + flow_shift, lava.time_origin.x, sim_uv,
             djk_select(-1.0, 1.0, front), lava.window.y));
     if ((lava.window.z > 0.0)) {
         
@@ -221,7 +297,7 @@ var s = ninja_lava_surface(lava_flow, lava_flow_sampler, lava_tile, lava_tile_sa
         
         let molten = NINJA_LAVA_COLOR2 * lerp(0.2, 0.65, activity.y) * activity.x;
         s.base_color = max(s.base_color, molten);
-        s.emissive = max(s.emissive, molten * NINJA_LAVA_EMISSIVE_MULT);
+        s.emissive = max(s.emissive, molten * lava_emissive_mult());
         s.normal_ts -= float3(slope, 0.0) * djk_select(-1.0, 1.0, front);
     }
     return s;

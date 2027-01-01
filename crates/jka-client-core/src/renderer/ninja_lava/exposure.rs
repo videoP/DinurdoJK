@@ -95,7 +95,7 @@ pub(in crate::renderer) struct LavaBody {
     pub(in crate::renderer) open_max: [f32; 2],
     /// BSP leaves under the ceiling-clipped steam volume; `None`: unknown (always visible).
     pub(in crate::renderer) steam_leaves: Option<Vec<(usize, Option<usize>)>>,
-    /// Acid source hue for the clipmap mesh: the first member face with one (zero: none).
+    /// Acid source hue for a level pool's mesh: the first member face with one (zero: none).
     pub(in crate::renderer) hue: [f32; 3],
 }
 
@@ -164,10 +164,15 @@ impl LavaExposure {
     /// True only when every cell within `radius` of (x, z) is proven solid. Cells outside
     /// the grid prove nothing.
     pub(in crate::renderer) fn solid_around(&self, body: usize, x: f32, z: f32, radius: f32) -> bool {
+        self.solid_rect(body, [x - radius, z - radius], [x + radius, z + radius])
+    }
+
+    /// `solid_around` for a renderer (x, z) rectangle.
+    pub(in crate::renderer) fn solid_rect(&self, body: usize, lo: [f32; 2], hi: [f32; 2]) -> bool {
         let Some(grid) = self.bodies.get(body).map(|b| b.grid) else { return false; };
-        let range = |v: f32, origin: f32| (((v - radius - origin) / grid.cell).floor(), ((v + radius - origin) / grid.cell).floor());
-        let (i0, i1) = range(x, grid.origin[0]);
-        let (j0, j1) = range(z, grid.origin[1]);
+        let range = |axis: usize| (((lo[axis] - grid.origin[axis]) / grid.cell).floor(), ((hi[axis] - grid.origin[axis]) / grid.cell).floor());
+        let (i0, i1) = range(0);
+        let (j0, j1) = range(1);
         if i0 < 0.0 || j0 < 0.0 || i1 >= grid.dims[0] as f32 || j1 >= grid.dims[1] as f32 {
             return false;
         }

@@ -19,6 +19,11 @@ video_scalar_cvars! { SCALAR_DEFINITIONS, commit_ocean_settings;
         range: "0..8", description: "Light reflected by map water onto the walls, ceilings and models above it, as moving caustics. Works with stock water and every water renderer. Under open sky it is the sun (the map's, or the relit sun or moon) and 1 is water's physical reflectance at its angle. Roofed water, and all water on a map without a sun, reflects the lightgrid's light instead (else _minlight), stronger than real. 0 off. Applies live.",
         kind: CvarType::Float { min: 0.0, max: 8.0 }, field: ocean_settings.reflected_light, archive: 39245
     }
+    APP_R_WATERGLOW {
+        name: "r_waterGlow", default: "0",
+        range: "0..2", description: "Glowing blue plankton in the water at night: along the shore, in breaking waves and foam, and in the wakes of players and vehicles. One setting for lakes / ponds and the Tidewater ocean. Fades in at dusk with a relit sky, and shows on maps with a dark night sky. 0 off; off or by day it costs nothing. Applies live.",
+        kind: CvarType::Float { min: 0.0, max: 2.0 }, field: ocean_settings.night_glow, archive: 39291
+    }
     APP_R_WATERREFLECTEDLIGHTREACH {
         name: "r_waterReflectedLightReach", default: "20",
         range: "2..60", description: "How high above the water reflected light reaches, in metres (r_waterReflectedLight). Applies live.",
@@ -149,6 +154,11 @@ video_scalar_cvars! { SCALAR_DEFINITIONS, commit_ocean_settings;
         range: "0..2", description: "Tidewater: amount of sea spray the wind tears off breaking crests (GPU drops, and mist that lies on the waves). It starts at 5 m/s of wind and is full at 13. 0 off, no cost. Applies live.",
         kind: CvarType::Float { min: 0.0, max: 2.0 }, field: ocean_settings.tidewater.spray, archive: 39276
     }
+    APP_R_TIDEWATERVEHICLEWAKE {
+        name: "r_tidewaterVehicleWake", default: "1",
+        range: "0..2", description: "Tidewater: vehicles in the water throw spray, splash as they enter and leave it, and leave a wake of foam. The value is the amount of spray and foam. Waves come from cg_waterwake, near the camera. 0 off, no cost. Applies live.",
+        kind: CvarType::Float { min: 0.0, max: 2.0 }, field: ocean_settings.tidewater.vehicle_wake, archive: 39284
+    }
     APP_R_TIDEWATERFROZEN {
         name: "r_waterFrozen", default: "-1",
         range: "-1..1", description: "Frozen water on lakes and the Tidewater ocean (GLSL Studies pancake ice). -1 follows the weather: frozen while it snows (r_we snow). 0 off, compiled out of the water shaders. Above 0, grease-ice slush covers the water and calms it; the value is the pancake floe coverage, in patches, 1 everywhere. The ocean also darkens below. Applies live.",
@@ -181,7 +191,7 @@ video_scalar_cvars! { SCALAR_DEFINITIONS, commit_ocean_settings;
     }
     APP_R_TIDEWATERSOURCEHINTS {
         name: "r_tidewaterSourceHints", default: "1",
-        range: "0|1", description: "Lakes and Tidewater: use the promoted JKA shader's hue per pool for default water, scattering, crest and underwater colors; lakes also take its ripple height and roughness. Custom picker colors win. 0 uses the shared settings.",
+        range: "0|1", description: "Lakes and Tidewater: give each pool the colour and clarity of the map's own water shader (times r_hybridTransparency), and its crests that hue; lakes also take its ripple height and roughness. Custom picker colors win. 0 uses the shared settings.",
         kind: CvarType::Bool, field: ocean_settings.tidewater.source_hints, archive: 38198
     }
     APP_R_TIDEWATERAB {
@@ -323,6 +333,36 @@ video_scalar_cvars! { SCALAR_DEFINITIONS, commit_ocean_settings;
         name: "r_lakeWaveHeight", default: "0.17",
         range: "0..1", description: "Lakes / ponds: how far the waves reach above and below the still water, in metres. Above the default, taller waves are also longer and faster. Lakes only; the ocean has r_blueWaterHeight. With source shader hints on, each pool's shader scales it, up to 1. 0 is flat. Applies live.",
         kind: CvarType::Float { min: 0.0, max: 1.0 }, field: ocean_settings.lake.wave_height, archive: 39280
+    }
+    APP_R_LAKEWINDFOAM {
+        name: "r_lakeWindFoam", default: "1",
+        range: "0..2", description: "Lakes / ponds: amount of foam the wind draws out into long thin lines that drift downwind, as on the Tidewater ocean. They start at about 5 m/s (10 knots) of wind and thicken into a gale. 0 off. Applies live.",
+        kind: CvarType::Float { min: 0.0, max: 2.0 }, field: ocean_settings.lake.wind_foam, archive: 39285
+    }
+    APP_R_LAKESPRAY {
+        name: "r_lakeSpray", default: "1",
+        range: "0..2", description: "Lakes / ponds: amount of spray (GPU drops) the wind tears off the water within 32 m of the camera. It starts at 5 m/s (10 knots) of wind and is full at 13 m/s (25 knots). None on flat lakes (r_lakeWaveHeight 0). 0 off, no cost. Applies live.",
+        kind: CvarType::Float { min: 0.0, max: 2.0 }, field: ocean_settings.lake.spray, archive: 39286
+    }
+    APP_R_RIVERS {
+        name: "r_rivers", default: "0",
+        range: "0|1|2", description: "Who draws the map's own rivers. 0 the map's water. 1 Source: the lakes' water running the way the map's shader was painted to, with waves and foam carried along; nothing is simulated, so it is cheap. 2 Fluid Ninja: a simulated river that takes over once its flow has settled. A river belongs to the river renderer, not to r_ocean. r_riverDetection picks the rivers. Reload the map to apply.",
+        kind: CvarType::Int { min: 0, max: 2 }, field: ocean_settings.river.mode, archive: 39287
+    }
+    APP_R_RIVERDETECTION {
+        name: "r_riverDetection", default: "0",
+        range: "0|1|2", description: "Which map water counts as a river (r_rivers). 0 conservative: channels and fast flowing water. 1 aggressive: also slow wide water with river sounds or a waterfall. 2 preview: simulate what 1 finds and keep the map's water visible (r_rivers 1 treats it as 1). r_riverPromotionDebug shows what was found. Reload the map to apply.",
+        kind: CvarType::Int { min: 0, max: 2 }, field: ocean_settings.river.detection, archive: 39288
+    }
+    APP_R_RIVERWAVES {
+        name: "r_riverWaves", default: "0.07",
+        range: "0..0.5", description: "Source rivers (r_rivers 1): height in metres of the waves that run downstream. Fast rivers get up to half as much again, slow ones down to half. Calm at the banks. 0 is flat. Applies live.",
+        kind: CvarType::Float { min: 0.0, max: 0.5 }, field: ocean_settings.river.waves, archive: 39289
+    }
+    APP_R_RIVERFOAM {
+        name: "r_riverFoam", default: "1",
+        range: "0..2", description: "Source rivers (r_rivers 1): amount of foam the water carries downstream, most on steep parts, at the banks and around rocks; it fades in where the river starts and out where it ends. 0 off. Applies live.",
+        kind: CvarType::Float { min: 0.0, max: 2.0 }, field: ocean_settings.river.foam, archive: 39290
     }
     APP_R_TIDEWATERAUTOSEA {
         name: "r_tidewaterAutoSea", default: "0",

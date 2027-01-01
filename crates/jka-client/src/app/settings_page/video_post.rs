@@ -74,6 +74,36 @@ impl App {
             "Thermal or photographic infrared. Modes Predator to Heat debug show estimated heat. Photo IR is a reflected-light, monochrome near-IR approximation (the Dune: Part Two look): vegetation and skin lighten, water and sky darken, and scene shadows remain. RGB textures cannot provide measured IR reflectance. Each active mode uses its own lazy shaders; Off has no vision-specific work.",
             "", &VISION, usize::from(v.thermal_vision).min(VISION.len() - 1));
 
+        rows.section("Stylized look");
+        let look = v.stylize;
+        rows.cvar_dropdown("Look",
+            "Redraws the finished scene as art; the HUD stays sharp. Pixelated uses big squares and 32 colors. Ukiyo-e is a woodblock print with ink lines, flat colors and paper. Off runs nothing. Infrared vision switches it off.",
+            "r_stylize", &[("0", "Off"), ("1", "Pixelated"), ("2", "Ukiyo-e")], &look.look.to_string());
+        if look.look != 0 {
+            if look.look == 1 {
+                rows.cvar_slider("Pixel size", "Side of each square, in pixels at 1080p. It scales with your resolution.",
+                    "r_stylizePixelSize", look.pixel_size, 1.0, 16.0, 1.0);
+            }
+            rows.cvar_slider("Palette", "How far colors move to the look's own palette. 0% keeps the game's colors.",
+                "r_stylizePalette", look.palette, 0.0, 1.0, 0.01);
+            rows.display_last(&percent(look.palette));
+            rows.cvar_slider("Outlines", "Strength of the ink lines around shapes. 0% draws none.",
+                "r_stylizeOutline", look.outline, 0.0, 2.0, 0.05);
+            rows.display_last(&percent(look.outline));
+            if look.look == 1 {
+                rows.cvar_slider("Dither", "Checker pattern that blends neighbouring palette colors.",
+                    "r_stylizeDither", look.dither, 0.0, 1.0, 0.01);
+                rows.display_last(&percent(look.dither));
+            } else {
+                rows.cvar_slider("Brush size", "How much texture detail is painted over. 0% keeps the textures.",
+                    "r_stylizeBrush", look.brush, 0.0, 2.0, 0.05);
+                rows.display_last(&percent(look.brush));
+                rows.cvar_slider("Paper", "Wood grain and paper fibres over the picture.",
+                    "r_stylizePaper", look.paper, 0.0, 1.0, 0.01);
+                rows.display_last(&percent(look.paper));
+            }
+        }
+
         rows.section("CRT");
         rows.choice(act(|app, value| if let Value::Index(k) = value {
                 if let Some(&scope) = CRT_SCOPES.get(k) { app.set_crt_scope(scope) }

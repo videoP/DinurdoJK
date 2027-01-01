@@ -1,6 +1,6 @@
 //! Shell.
 use crate::app::egui_menu::{
-    confirmation_dialog, theme, App, Duration,
+    theme, App, Duration,
     EguiRenderData, ElementState, FrontendPage, Instant, KeyCode, KeyEvent, MapEditor, MouseButton,
     OverlayMode, PhysicalKey, RenderCommand, VideoSection, Window, WindowEvent, GUTTER, SETUP_TABS, SETUP_TAB_MOD, SETUP_TAB_PK3, SETUP_TAB_STREAMER, SETUP_TAB_MOVEMENT, SETUP_TAB_VIDEO, TOP_CONTROLS,
     TOP_ITEMS, TOP_PROFILE, TOP_RESUME, TOP_SETUP, TOP_VOTE, TOP_SCREENSHOT, TOP_DOWNLOADS,
@@ -52,11 +52,8 @@ impl App {
             return self.overlay == OverlayMode::Console && self.console_hl2
                 && self.window.is_some() && self.render.is_some();
         }
-        // Live connection controls are native Taffy/WGPU, not egui.
-        let blocking_download_ui = self.demo_missing_map_prompt.is_some();
+        // Live connection controls and dialogs are native Taffy/WGPU, not egui.
         ((self.overlay == OverlayMode::Console && self.console_hl2)
-            || blocking_download_ui
-            || self.siege_dialog.is_some()
             || matches!(
                 self.egui_display_overlay(),
                 OverlayMode::Game
@@ -79,7 +76,7 @@ impl App {
             ))
             && self.video_confirmation.is_none()
             && (self.overlay == OverlayMode::Console && self.console_hl2
-                || blocking_download_ui || self.loading.is_none())
+                || self.loading.is_none())
             && !self.video.skip_ui
             && self.window.is_some()
             && self.render.is_some()
@@ -117,14 +114,6 @@ impl App {
                 && self.render.is_some())
     }
 
-    /// The post-apply countdown suspends the menu but still owns the pointer.
-    pub(in crate::app::egui_menu) fn egui_confirmation_active(&self) -> bool {
-        self.video_confirmation.is_some()
-            && !self.video.skip_ui
-            && self.window.is_some()
-            && self.render.is_some()
-    }
-
     /// Feed winit events to egui. Returns `true` when egui has taken the event.
     ///
     /// A few keys stay application-global (console, screenshot, back-out), and
@@ -159,17 +148,15 @@ impl App {
         if self.native_server_browser_event(event) { return true; }
         if self.native_settings_event(event) { return true; }
         if self.native_profile_event(event) { return true; }
-        let confirmation = self.egui_confirmation_active();
         // A missing-map/password decision suspends the join handshake. Even
         // with the console open, its buttons must receive pointer/keyboard
         // events or the user has no way to resume the connection.
         let connection_choice = self.server_password_prompt.is_some()
-            || self.missing_map_prompt.is_some()
-            || self.demo_missing_map_prompt.is_some();
+            || self.missing_map_prompt.is_some();
         // Asset Viewer remains rendered behind the legacy console, but the
         // console must retain all keyboard/mouse input while it is open,
         // except while a blocking connection decision is awaiting input.
-        if !confirmation && self.overlay == OverlayMode::Console && !self.console_hl2
+        if self.overlay == OverlayMode::Console && !self.console_hl2
             && !connection_choice
         {
             // Only the chat translation popup, while open, takes pointer input.
@@ -179,7 +166,7 @@ impl App {
         // handlers. HL2 routes pointer gestures to its own log geometry only.
         // In particular Ctrl+C MUST reach handle_console_key, not egui, since
         // egui has no knowledge of the shared console selection.
-        if !confirmation && self.overlay == OverlayMode::Console && self.console_hl2
+        if self.overlay == OverlayMode::Console && self.console_hl2
             && !connection_choice
         {
             if let WindowEvent::CursorMoved { position, .. } = event {
@@ -199,7 +186,7 @@ impl App {
         // The chat editor still owns all keyboard shortcuts. Only pointer
         // interaction (and text typed into the picker's Search field) goes to
         // egui, so clicking a thumbnail cannot trigger gameplay binds.
-        if !confirmation && self.chat_composer_actions_visible() {
+        if self.chat_composer_actions_visible() {
             let search_focused = self.chat_emoji_picker.open && self.egui_ctx.egui_wants_keyboard_input();
             let pointer = matches!(event, WindowEvent::CursorMoved { .. }
                 | WindowEvent::MouseInput { .. } | WindowEvent::MouseWheel { .. });
@@ -228,7 +215,7 @@ impl App {
             }
             return false;
         }
-        if !confirmation && !self.egui_menu_active() {
+        if !self.egui_menu_active() {
             return false;
         }
         let Some(window) = self.window.as_ref() else {
@@ -237,17 +224,6 @@ impl App {
         let Some(state) = self.egui_state.as_mut() else {
             return false;
         };
-
-        // The countdown dialog is pointer-driven in egui, but its Enter/Esc/Y/N
-        // shortcuts stay with the legacy handler that owns the timer.
-        if confirmation {
-            if matches!(event, WindowEvent::KeyboardInput { .. }) {
-                return false;
-            }
-            let response = state.on_window_event(window, event);
-            self.egui_repaint_requested |= response.repaint;
-            return response.consumed;
-        }
 
         // VGS keyboard ownership is the TaystJK ownerdraw hotkey table rather
         // than egui focus/navigation. Feed every key back to the raw handler;
@@ -385,7 +361,6 @@ impl App {
             if code == KeyCode::Escape
                 && (self.server_password_prompt.is_some()
                     || self.missing_map_prompt.is_some()
-                    || self.demo_missing_map_prompt.is_some()
                     || self.live_download.is_some()
                     || self.live_join_ui.is_some())
             {
@@ -424,6 +399,7 @@ impl App {
     }
 
     pub(in crate::app) fn tick_egui_menu(&mut self) {
+        self.tick_native_dialog();
         if self.settings_update.is_some() {
             return;
         }
@@ -441,9 +417,6 @@ impl App {
         self.tick_profile_page();
         if self.front_end && self.frontend_page == FrontendPage::PlayDemo {
             self.update_native_demo_browser();
-        }
-        if self.tick_egui_confirmation() {
-            return;
         }
         if !self.egui_paint_needed() {
             if self.egui_renderer_active {
@@ -555,10 +528,10 @@ impl App {
     pub(in crate::app::egui_menu) fn build_egui_menu(&mut self, ui: &mut egui::Ui) {
         // The joining panel and both live connection decisions are painted
         // in the native WGPU pass using Taffy; never layer legacy egui on top.
-        // Demo missing-map prompts and the optional HL2 console remain egui.
+        // The optional HL2 console remains egui.
         let hl2_console = self.overlay == OverlayMode::Console && self.console_hl2
             && self.server_password_prompt.is_none() && self.missing_map_prompt.is_none();
-        if !hl2_console && self.demo_missing_map_prompt.is_none()
+        if !hl2_console
             && (self.server_password_prompt.is_some() || self.missing_map_prompt.is_some()
                 || self.live_join_ui.is_some() || self.live_download.is_some()
                 || self.unified_loading_ui().is_some_and(|loading| loading.joining_server))
@@ -575,11 +548,6 @@ impl App {
                 self.build_egui_menu_underlay(ui);
             }
             self.egui_hl2_console(ui.ctx());
-            // Demo missing-map decisions still use egui; server connection
-            // decisions use the separate native Taffy modal.
-            if self.demo_missing_map_prompt.is_some() {
-                self.egui_demo_missing_map_dialog(ui);
-            }
             return;
         }
         self.build_egui_menu_underlay(ui);
@@ -607,12 +575,8 @@ impl App {
             return;
         }
         let painted_overlay = self.egui_display_overlay();
-        if self.siege_dialog.is_some() {
-            self.egui_siege_dialog(ui);
-            return;
-        }
-        if self.demo_missing_map_prompt.is_some() {
-            self.egui_demo_missing_map_dialog(ui);
+        // Behind these native dialogs egui draws no page of its own.
+        if self.siege_dialog.is_some() || self.demo_missing_map_prompt.is_some() {
             return;
         }
         if painted_overlay == OverlayMode::Vgs {
@@ -947,65 +911,5 @@ impl App {
                 theme::label(ui, theme::plain("ESC goes back.  ` opens the console.", 11.5, theme::TEXT_FAINT()));
             });
         });
-    }
-
-    // ---------------------------------------------------------- setup rail --
-
-    // --------------------------------------------------------- confirmation --
-
-    /// The post-apply "keep these settings?" countdown. Drawn as its own egui
-    /// frame because the rest of the menu is suspended while it is up.
-    pub(in crate::app::egui_menu) fn tick_egui_confirmation(&mut self) -> bool {
-        if !self.egui_confirmation_active() {
-            return false;
-        }
-        let Some(seconds) = self.video_confirmation_seconds() else {
-            return false;
-        };
-        let Some(window) = self.window.clone() else {
-            return false;
-        };
-        let Some(mut state) = self.egui_state.take() else {
-            return false;
-        };
-        if !self.egui_repaint_requested
-            && self.egui_last_frame.elapsed() < Duration::from_millis(33)
-        {
-            self.egui_state = Some(state);
-            return true;
-        }
-
-        let raw_input = state.take_egui_input(&window);
-        let ctx = self.egui_ctx.clone();
-        let mut keep = None;
-        let egui::FullOutput {
-            platform_output,
-            textures_delta,
-            shapes,
-            pixels_per_point,
-            ..
-        } = ctx.run_ui(raw_input, |ui| {
-            keep = confirmation_dialog(ui.ctx(), seconds);
-        });
-        state.handle_platform_output(&window, platform_output);
-        self.egui_state = Some(state);
-
-        let paint_jobs = ctx.tessellate(shapes, pixels_per_point);
-        self.render_command(RenderCommand::SetEgui(Some(EguiRenderData {
-            paint_jobs,
-            textures_delta,
-            pixels_per_point,
-            present_token: None,
-        })));
-        self.egui_renderer_active = true;
-        self.egui_repaint_requested = false;
-        self.egui_last_frame = Instant::now();
-
-        match keep {
-            Some(true) => self.confirm_video_settings(),
-            Some(false) => self.revert_video_settings("REJECTED"),
-            None => {}
-        }
-        true
     }
 }

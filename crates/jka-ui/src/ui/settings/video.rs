@@ -41,8 +41,8 @@ pub struct PlayerBlobShadowSettings {
 /// Keep these numeric IDs unchanged for compatibility with existing cfgs.
 /// Added map-light strength steps (r_promoteShader*, r_emissiveAreaLights):
 /// index 0 is off. Logarithmic, so a tiny glow fixture can reach lamp level.
-pub const MAP_LIGHT_GAINS: [f32; 7] = [0.0, 1.0, 2.0, 5.0, 10.0, 25.0, 50.0];
-pub const MAP_LIGHT_GAIN_LABELS: [&str; 7] = ["Off", "1Ã—", "2Ã—", "5Ã—", "10Ã—", "25Ã—", "50Ã—"];
+pub const MAP_LIGHT_GAINS: [f32; 6] = [0.0, 1.0, 2.0, 5.0, 10.0, 25.0];
+pub const MAP_LIGHT_GAIN_LABELS: [&str; 6] = ["Off", "1×", "2×", "5×", "10×", "25×"];
 /// Highest valid strength index.
 pub const MAP_LIGHT_GAIN_MAX: u8 = MAP_LIGHT_GAINS.len() as u8 - 1;
 
@@ -113,11 +113,50 @@ impl Default for SandWeatherSettings {
     }
 }
 
+/// Drawn look over the finished scene (`r_stylize`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StylizeLook {
+    #[default]
+    Off,
+    Pixelated,
+    UkiyoE,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StylizeSettings {
+    /// 0 off, 1 pixelated, 2 ukiyo-e.
+    pub look: u8,
+    /// Side of a square in pixels at 1080p.
+    pub pixel_size: f32,
+    pub palette: f32,
+    pub dither: f32,
+    pub outline: f32,
+    pub brush: f32,
+    pub paper: f32,
+}
+
+impl Default for StylizeSettings {
+    fn default() -> Self {
+        Self { look: 0, pixel_size: 5.0, palette: 1.0, dither: 0.2, outline: 1.0, brush: 1.0, paper: 1.0 }
+    }
+}
+
+impl StylizeSettings {
+    pub fn look(&self) -> StylizeLook {
+        match self.look {
+            0 => StylizeLook::Off,
+            1 => StylizeLook::Pixelated,
+            _ => StylizeLook::UkiyoE,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct VideoSettings {
     pub photo: crate::renderer::PhotoOptions,
     pub view_projection: u8,
     pub view_projection_strength: f32,
+    pub stylize: StylizeSettings,
     pub patch_subdivisions: f32,
     pub patch_stitching: bool,
     pub lod_curve_error: f32,
@@ -458,6 +497,8 @@ pub struct VideoSettings {
     pub hdr_peak: f32,
     pub float_lightmap: bool,
     pub tone_mapping: f32,
+    /// r_tonemapCurve: 0 ACES fit, 1 Unreal film curve.
+    pub tone_curve: u8,
     pub auto_exposure: f32,
     pub glow: GlowMode,
     pub halation: bool,
@@ -730,6 +771,12 @@ pub struct VideoSettings {
     pub water_wake: u8,
     /// cg_waterImpactStrength: scale on bullet/explosion water and lava ripples (1 = japro).
     pub water_impact_strength: f32,
+    /// r_vehicleVortices: condensation trails off the wingtips of flying vehicles, 0 off.
+    pub vehicle_vortices: f32,
+    /// r_vehicleVortexSmoke: draw them as smoke that Fluid Ninja moves.
+    pub vehicle_vortex_smoke: bool,
+    /// r_vehicleWingVapor: vapor over the wings of flying vehicles in hard turns.
+    pub vehicle_wing_vapor: bool,
     pub ocean_settings: crate::ocean::OceanSettings,
     pub river_settings: crate::river_settings::Settings,
     /// Player-facing source of truth for reflection technique budgets.
@@ -1105,6 +1152,7 @@ impl Default for VideoSettings {
             photo: crate::renderer::PhotoOptions::default(),
             view_projection: 0,
             view_projection_strength: 0.5,
+            stylize: StylizeSettings::default(),
             patch_subdivisions: 4.0,
             patch_stitching: true,
             lod_curve_error: 250.0,
@@ -1305,6 +1353,7 @@ impl Default for VideoSettings {
             hdr_peak: 0.0,
             float_lightmap: false,
             tone_mapping: 0.0,
+            tone_curve: 1,
             auto_exposure: 0.0,
             glow: GlowMode::Off,
             halation: false,
@@ -1452,6 +1501,9 @@ impl Default for VideoSettings {
             ocean: true,
             water_wake: 1,
             water_impact_strength: 1.0,
+            vehicle_vortices: 1.0,
+            vehicle_vortex_smoke: true,
+            vehicle_wing_vapor: false,
             river_settings: crate::river_settings::Settings::default(),
             ocean_settings: crate::ocean::OceanSettings {
                 // New promoted water uses lakes.

@@ -70,6 +70,8 @@ pub(in crate::renderer) struct WorldShaderVariantKey {
     /// r_seabed on a map with an ocean: sand, seagrass and rubble on its bed (bindings 42..=44 of group 3,
     /// seabed.slang).
     pub(in crate::renderer) seabed: bool,
+    /// A map with raised snow: its tracks (bindings 45..=49 of group 3, deep_snow.slang).
+    pub(in crate::renderer) deep_snow: bool,
     /// An r_planarDebug view is selected.
     pub(in crate::renderer) planar_debug: bool,
     /// Directional baked lighting (deluxemap / lightgrid) on PBR surfaces; implies `pbr`.
@@ -176,8 +178,8 @@ impl MaterialFragmentKey {
         Self {
             flags: header[2] & !MATERIAL_FLAGS_UNREAD,
             flags_mask: !MATERIAL_FLAGS_UNREAD,
-            flags_w: header[3] & (MATERIAL_FLAG_DETAIL | MATERIAL_FLAGS_W_PLANAR | MATERIAL_FLAG_DLIGHT_IN_LIGHTMAP | MATERIAL_FLAG_GLASS | MATERIAL_FLAG_RAIN_GLASS | MATERIAL_FLAG_SKY_OVERLAY | MATERIAL_FLAG_VERTEX_OVERLAY | MATERIAL_FLAG_BAKED_ADDITIVE | MATERIAL_FLAG_FOLIAGE_WIND | MATERIAL_FLAG_REVERSE_LIGHTMAP_DIFFUSE | MATERIAL_FLAG_VANILLA_WATER_WAKE | MATERIAL_FLAG_WORLD_SPECULAR_ALPHA | MATERIAL_FLAG_INLINE_BAKED_RECEIVER_EXCLUSION | crate::material_flags::MATERIAL_FLAG_NO_WEATHER_GROUND | crate::material_flags::MATERIAL_FLAG_WEATHER_GROUND_OVERLAY | crate::material_flags::MATERIAL_FLAG_SEABED | crate::material_flags::MATERIAL_FLAG_UNDER_LIGHTMAP),
-            flags_w_mask: MATERIAL_FLAG_DETAIL | MATERIAL_FLAGS_W_PLANAR | MATERIAL_FLAG_DLIGHT_IN_LIGHTMAP | MATERIAL_FLAG_GLASS | MATERIAL_FLAG_RAIN_GLASS | MATERIAL_FLAG_SKY_OVERLAY | MATERIAL_FLAG_VERTEX_OVERLAY | MATERIAL_FLAG_BAKED_ADDITIVE | MATERIAL_FLAG_FOLIAGE_WIND | MATERIAL_FLAG_REVERSE_LIGHTMAP_DIFFUSE | MATERIAL_FLAG_VANILLA_WATER_WAKE | MATERIAL_FLAG_WORLD_SPECULAR_ALPHA | MATERIAL_FLAG_INLINE_BAKED_RECEIVER_EXCLUSION | crate::material_flags::MATERIAL_FLAG_NO_WEATHER_GROUND | crate::material_flags::MATERIAL_FLAG_WEATHER_GROUND_OVERLAY | crate::material_flags::MATERIAL_FLAG_SEABED | crate::material_flags::MATERIAL_FLAG_UNDER_LIGHTMAP,
+            flags_w: header[3] & (MATERIAL_FLAG_DETAIL | MATERIAL_FLAGS_W_PLANAR | MATERIAL_FLAG_DLIGHT_IN_LIGHTMAP | MATERIAL_FLAG_GLASS | MATERIAL_FLAG_RAIN_GLASS | MATERIAL_FLAG_SKY_OVERLAY | MATERIAL_FLAG_VERTEX_OVERLAY | MATERIAL_FLAG_BAKED_ADDITIVE | MATERIAL_FLAG_FOLIAGE_WIND | MATERIAL_FLAG_REVERSE_LIGHTMAP_DIFFUSE | MATERIAL_FLAG_VANILLA_WATER_WAKE | MATERIAL_FLAG_WORLD_SPECULAR_ALPHA | MATERIAL_FLAG_INLINE_BAKED_RECEIVER_EXCLUSION | crate::material_flags::MATERIAL_FLAG_NO_WEATHER_GROUND | crate::material_flags::MATERIAL_FLAG_WEATHER_GROUND_OVERLAY | crate::material_flags::MATERIAL_FLAG_SEABED | crate::material_flags::MATERIAL_FLAG_DEEP_SNOW | crate::material_flags::MATERIAL_FLAG_UNDER_LIGHTMAP),
+            flags_w_mask: MATERIAL_FLAG_DETAIL | MATERIAL_FLAGS_W_PLANAR | MATERIAL_FLAG_DLIGHT_IN_LIGHTMAP | MATERIAL_FLAG_GLASS | MATERIAL_FLAG_RAIN_GLASS | MATERIAL_FLAG_SKY_OVERLAY | MATERIAL_FLAG_VERTEX_OVERLAY | MATERIAL_FLAG_BAKED_ADDITIVE | MATERIAL_FLAG_FOLIAGE_WIND | MATERIAL_FLAG_REVERSE_LIGHTMAP_DIFFUSE | MATERIAL_FLAG_VANILLA_WATER_WAKE | MATERIAL_FLAG_WORLD_SPECULAR_ALPHA | MATERIAL_FLAG_INLINE_BAKED_RECEIVER_EXCLUSION | crate::material_flags::MATERIAL_FLAG_NO_WEATHER_GROUND | crate::material_flags::MATERIAL_FLAG_WEATHER_GROUND_OVERLAY | crate::material_flags::MATERIAL_FLAG_SEABED | crate::material_flags::MATERIAL_FLAG_DEEP_SNOW | crate::material_flags::MATERIAL_FLAG_UNDER_LIGHTMAP,
             tc_gen: header[0],
             alpha_func: if alpha_cutoff > 0.0 {
                 2
@@ -275,6 +277,9 @@ impl MaterialFragmentKey {
                     | crate::material_flags::MATERIAL_FLAG_WEATHER_GROUND_OVERLAY;
                 fix_tc_gen = true;
             }
+        }
+        if variant.deep_snow {
+            keep_w |= crate::material_flags::MATERIAL_FLAG_DEEP_SNOW;
         }
         if variant.seabed {
             // seabed_receiver_active and seabed_overlay_cover.
@@ -428,6 +433,7 @@ impl WorldShaderVariantKey {
             && !self.surface_deformation
             && !self.rain_weather_light
             && !self.seabed
+            && !self.deep_snow
             && !self.dynamic_light_debug
     }
 
@@ -584,6 +590,7 @@ impl WorldShaderVariantKey {
         constants.push(("ENABLE_RUNTIME_CELESTIAL", f64::from(u8::from(self.runtime_celestial))));
         constants.push(("ENABLE_WATER_CAUSTICS", f64::from(u8::from(self.water_caustics))));
         constants.push(("ENABLE_SEABED", f64::from(u8::from(self.seabed))));
+        constants.push(("ENABLE_DEEP_SNOW", f64::from(u8::from(self.deep_snow))));
         // The stock BSP shaders intentionally do not declare the experimental
         // ray-query override. Only the lazily-created RT shader receives it, so
         // selecting any raster shadow mode keeps the normal WGSL/layout exactly
@@ -646,6 +653,7 @@ impl WorldShaderVariantKey {
         }
         if self.live_gi { enabled.push("live-gi"); }
         if self.seabed { enabled.push("seabed"); }
+        if self.deep_snow { enabled.push("deep_snow"); }
         if self.cached_world_gi { enabled.push("cached-world-gi"); }
         if self.local_shadows {
             enabled.push("local-shadow");

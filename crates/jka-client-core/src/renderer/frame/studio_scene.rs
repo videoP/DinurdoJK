@@ -68,6 +68,7 @@ impl Renderer {
         if let Some(ocean) = self.ocean.as_mut() {
             ocean.set_lake_actors(&sample.ocean_actors);
         }
+        self.set_vehicle_fx(sample.vehicle_fx.clone(), sample.vehicle_vortices, sample.vehicle_vortex_smoke, sample.vehicle_wing_vapor);
         // Depth capture enables the normal radial-depth prepass. Its readback
         // is owned by the presenter, so no per-source disk output is created.
         self.studio_lens=Some(sample.lens);

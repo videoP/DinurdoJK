@@ -1154,7 +1154,8 @@ impl Renderer {
         let console = self.ui_state.mode == crate::ui::OverlayMode::Console && !self.ui_state.console_hl2;
         let (w, h) = (self.config.width, self.config.height);
         let mut signs = Vec::new();
-        if !console {
+        // Tubes are drawn after the native UI, so a dialog must hide them.
+        if !console && self.ui_state.dialog.is_none() {
             if let Some(page) = &self.ui_state.settings_page {
                 signs.extend(crate::ui::settings_page::neon_labels(page, w, h));
             }

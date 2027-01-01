@@ -363,6 +363,8 @@ pub enum UserEvent {
     /// Footsteps and landings the renderer found in standing water; the game
     /// thread plays the engine's own splash effects for them.
     WaterSplashes(Vec<crate::weather::wake::WaterSplash>),
+    /// Vehicles the renderer's wake simulation has hitting, leaving or skimming the sea.
+    VehicleWaterSounds(Vec<crate::vehicle_fx::WaterSound>),
     RenderStats(RenderStats),
     RendererError(String),
     RiverUpdated {id:crate::river_authoring::Id,result:Result<crate::river_runtime::LocalSource,String>},

@@ -40,6 +40,7 @@ pub mod coast_bed;
 pub mod lake_noise;
 mod room_light;
 pub mod lakes;
+pub mod source_river;
 pub mod tidewater;
 pub use tidewater::{DiveLampParams, ReefLightParams, TidewaterLighting, TidewaterHookParams, AB_NO_LENS, AB_NO_WATERLINE, AB_SHORE_NO_RIBBON, AB_SHORE_NO_SPRAY};
 
@@ -1020,6 +1021,8 @@ pub struct OceanSettings {
     /// 2 the Ninja ocean, 3 lakes/ponds, 4 Tidewater. Off is represented by the existing r_ocean enable state.
     pub backend: u8,
     pub lake: LakeSettings,
+    /// r_rivers and its settings.
+    pub river: source_river::RiverSettings,
     pub tidewater: TidewaterSettings,
     /// Authored wildlife in BSP water, independent of the water renderer.
     /// 0 off, else the persistent school population multiplier (1 = original).
@@ -1037,6 +1040,8 @@ pub struct OceanSettings {
     pub caustics: f32,
     /// r_waterCausticsNoise: the caustics are cell noise instead of light refracted by waves.
     pub caustics_noise: bool,
+    /// r_waterGlow: glowing plankton in lakes and the Tidewater ocean at night. 0 off, 1 = normal.
+    pub night_glow: f32,
     /// r_seaHaze: atmospheric haze over water, independent of the skybox and water renderer.
     pub sea_haze: bool,
     /// Runtime only: first published map/server ocean; never archived.
@@ -1083,6 +1088,7 @@ impl Default for OceanSettings {
             seabed: 1.0,
             backend: 3,
             lake: LakeSettings::default(),
+            river: source_river::RiverSettings::default(),
             tidewater: TidewaterSettings::default(),
             marine_fish: 0.0,
             marine_fish_shadows: true,
@@ -1091,6 +1097,7 @@ impl Default for OceanSettings {
             reflected_light_reach: 20.0,
             caustics: 1.0,
             caustics_noise: false,
+            night_glow: 0.0,
             sea_haze: false,
             tidewater_authored: None,
             surface_pixels: true,
@@ -1250,7 +1257,9 @@ impl OceanSettings {
         self.reflected_light = if self.reflected_light.is_finite() { self.reflected_light.clamp(0.0, 8.0) } else { 1.0 };
         self.reflected_light_reach = if self.reflected_light_reach.is_finite() { self.reflected_light_reach.clamp(2.0, 60.0) } else { 20.0 };
         self.caustics = if self.caustics.is_finite() { self.caustics.clamp(0.0, 2.0) } else { 1.0 };
+        self.night_glow = if self.night_glow.is_finite() { self.night_glow.clamp(0.0, 2.0) } else { 0.0 };
         self.lake = self.lake.sanitize();
+        self.river = self.river.sanitize();
         self.tidewater = self.tidewater.sanitize();
         self.tidewater_authored = self.tidewater_authored.map(OceanAuthoring::sanitize);
         self.waves = self.waves.sanitize();
@@ -1495,6 +1504,8 @@ pub struct OceanGpu {
     pub tidewater_lamp_overlay: bool,
     /// Ponlai's low-sun sky lift for the Ponlai sea's reflection band (1 for none).
     pub tidewater_sky_lift: f32,
+    /// r_waterGlow times how dark this frame is (`Renderer::night_darkness`); 0 by day, and no shader has it then.
+    pub water_glow: f32,
     /// The Ponlai sea's haze volumes and composite parameters (renderer ponlai_relight SEA_HAZE_PARAMS).
     pub tidewater_haze: Option<(wgpu::TextureView, [f32; 108])>,
     /// Ponlai's grade on the water's own light, off unless `set_water_grade` turns it on.
@@ -1503,6 +1514,8 @@ pub struct OceanGpu {
     /// Static HL2 open-water normal, loaded on first use.
     source_water_normal: Option<wgpu::TextureView>,
     lake_actors: std::sync::Arc<Vec<interaction::ActorSample>>,
+    /// The vehicles of this frame, for r_tidewaterVehicleWake.
+    vehicle_fx: Option<std::sync::Arc<crate::vehicle_fx::VehicleFrame>>,
     /// The Ninja surface's height over the eye; created on first use.
     eye_wave: Option<eye_wave::EyeWaveProbe>,
     fishing_wave: Option<eye_wave::EyeWaveProbe>,
@@ -1531,6 +1544,7 @@ pub struct OceanGpu {
     /// Shared map-wide weather roof field and its world-space UV transform.
     /// Keep one reference; no additional water mask bake or texture allocation.
     sky_admission: Option<(wgpu::TextureView, [f32; 4])>,
+    sky_share: Option<wgpu::TextureView>,
 }
 
 impl OceanGpu {
@@ -1593,8 +1607,8 @@ impl OceanGpu {
         let render_bind_group = Self::create_render_bind_group(
             device, render_layout, &render_buffer);
         Self {
-            ninja: None, ninja_failed: None, lakes: None, tidewater: None, sailing_sea: None, tidewater_failed: None, tidewater_lamps: bytemuck::Zeroable::zeroed(), tidewater_lights: bytemuck::Zeroable::zeroed(), tidewater_lamp_overlay: false,
-            tidewater_sky_lift: 1.0, tidewater_haze: None,
+            ninja: None, ninja_failed: None, lakes: None, tidewater: None, sailing_sea: None, tidewater_failed: None, tidewater_lamps: bytemuck::Zeroable::zeroed(), tidewater_lights: bytemuck::Zeroable::zeroed(), tidewater_lamp_overlay: false, vehicle_fx: None,
+            tidewater_sky_lift: 1.0, water_glow: 0.0, tidewater_haze: None,
             water_grade: blue_water_gpu::water_grade::WaterGrade::new(device),
             lake_normal: lake_normal.clone(), source_water_normal: None,
             lake_actors: std::sync::Arc::new(Vec::new()),
@@ -1608,7 +1622,7 @@ impl OceanGpu {
             masks: std::sync::Arc::new(OceanMasks::default()), elapsed: 0.0,
             render_buffer, render_bind_group,
             promoted_surfaces: Vec::new(), pool_environments: std::array::from_fn(|_| None),
-            pool_cubemaps: std::array::from_fn(|_| None), cubemap_revision: 0, sky_admission: None,
+            pool_cubemaps: std::array::from_fn(|_| None), cubemap_revision: 0, sky_admission: None, sky_share: None,
         }
     }
 
@@ -1697,11 +1711,12 @@ impl OceanGpu {
         Some(((*self.promoted_centres.get(slot)?)?, (*self.promoted_far_radii.get(slot)?)?))
     }
 
-    /// Rebind only when the shared roof field changes (map load/reset).
-    pub fn set_sky_admission(&mut self, field: (wgpu::TextureView, [f32; 4])) {
-        if self.sky_admission.as_ref() != Some(&field) {
+    /// Rebind only when the shared roof field changes (map load/reset). `share`: `RainSystem::sky_share`.
+    pub fn set_sky_admission(&mut self, field: (wgpu::TextureView, [f32; 4]), share: wgpu::TextureView) {
+        if self.sky_admission.as_ref() != Some(&field) || self.sky_share.as_ref() != Some(&share) {
             if let Some(lakes) = self.lakes.as_mut() { lakes.bound = false; }
             self.sky_admission = Some(field);
+            self.sky_share = Some(share);
         }
     }
 

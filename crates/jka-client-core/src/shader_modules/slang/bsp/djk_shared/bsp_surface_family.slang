@@ -4,6 +4,7 @@
 #include "weather_light.slang"
 #include "weather_glass.slang"
 #include "seabed.slang"
+#include "deep_snow.slang"
 
 static const uint MATERIAL_FLAG_RAIN_GLASS = 0x00004000u;
 [[vk::binding(38, 3)]] Texture2D<float4> wall_rain_tile : register(t38, space3);
@@ -209,6 +210,19 @@ float4 shade_surface(VertexOut vertex) {
         discard;
     }
 // @djk-endif
+    let deep_snow_ground = ENABLE_DEEP_SNOW && deep_snow_material(material_flags_w());
+    DeepSnowShading deep_snow = (DeepSnowShading)0;
+    if (ENABLE_DEEP_SNOW) {
+        let on_grid = deep_snow_flagged(material_flags_w()) && vertex.shell_kind != 0u;
+        var gone = false;
+        if (on_grid) { gone = !deep_snow_surface(vertex); } else {
+            gone = deep_snow_hidden(vertex.world_position, material_flags_w(), !ENABLE_PLANAR_REFLECTIONS || camera.render_flags.x == 0u);
+        }
+        input = vertex;
+        deep_snow = deep_snow_shading(vertex.world_position, vertex.world_normal, on_grid);
+        if (gone) { discard; }
+        if (deep_snow_ground) { input.world_normal = deep_snow.normal; }
+    }
     // Classic render flags and snow material preparation.
     let classic_flags = djk_select(0u, camera.render_flags.z, ENABLE_CLASSIC_RENDER_FLAGS);
     let classic_fullbright = (classic_flags & CLASSIC_FULLBRIGHT) != 0u;
@@ -268,6 +282,10 @@ float4 shade_surface(VertexOut vertex) {
         && classic_flags == 0u && surface_weather_light_active() && !surface_weather_light_in_vertex(input);
     if ((vertex_weather_light)) {
         stage_color = float4(surface_weather_light(input, input.world_normal, stage_color.rgb), stage_color.a);
+    }
+    if (deep_snow_ground && classic_flags == 0u
+        && (material_flags() & (MATERIAL_FLAG_VERTEX_LIT | MATERIAL_FLAG_RGB_VERTEX)) == (MATERIAL_FLAG_VERTEX_LIT | MATERIAL_FLAG_RGB_VERTEX)) {
+        stage_color.rgb *= deep_snow.light;
     }
     if (((material_flags() & MATERIAL_FLAG_ALPHA_VERTEX) != 0u)) {
         stage_color.a = stage_color.a * input.color.a;
@@ -499,6 +517,7 @@ float4 shade_surface(VertexOut vertex) {
         && surface_weather_light_active() && !surface_weather_light_in_lightmap(input)) {
         source_sample = float4(surface_weather_light(input, vertex.world_normal, source_sample.rgb), source_sample.a);
     }
+    if (deep_snow_ground && explicit_lightmap_stage && classic_flags == 0u) { source_sample.rgb *= deep_snow.light; }
     float4 base = (float4)0;
     if ((encoded_modulation_stage() && !(relight_vertex_lit && relighting_on))) {
         base = legacy_encoded_modulate(source_sample, stage_color);
@@ -672,6 +691,7 @@ float4 shade_surface(VertexOut vertex) {
         if ((weather_light && classic_flags == 0u && !snow_before_lightmap)) {
             lightmap_color = surface_weather_light(input, input.world_normal, lightmap_color);
         }
+        if (deep_snow_ground && classic_flags == 0u) { lightmap_color *= deep_snow.light; }
         let unlit_albedo = base.rgb;
         if ((classic_lightmap_only)) {
             base = float4(lightmap_color, base.a);

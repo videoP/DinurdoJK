@@ -233,7 +233,9 @@ pub fn build_crosshair_vertices(
         return;
     }
     let start=out.len();
-    if helper_line {
+    if ui.crosshair_target.spread > 0.0 {
+        if helper_line || ui.crosshair.style != 0 { draw_spear_gun_crosshair(out, ui, screen_position, w, h); }
+    } else if helper_line {
         let color = ui.crosshair_target.color.map_or_else(|| {
             let [r, g, b, a] = ui.crosshair.color;
             if r == 0 && g == 0 && b == 0 { [1.0, 1.0, 1.0, 1.0] }
@@ -289,6 +291,27 @@ pub fn build_crosshair_vertices(
             let y=center[1]+(y-center[1])*layout.scale+offset_px[1];
             v.position=[x*2.0/w as f32-1.0,1.0-y*2.0/h as f32];
         }
+    }
+}
+
+/// The spear gun's own crosshair, in place of the chosen one: four arms as far out as a shot may stray, and two marks
+/// below as a hint that the spear drops (near the drop at 5 to 8 m, not a measured scale).
+fn draw_spear_gun_crosshair(out: &mut Vec<UiVertex>, ui: &UiSnapshot, screen_position: Option<[f32; 2]>, w: u32, h: u32) {
+    let [cx, cy] = screen_position.unwrap_or([w as f32 * 0.5, h as f32 * 0.5]);
+    let height = h as f32;
+    let mut c = ui.crosshair_target.color.map_or_else(
+        || ui.crosshair.color.map(|c| f32::from(c) / 255.0), |[r, g, b]| [r, g, b, 1.0]);
+    c[3] *= ui.crosshair.strength.clamp(0.0, 1.0);
+    let (gap, arm) = (ui.crosshair_target.spread * height, height * 0.012);
+    let thick = (height / 540.0).round().max(1.0);
+    for side in [-1.0_f32, 1.0] {
+        let from = if side < 0.0 { -gap - arm } else { gap };
+        rect(out, cx + from, cy - thick * 0.5, arm, thick, c, w, h);
+        rect(out, cx - thick * 0.5, cy + from, thick, arm, c, w, h);
+    }
+    c[3] *= 0.7;
+    for (drop, width) in [(0.022, 0.018), (0.042, 0.011)] {
+        rect(out, cx - width * height * 0.5, cy + drop * height - thick * 0.5, width * height, thick, c, w, h);
     }
 }
 

@@ -4,7 +4,6 @@ mod catalogs;
 mod chat_logs;
 mod match_history;
 mod demos;
-mod dialogs;
 mod editors;
 mod frontend_pages;
 pub(in crate::app) use jka_menu::holo;
@@ -459,66 +458,4 @@ fn menu_action(ui: &mut egui::Ui, label: &str, detail: &str, enabled: bool) -> b
     );
     ui.add_space(6.0);
     enabled && response.clicked()
-}
-
-fn confirmation_dialog(ctx: &egui::Context, seconds: u32) -> Option<bool> {
-    let mut result = None;
-    let screen = ctx.content_rect();
-    // Painted straight onto the background layer: an `Area` clips to its own
-    // (zero-sized) content rect, so a full-screen scrim drawn inside one never
-    // shows up.
-    ctx.layer_painter(egui::LayerId::new(
-        egui::Order::Background,
-        egui::Id::new("jka_video_confirmation_dim"),
-    ))
-    .rect_filled(
-        screen,
-        egui::CornerRadius::ZERO,
-        egui::Color32::from_rgba_premultiplied(0, 0, 0, 170),
-    );
-    egui::Area::new(egui::Id::new("jka_video_confirmation"))
-        .order(egui::Order::Foreground)
-        .fixed_pos(egui::pos2(
-            screen.center().x - 250.0,
-            screen.center().y - 90.0,
-        ))
-        .show(ctx, |ui| {
-            egui::Frame::new()
-                .fill(theme::SURFACE())
-                .stroke(egui::Stroke::new(1.0_f32, theme::LINE_STRONG()))
-                .inner_margin(egui::Margin::same(22))
-                .show(ui, |ui| {
-                    ui.set_width(456.0);
-                    theme::label(
-                        ui,
-                        theme::plain("KEEP THESE DISPLAY SETTINGS?", 17.0, theme::TEXT()).strong(),
-                    );
-                    ui.add_space(8.0);
-                    theme::label(
-                        ui,
-                        theme::plain(
-                            "The previous display mode is restored automatically if you do nothing.",
-                            12.5,
-                            theme::TEXT_DIM(),
-                        ),
-                    );
-                    ui.add_space(12.0);
-                    theme::banner(
-                        ui,
-                        &format!("Reverting in {seconds} second{}", if seconds == 1 { "" } else { "s" }),
-                        theme::WARNING(),
-                    );
-                    ui.add_space(14.0);
-                    ui.horizontal(|ui| {
-                        if theme::primary_button(ui, "KEEP  (ENTER)").clicked() {
-                            result = Some(true);
-                        }
-                        ui.add_space(10.0);
-                        if theme::ghost_button(ui, "REVERT  (ESC)").clicked() {
-                            result = Some(false);
-                        }
-                    });
-                });
-        });
-    result
 }

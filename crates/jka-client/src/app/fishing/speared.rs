@@ -1,10 +1,11 @@
 //! What the spear gun shares with the rod: the fish and line drawing, the sling, dropped fish, records and the panel.
 use super::*;
 
-/// The weight of a fish this long, within what its species can weigh.
+/// The weight of a fish this long. Not held to the table's range, which is for the rod: the size drawn comes from the
+/// weight, and a speared fish must keep the size it swam with.
 fn weight(species:usize,metres:f32)->f32{
     let f=&SPECIES[species];
-    (f.lw[0]*(metres*100.0).powf(f.lw[1])/1000.0).clamp(f.kg[0],f.kg[1])
+    f.lw[0]*(metres*100.0).powf(f.lw[1])/1000.0
 }
 /// A fish on a spear. Its traits come from the table the rod uses.
 #[derive(Clone,Copy)]

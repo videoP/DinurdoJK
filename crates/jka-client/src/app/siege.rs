@@ -5,6 +5,8 @@ use crate::{
     app::{App, OverlayMode},
     ui::UiScoreEntry,
 };
+use crate::app::native_dialog::button;
+use crate::ui::dialog::{DialogRow, DialogView};
 use crate::cgame::CgameServerAction;
 use jka_assets::siege::{SiegeClass, SiegeMapDefinition, SiegeMapTeam, SIEGE_TEAM1, SIEGE_TEAM2};
 
@@ -143,7 +145,7 @@ impl App {
         self.open_siege_dialog(SiegeDialog::RoundMessage);
     }
 
-    fn close_siege_dialog(&mut self) {
+    pub(in crate::app) fn close_siege_dialog(&mut self) {
         self.siege_dialog = None;
         self.siege_round_message = None;
         let return_overlay = self.siege_dialog_return_overlay;
@@ -342,150 +344,132 @@ impl App {
         })
     }
 
-    pub(in crate::app) fn egui_siege_dialog(&mut self, root: &mut egui::Ui) {
-        let Some(dialog) = self.siege_dialog else { return; };
+    /// A dialog left over from another session or gametype.
+    pub(in crate::app) fn discard_stale_siege_dialog(&mut self) {
         // The dialog selector is App-owned so it can outlive the CGame object
         // during a disconnect/map transition. Never let an old Siege surface
         // bleed into the next session or the front end. Transition code owns
         // the overlay at that point, so discard state without restoring the
         // overlay captured by the previous session.
-        if !self
-            .game_session
-            .as_ref()
-            .is_some_and(|session| session.client_game.gametype() == 7)
+        if self.siege_dialog.is_some()
+            && !self
+                .game_session
+                .as_ref()
+                .is_some_and(|session| session.client_game.gametype() == 7)
         {
             self.siege_dialog = None;
             self.siege_round_message = None;
             self.siege_dialog_opened_overlay = false;
             self.siege_dialog_return_overlay = OverlayMode::None;
-            return;
         }
-        if dialog == SiegeDialog::RoundMessage {
-            let message = self.siege_round_message.clone().unwrap_or_default();
-            let mut close = false;
-            egui::Window::new("Siege")
-                .collapsible(false)
-                .resizable(true)
-                .default_width(520.0)
-                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-                .show(root.ctx(), |ui| {
-                    if !message.is_empty() {
-                        ui.heading(message);
-                    }
-                    ui.separator();
-                    if ui.button("Continue").clicked() { close = true; }
-                });
-            if close {
-                self.close_siege_dialog();
-            }
-            return;
-        }
-        let data = self.siege_dialog_data(dialog);
-        let objective_status = self
-            .game_session
-            .as_ref()
-            .map(|session| session.client_game.siege_objective_status())
-            .unwrap_or_default();
-        let mut close = false;
-        let mut choose_class: Option<String> = None;
+    }
 
-        egui::Window::new(match dialog {
+    pub(in crate::app) fn siege_dialog_view(&self, dialog: SiegeDialog) -> Option<DialogView> {
+        let mut rows = Vec::new();
+        let close = |label: &str, title: &str, rows| {
+            Some(DialogView { title: title.to_owned(), rows, buttons: vec![button(label, true)], ..Default::default() })
+        };
+        if dialog == SiegeDialog::RoundMessage {
+            rows.push(DialogRow::Heading(self.siege_round_message.clone().unwrap_or_default()));
+            return close("Continue", "Siege", rows);
+        }
+        let title = match dialog {
             SiegeDialog::Briefing { .. } => "Siege Briefing",
             SiegeDialog::ClassSelect { .. } => "Choose Siege Class",
             SiegeDialog::Profile { .. } => "Siege Class Profile",
             SiegeDialog::RoundMessage => "Siege",
-        })
-        .collapsible(false)
-        .resizable(true)
-        .default_width(560.0)
-        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-        .show(root.ctx(), |ui| {
-            let Some((map, team, classes, current_class)) = data.as_ref() else {
-                ui.label("This server's Siege definition could not be resolved from the active game assets.");
-                ui.separator();
-                if ui.button("Close").clicked() { close = true; }
-                return;
-            };
+        };
+        let Some((map, team, classes, current_class)) = self.siege_dialog_data(dialog) else {
+            rows.push(DialogRow::Text(
+                "This server's Siege definition could not be resolved from the active game assets.".into(),
+            ));
+            return close("Close", title, rows);
+        };
 
-            let mission = self.resolve_siege_text(&map.mission_name);
-            if !mission.trim().is_empty() {
-                ui.heading(mission);
-            }
-            ui.label(format!("Team: {}", self.resolve_siege_text(&team.group_name)));
-            ui.separator();
-
-            match dialog {
-                SiegeDialog::Briefing { team: team_num } => {
-                    let briefing = self.resolve_siege_text(&team.briefing);
-                    if !briefing.is_empty() {
-                        ui.label(briefing);
-                        ui.add_space(8.0);
-                    }
-                    ui.strong("Objectives");
-                    let completed = if team_num == SIEGE_TEAM2 {
-                        &objective_status.team2
-                    } else {
-                        &objective_status.team1
-                    };
-                    for objective in &team.objectives {
-                        let done = completed.get(objective.number.saturating_sub(1)).copied().unwrap_or(false);
-                        let marker = if done { "[done]" } else if objective.final_objective { "[final]" } else { "[ ]" };
-                        let desc = self.resolve_siege_text(&objective.description);
-                        ui.label(format!("{marker} {}", if desc.is_empty() { &objective.goal_name } else { &desc }));
-                    }
-                }
-                SiegeDialog::ClassSelect { .. } => {
-                    if classes.is_empty() {
-                        ui.label(format!("No usable classes were found for theme '{}'.", team.use_team));
-                    } else {
-                        for class in classes {
-                            ui.group(|ui| {
-                                ui.horizontal(|ui| {
-                                    ui.strong(&class.name);
-                                    ui.label(format!("HP {}  Armor {}", class.start_health, class.start_armor));
-                                    if ui.button("Select").clicked() {
-                                        choose_class = Some(class.name.clone());
-                                    }
-                                });
-                                let desc = self.resolve_siege_text(&class.description);
-                                if !desc.is_empty() { ui.label(desc); }
-                            });
-                        }
-                    }
-                }
-                SiegeDialog::Profile { .. } => {
-                    if let Some(class) = current_class {
-                        ui.heading(&class.name);
-                        let desc = self.resolve_siege_text(&class.description);
-                        if !desc.is_empty() { ui.label(desc); }
-                        ui.separator();
-                        ui.label(format!("Health: {}/{}", class.start_health, class.max_health));
-                        ui.label(format!("Armor: {}/{}", class.start_armor, class.max_armor));
-                        ui.label(format!("Speed: {:.2}x", class.speed));
-                        if !class.weapons.is_empty() { ui.label(format!("Weapons: {}", class.weapons)); }
-                        if !class.saber1.is_empty() { ui.label(format!("Saber: {}", class.saber1)); }
-                    } else {
-                        ui.label("No active Siege class is reported for the viewed player.");
-                    }
-                }
-                SiegeDialog::RoundMessage => {}
-            }
-
-            ui.separator();
-            if ui.button("Close").clicked() { close = true; }
-        });
-
-        if let Some(class_name) = choose_class {
-            // TaystJK UI emits this exact server command. The class name is
-            // asset-authored; remove quotes to keep the command token bounded.
-            let class_name = class_name.replace('"', "");
-            if let Err(error) = self.queue_server_command(&format!("siegeclass \"{class_name}\"")) {
-                self.push_console_line(format!("^1Siege class selection failed: {error}"));
-            } else {
-                close = true;
-            }
+        let mission = self.resolve_siege_text(&map.mission_name);
+        if !mission.trim().is_empty() {
+            rows.push(DialogRow::Heading(mission));
         }
-        if close {
+        rows.push(DialogRow::Text(format!("Team: {}", self.resolve_siege_text(&team.group_name))));
+        rows.push(DialogRow::Text(String::new()));
+
+        match dialog {
+            SiegeDialog::Briefing { team: team_num } => {
+                let briefing = self.resolve_siege_text(&team.briefing);
+                if !briefing.is_empty() {
+                    rows.push(DialogRow::Text(briefing));
+                    rows.push(DialogRow::Text(String::new()));
+                }
+                rows.push(DialogRow::Heading("Objectives".into()));
+                let status = self
+                    .game_session
+                    .as_ref()
+                    .map(|session| session.client_game.siege_objective_status())
+                    .unwrap_or_default();
+                let completed = if team_num == SIEGE_TEAM2 { &status.team2 } else { &status.team1 };
+                for objective in &team.objectives {
+                    let done = completed.get(objective.number.saturating_sub(1)).copied().unwrap_or(false);
+                    let marker = if done { "[done]" } else if objective.final_objective { "[final]" } else { "[ ]" };
+                    let desc = self.resolve_siege_text(&objective.description);
+                    rows.push(DialogRow::Text(format!(
+                        "{marker} {}",
+                        if desc.is_empty() { &objective.goal_name } else { &desc }
+                    )));
+                }
+            }
+            SiegeDialog::ClassSelect { .. } => {
+                if classes.is_empty() {
+                    rows.push(DialogRow::Text(format!("No usable classes were found for theme '{}'.", team.use_team)));
+                }
+                for class in &classes {
+                    rows.push(DialogRow::Choice {
+                        label: class.name.clone(),
+                        detail: format!("HP {}  Armor {}", class.start_health, class.start_armor),
+                    });
+                    let desc = self.resolve_siege_text(&class.description);
+                    if !desc.is_empty() {
+                        rows.push(DialogRow::Text(desc));
+                    }
+                }
+            }
+            SiegeDialog::Profile { .. } => {
+                if let Some(class) = current_class {
+                    rows.push(DialogRow::Heading(class.name.clone()));
+                    let desc = self.resolve_siege_text(&class.description);
+                    if !desc.is_empty() {
+                        rows.push(DialogRow::Text(desc));
+                    }
+                    rows.push(DialogRow::Text(String::new()));
+                    rows.push(DialogRow::Text(format!("Health: {}/{}", class.start_health, class.max_health)));
+                    rows.push(DialogRow::Text(format!("Armor: {}/{}", class.start_armor, class.max_armor)));
+                    rows.push(DialogRow::Text(format!("Speed: {:.2}x", class.speed)));
+                    if !class.weapons.is_empty() {
+                        rows.push(DialogRow::Text(format!("Weapons: {}", class.weapons)));
+                    }
+                    if !class.saber1.is_empty() {
+                        rows.push(DialogRow::Text(format!("Saber: {}", class.saber1)));
+                    }
+                } else {
+                    rows.push(DialogRow::Text("No active Siege class is reported for the viewed player.".into()));
+                }
+            }
+            SiegeDialog::RoundMessage => {}
+        }
+        close("Close", title, rows)
+    }
+
+    /// `index` counts the choices of the class selection dialog.
+    pub(in crate::app) fn siege_select_class(&mut self, index: usize) {
+        let Some(dialog @ SiegeDialog::ClassSelect { .. }) = self.siege_dialog else { return; };
+        let Some(class) = self.siege_dialog_data(dialog).and_then(|data| data.2.into_iter().nth(index)) else {
+            return;
+        };
+        // TaystJK UI emits this exact server command. The class name is
+        // asset-authored; remove quotes to keep the command token bounded.
+        let class_name = class.name.replace('"', "");
+        if let Err(error) = self.queue_server_command(&format!("siegeclass \"{class_name}\"")) {
+            self.push_console_line(format!("^1Siege class selection failed: {error}"));
+        } else {
             self.close_siege_dialog();
         }
     }

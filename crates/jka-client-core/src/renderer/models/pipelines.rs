@@ -386,6 +386,13 @@ impl DynamicModelRenderer {
         (ready, failed, total)
     }
 
+    /// Whether alpha-tested Ghoul2 surfaces with a Source material (the close-up fish) are drawn. Without the
+    /// pipeline `draw_phase` leaves them out. Ray-traced shadows draw them through the MD3 pipelines.
+    pub(in crate::renderer) fn source_mask_pipeline_ready(&self) -> bool {
+        let index = DynamicModelAlphaMode::Mask.index();
+        if self.rt_prepared { self.model_pipelines[index].is_some() } else { self.skin_source_pipelines[index].is_some() }
+    }
+
     /// Requests the MD3 / Ghoul2 pipelines for exactly the alpha modes that
     /// have draws this frame. Finished worker jobs are installed immediately;
     /// still-compiling variants are simply skipped by draw_phase for this frame.

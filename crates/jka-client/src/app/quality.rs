@@ -196,6 +196,8 @@ impl QualityPreset {
                 ("r_grass", "0"),
                 ("r_ocean", "0"),
                 ("r_saberMarks", "legacy"),
+                ("r_vehicleVortices", "0"),
+                ("r_vehicleVortexSmoke", "0"), // thin lines if turned back on
                 ("r_footprints", "off"),
                 ("r_reflectionQuality", "off"),
                 ("r_chromaticAberration", "0"),
@@ -244,6 +246,8 @@ impl QualityPreset {
                 ("r_grass", "0"),
                 ("r_ocean", "0"),
                 ("r_saberMarks", "legacy"),
+                ("r_vehicleVortices", "1"),
+                ("r_vehicleVortexSmoke", "1"),
                 ("r_footprints", "2d"),
                 ("r_reflectionQuality", "legacy"),
                 ("r_chromaticAberration", "0"),

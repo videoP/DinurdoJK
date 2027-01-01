@@ -4,7 +4,11 @@
 // Drawn with Blue Water's foam texture (blue-water-core foam_texture.rs: r lace, g patches, b soft broken lines along u)
 // and its thresholding (ocean/shaders/foam.wgsl foam_layout, foam_blur, foam_share, windrow_opacity), so a line covers
 // the same share of the water close up as at the horizon. The scales are ours: its lines are for a gale seen from afar.
-// Needs smpAnisoRepeat (8x, as its own sampler), smpLinearRepeat, seaDetailNoise and seaDetailParams.
+// Needs smpAnisoRepeat (8x, as its own sampler), smpLinearRepeat, seaDetailNoise (or WIND_FOAM_BEND) and seaDetailParams.
+// WIND_FOAM_BEND(p): -0.5..0.5 in x and y, changing over about 600 m.
+#ifndef WIND_FOAM_BEND
+#define WIND_FOAM_BEND(p) (seaDetailNoise.SampleLevel(smpLinearRepeat, (p) / 2400.0, 0.0).xz - 0.5)
+#endif
 [[vk::binding(34, 1)]] Texture2D<float4> twWindFoamMap;
 
 static const float WF_TEXELS = 256.0;
@@ -40,10 +44,10 @@ float4 windFoamTexel(float2 at, float2 dx, float2 dy, float2 tile) {
 float windFoamLines(float2 xz, float2 dxXZ, float2 dyXZ, float old) {
 	let u = seaDetailParams.foamAlong;
 	let v = float2(-u.y, u.x);
-	// The foam creeps downwind with the surface water, far slower than the gusts over it.
-	let p = xz - seaDetailParams.offset * 0.05;
+	// The foam moves downwind with the surface water, slower than the gusts over it.
+	let p = xz - seaDetailParams.foamDrift;
 	// at.x along the lines, at.y across them. The bend is slow (a cell is 600 m) so that lines stay lines.
-	let bend = seaDetailNoise.SampleLevel(smpLinearRepeat, p / 2400.0, 0.0).xz - 0.5;
+	let bend = WIND_FOAM_BEND(p);
 	let at = float2(dot(p, u), dot(p, v));
 	let bent = at + bend * float2(160.0, 50.0);
 	let dx = float2(dot(dxXZ, u), dot(dxXZ, v));

@@ -111,6 +111,7 @@ pub mod movement_components;
 pub mod inspector;
 pub mod loading;
 pub mod update_notice;
+pub mod dialog;
 pub mod fishing;
 pub mod loading_layout;
 pub mod scoreboard;
@@ -248,9 +249,9 @@ pub use settings::rendering::{
     VIDEO_ROW_VSYNC, VIDEO_ROW_WIREFRAME, VIDEO_ROW_WORLD_LIGHTING,
 };
 pub use settings::video::{
-    static_bsp_ao_texel_value, PlayerBlobShadowSettings, VideoSettings, WindSource, STATIC_BSP_AO_TEXELS,
+    static_bsp_ao_texel_value, PlayerBlobShadowSettings, StylizeLook, StylizeSettings, VideoSettings, WindSource, STATIC_BSP_AO_TEXELS,
 };
-pub use settings::video::{ACID_RAIN_COLOR_DEFAULT, ACID_RAIN_COLOR_STOCK, FOG_COLOR_DEFAULT, MAP_LIGHT_GAINS, MAP_LIGHT_GAIN_LABELS, OPENJK_R_MODES, SNOW_CLOUD_COLOR_DEFAULT, SNOW_CLOUD_COLOR_UE, SNOW_SKY_COLOR_DEFAULT, SNOW_SUN_COLOR_DEFAULT, SNOW_GROUND_COLOR_DEFAULT, SNOW_GROUND_COLOR_UE, SAND_COLOR_DEFAULT, SAND_SKY_COLOR_DEFAULT, SAND_SUN_COLOR_DEFAULT, SLOPE_DRIFT_MAX, GROUND_FOG_MAX, SandWeatherSettings, SmokeDustLook};
+pub use settings::video::{ACID_RAIN_COLOR_DEFAULT, ACID_RAIN_COLOR_STOCK, FOG_COLOR_DEFAULT, MAP_LIGHT_GAIN_MAX, MAP_LIGHT_GAINS, MAP_LIGHT_GAIN_LABELS, OPENJK_R_MODES, SNOW_CLOUD_COLOR_DEFAULT, SNOW_CLOUD_COLOR_UE, SNOW_SKY_COLOR_DEFAULT, SNOW_SUN_COLOR_DEFAULT, SNOW_GROUND_COLOR_DEFAULT, SNOW_GROUND_COLOR_UE, SAND_COLOR_DEFAULT, SAND_SKY_COLOR_DEFAULT, SAND_SUN_COLOR_DEFAULT, SLOPE_DRIFT_MAX, GROUND_FOG_MAX, SandWeatherSettings, SmokeDustLook};
 pub use text::{
     build_world_player_label_vertices, fallback_font_rgba, parse_fontdat, ProportionalFont,
     UiVertex,
@@ -1292,6 +1293,8 @@ pub struct UiCrosshairTarget {
     /// The high-rate endpoint itself rides the render/subframe mailbox, not UI commands.
     pub dynamic: bool,
     pub name: Option<UiCrosshairName>,
+    /// How far a shot may stray (the spear gun), as a fraction of the screen height. Opens the crosshair that far.
+    pub spread: f32,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -2129,6 +2132,10 @@ pub struct UiSnapshot {
     pub loading: Option<MapLoadingUi>,
     /// Signed GitHub release prompt, composed by native Taffy/WGPU only.
     pub update_notice: Option<update_notice::UpdateNoticeUi>,
+    /// The native blocking dialog; `build_vertices` draws it over everything.
+    pub dialog: Option<dialog::DialogView>,
+    /// Main-menu footer tooltip, over the native page above the footer.
+    pub footer_tip: Option<dialog::TooltipView>,
     pub fluid_spawn_progress: Option<MapLoadingBar>,
     pub ponlai_sky_progress: Option<MapLoadingBar>,
     pub marine_fish_progress: Option<MapLoadingBar>,
@@ -2268,6 +2275,8 @@ impl Default for UiSnapshot {
             startup_splash_art: true,
             loading: None,
             update_notice: None,
+            dialog: None,
+            footer_tip: None,
             fluid_spawn_progress: None,
             ponlai_sky_progress: None,
             marine_fish_progress: None,

@@ -27,7 +27,7 @@ pub(super) const PROJECTED: f32 = 1.0 / 6.0;
 /// One model's bake, ready to draw. Model space is renderer space (Y up), as the baked surfaces.
 pub(super) struct Billboard {
     pub texture: Arc<TextureData>,
-    /// The same albedo plus the normal + depth atlas, for the renderer's impostor pass.
+    /// The albedo and the normal + depth atlas as BC3, for the renderer's impostor pass.
     pub atlas: Arc<StaticImpostorAtlas>,
     /// Per view: the mean model-space normal of its quadrants (top-left, top-right, bottom-left, bottom-right).
     pub corners: Vec<[[f32; 3]; 4]>,
@@ -112,15 +112,16 @@ fn run(job: &Job) -> Option<(Arc<Billboard>, bool)> {
         .map(|v| (0..3).map(|i| (v.position[i] - centre[i]).powi(2)).sum::<f32>().sqrt())
         .fold(0.0f32, f32::max);
     if radius <= 0.0 { return None; }
-    let mut parts: Vec<&[u8]> = Vec::new();
-    for (vertices, indices, texture, masked) in &job.surfaces {
-        parts.push(bytemuck::cast_slice(vertices.as_slice()));
-        parts.push(bytemuck::cast_slice(indices.as_slice()));
-        parts.push(texture.label.as_bytes());
-        parts.push(texture.rgba.as_slice());
-        parts.push(if *masked { &[1] } else { &[0] });
-    }
-    let key = impostor::content_hash(parts);
+    // Only what the bake reads: with a texture's name or a vertex's other fields in the key, the same picture was
+    // saved again whenever one of those changed.
+    let inputs: Vec<(Vec<f32>, [u32; 5])> = job.surfaces.iter().map(|(vertices, _, texture, masked)| (
+        vertices.iter().flat_map(|v| v.position.into_iter().chain(v.normal).chain(v.uv)).collect(),
+        [texture.width, texture.height, texture.mip_level_count.max(1), u32::from(texture.clamp), u32::from(*masked)],
+    )).collect();
+    let key = impostor::content_hash(job.surfaces.iter().zip(&inputs).flat_map(|((_, indices, texture, _), (vertices, layout))| [
+        bytemuck::cast_slice(vertices.as_slice()), bytemuck::cast_slice(indices.as_slice()),
+        texture.rgba.as_slice(), bytemuck::cast_slice(layout),
+    ]));
     let model = || {
         let mut materials: Vec<(usize, Material)> = Vec::new();
         let meshes = job.surfaces.iter().map(|(vertices, indices, texture, masked)| {
@@ -140,20 +141,21 @@ fn run(job: &Job) -> Option<(Arc<Billboard>, bool)> {
         Some(Model { meshes, materials: materials.into_iter().map(|(_, m)| m).collect(), centre, radius })
     };
     let (baked, cached) = impostor::cached_or_bake("md3", key, &PARAMS, model)?;
+    let rgba = baked.albedo_rgba()?;
     let texture = TextureData {
         label: format!("impostor:{}:{key:016x}", job.key),
         source: None,
         width: baked.size,
         height: baked.size,
-        rgba: baked.albedo.concat().into(),
+        rgba: rgba.into(),
         rgba16f: None,
         mip_level_count: PARAMS.mips,
         clamp: true,
         srgb: true,
     };
     let texture = Arc::new(texture);
-    let outline = impostor::outlines(&baked, &PARAMS).into();
-    let atlas = Arc::new(StaticImpostorAtlas { key, albedo: Arc::clone(&texture), normal: baked.normal.concat().into(), outline });
+    let atlas = Arc::new(StaticImpostorAtlas { key, size: baked.size, mips: baked.mips, albedo: baked.albedo.into(),
+        normal: baked.normal.into(), outline: baked.outlines.into() });
     Some((Arc::new(Billboard { texture, atlas, corners: baked.corners, centre, radius }), cached))
 }
 

@@ -19,6 +19,9 @@ impl App {
                 let _ = self.set_console_cvar("r_foliageWind", "1");
             }
             theme::Reset::Glass(name) => self.reset_glass_control(name),
+            theme::Reset::Cvar(name) => {
+                if let Some(cvar) = crate::console::find(name) { let _ = self.set_console_cvar(name, cvar.default.trim()); }
+            }
             theme::Reset::Color(name) => {
                 // Both controls are immediate UI state; route through their
                 // normal setters rather than the console's vid_restart latch.

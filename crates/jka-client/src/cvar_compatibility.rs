@@ -35,6 +35,7 @@ pub(crate) fn digest(text: &str) -> String {
         .replace(", scope_mode: ", ", image: 0, scope_mode: ")
         .replace(", draw_slicks: false", "")
         .replace(", seabed: 1.0", "")
+        .replace(", night_glow: 0.0", "")
         .replace(", marine_fish: 0.0", "")
         .replace(", marine_fish_shadows: true", "")
         .replace(", reef_shadows: true", "")

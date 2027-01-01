@@ -243,6 +243,25 @@ impl LavaField {
     pub fn tile_texture(&self) -> &wgpu::Texture { match self.0 {} }
 }
 
+pub fn tornado_smoke_images() -> Option<[crate::LavaImage; crate::TORNADO_SMOKE_IMAGES]> { None }
+pub fn tornado_smoke_slang() -> Option<&'static str> { None }
+
+pub struct TornadoSmoke(std::convert::Infallible);
+impl TornadoSmoke {
+    pub fn new(
+        _device: &wgpu::Device,
+        _queue: &wgpu::Queue,
+        _images: [&wgpu::TextureView; crate::TORNADO_SMOKE_IMAGES],
+    ) -> Result<Self, String> {
+        Err(NOT_INCLUDED.into())
+    }
+    pub fn encode(&mut self, _queue: &wgpu::Queue, _encoder: &mut wgpu::CommandEncoder, _seconds: f64, _moved: [f32; 2]) -> Result<bool, String> {
+        match self.0 {}
+    }
+    pub fn view(&self) -> &wgpu::TextureView { match self.0 {} }
+    pub fn lead(&self) -> f32 { match self.0 {} }
+}
+
 pub fn vortex_images() -> Option<crate::vortex_api::VortexImages> { None }
 pub fn vortex_material_wgsl() -> Option<&'static str> { None }
 
@@ -259,4 +278,20 @@ impl VortexField {
         match self.0 {}
     }
     pub fn tile_view(&self) -> &wgpu::TextureView { match self.0 {} }
+}
+
+pub fn trail_smoke_images() -> Option<[crate::FlameImage; crate::TRAIL_SMOKE_IMAGES]> { None }
+
+pub struct TrailSmoke(std::convert::Infallible);
+impl TrailSmoke {
+    pub fn new(
+        _device: &wgpu::Device, _cells: [u32; 2], _max_strokes: usize,
+        _images: [&wgpu::TextureView; crate::TRAIL_SMOKE_IMAGES], _kernels: &FlameKernels,
+    ) -> Result<Self, String> { Err(NOT_INCLUDED.into()) }
+    pub fn restart(&mut self) { match self.0 {} }
+    pub fn encode(
+        &mut self, _queue: &wgpu::Queue, _encoder: &mut wgpu::CommandEncoder, _strokes: &[crate::TrailStroke], _head: f64, _seconds: f64,
+    ) -> Result<bool, String> { match self.0 {} }
+    pub fn coordinate(&self, _along: f64) -> f32 { match self.0 {} }
+    pub fn velocity_density(&self) -> Option<&wgpu::TextureView> { match self.0 {} }
 }

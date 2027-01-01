@@ -143,6 +143,8 @@ material_word! { HEADER_W;
     MATERIAL_FLAG_WORLD_SPECULAR_ALPHA = 0x20000000;
     /// A separate `$lightmap` stage lights this one later: takes rain even when blended. Shaders use the number.
     MATERIAL_FLAG_UNDER_LIGHTMAP = 0x40000000;
+    /// Ground raised to its snow's depth, which takes tracks (deep_snow.slang).
+    MATERIAL_FLAG_DEEP_SNOW = 0x80000000;
 }
 
 pub const MATERIAL_SURFACE_KIND_SHIFT: u32 = 8;

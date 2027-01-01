@@ -8,13 +8,13 @@
 //! blob is deleted, and its Vulkan pipelines retired, only when its last slot
 //! moves to different code.
 //!
-//! Legacy inline slots (SPIR-V + 32-byte checksum) stay readable and are
-//! converted on their next hit. A legacy slot is in no reference list, so it
+//! Legacy inline slots (SPIR-V + 32-byte checksum, packed by
+//! shader_cache_files.rs) stay readable and are converted on their next hit. A legacy slot is in no reference list, so it
 //! does not protect a blob it happens to duplicate until it is converted.
 //! An interrupted update at worst leaks a blob or a reference line; it never
 //! publishes a slot whose code is missing or unverified (a read verifies the
 //! SHA-256 of the inflated code).
-use super::super::cache_checksum;
+use super::super::{cache_checksum, shader_cache_files};
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -55,22 +55,19 @@ fn read_slot(path: &Path) -> Option<Slot> {
             checksum: checksum.try_into().ok()?,
         });
     }
-    let len = bytes.len().checked_sub(32)?;
-    if len < 20 || len % 4 != 0 || !bytes.starts_with(&SPIRV_MAGIC) {
-        return None;
-    }
-    let checksum = bytes[len..].try_into().ok()?;
-    let mut code = bytes;
-    code.truncate(len);
-    Some(Slot::Inline { code, checksum })
+    let (code, checksum) = shader_cache_files::unpack(bytes)?;
+    (code.len() >= 20 && code.len() % 4 == 0 && code.starts_with(&SPIRV_MAGIC)).then_some(Slot::Inline { code, checksum })
 }
 
 fn read_blob(root: &Path, content: &[u8; 32]) -> Option<Vec<u8>> {
     let _profile = crate::slang_runtime::ShaderProfile::new("spv.blob_inflate");
-    let file = std::fs::File::open(blobs(root).join(format!("{}.spvz", hex(content)))).ok()?;
+    let path = blobs(root).join(format!("{}.spvz", hex(content)));
+    let file = std::fs::File::open(&path).ok()?;
     let mut code = Vec::new();
     flate2::read::DeflateDecoder::new(file).take(MAX_CODE + 1).read_to_end(&mut code).ok()?;
-    (code.len() as u64 <= MAX_CODE && Sha256::digest(&code).as_slice() == content).then_some(code)
+    if code.len() as u64 > MAX_CODE || Sha256::digest(&code).as_slice() != content { return None; }
+    shader_cache_files::touch(&path);
+    Some(code)
 }
 
 pub(super) fn write_atomic(path: &Path, bytes: &[u8]) -> bool {

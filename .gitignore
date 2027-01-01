@@ -65,5 +65,6 @@ __pycache__/
 !/scripts/bake_body_shapes.py
 !/scripts/measure_body_age.py
 !/scripts/fetch_assets.py
+!/scripts/fetch_slang_runtime.py
 !/scripts/publish-assets.ps1
 !/scripts/backup-docs.ps1

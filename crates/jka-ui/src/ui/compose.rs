@@ -18,6 +18,26 @@ pub fn build_vertices(
     small_font: Option<&ProportionalFont>,
     splash_size: Option<[u32; 2]>,
 ) -> Vec<UiVertex> {
+    let mut out = build_page_vertices(ui, width, height, small_font, splash_size);
+    if width != 0 && height != 0 {
+        // Appended last so no page, loading screen or console covers them.
+        if let Some(tip) = &ui.footer_tip {
+            super::dialog::build_tooltip(&mut out, ui, tip, width, height);
+        }
+        if let Some(dialog) = &ui.dialog {
+            super::dialog::build(&mut out, ui, dialog, width, height);
+        }
+    }
+    out
+}
+
+fn build_page_vertices(
+    ui: &UiSnapshot,
+    width: u32,
+    height: u32,
+    small_font: Option<&ProportionalFont>,
+    splash_size: Option<[u32; 2]>,
+) -> Vec<UiVertex> {
     if width == 0 || height == 0 {
         return Vec::new();
     }
@@ -37,7 +57,8 @@ pub fn build_vertices(
         }
         return out;
     }
-    if ui.demo_browser.is_some() {
+    // A load started from Play Demo must show the loading screen, not the list.
+    if ui.demo_browser.is_some() && ui.loading.is_none() {
         crate::ui::demo_browser::build(&mut out, ui, width, height);
         return out;
     }

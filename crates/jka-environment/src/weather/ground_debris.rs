@@ -41,6 +41,8 @@ struct SimUniform {
     collision_uv: [f32; 4],
     counts: [u32; 4],
     step: [u32; 4],
+    whirl: [f32; 4],
+    whirl_reach: [f32; 4],
 }
 
 #[repr(C)]
@@ -54,11 +56,23 @@ struct DrawUniform {
 /// The map's light grid: ambient cube atlas, cell validity, sampler, transform.
 pub type LightGrid<'a> = (&'a wgpu::TextureView, &'a wgpu::TextureView, &'a wgpu::Sampler, &'a wgpu::Buffer);
 
+/// A tornado's wind along the ground: around its foot and into it.
+#[derive(Clone, Copy, Debug)]
+pub struct DebrisWhirl {
+    pub foot: Vec3,
+    /// Where it is strongest, and where it ends.
+    pub core: f32,
+    pub reach: f32,
+    /// Units per second there; negative the other way about.
+    pub speed: f32,
+}
+
 pub struct GroundDebrisFrame {
     pub camera: Vec3,
     pub frame_time: f32,
     pub viewport_height: u32,
     pub wind: AtmosphericWind,
+    pub whirl: Option<DebrisWhirl>,
     /// None until the map's weather heightfield is ready: nothing lifts off before that.
     pub occlusion: Option<WeatherOcclusionInfo>,
     pub sun_intensity: f32,
@@ -245,7 +259,8 @@ impl GroundDebrisSystem {
         let wind = frame.wind.sanitize();
         let now = wind.at(frame.frame_time);
         let field = frame.occlusion;
-        let lifting = field.is_some() && now[0].hypot(now[1]) * GUST_MAX > LIFT_MIN;
+        let whirl = frame.whirl.filter(|whirl| (whirl.foot.x - frame.camera.x).hypot(whirl.foot.z - frame.camera.z) < whirl.reach + RADIUS);
+        let lifting = field.is_some() && (whirl.is_some() || now[0].hypot(now[1]) * GUST_MAX > LIFT_MIN);
         if lifting && self.roots_at.is_none_or(|at| at.distance_squared(frame.camera) > ROOT_REFRESH * ROOT_REFRESH) {
             self.roots_at = Some(frame.camera);
             ground.roots(frame.camera, RADIUS, ROOT_SPACING, MAX_ROOTS, &mut self.root_scratch);
@@ -279,6 +294,8 @@ impl GroundDebrisSystem {
             collision_uv: uv,
             counts: [open_slots, self.root_count, size[0], size[1]],
             step: [self.tick, self.slots, 0, 0],
+            whirl: whirl.map_or([0.0; 4], |whirl| [whirl.foot.x, whirl.foot.z, whirl.core, whirl.speed]),
+            whirl_reach: [whirl.map_or(0.0, |whirl| whirl.reach), 0.0, 0.0, 0.0],
         }));
         let open = frame.open_sky.unwrap_or([(frame.sun_intensity / 250.0).max(0.0).sqrt().clamp(0.28, 1.0); 3]);
         queue.write_buffer(&self.draw_uniform, 0, bytemuck::bytes_of(&DrawUniform {

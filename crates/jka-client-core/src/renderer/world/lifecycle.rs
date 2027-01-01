@@ -189,6 +189,7 @@ impl Renderer {
             }
         }
         let river_plans = std::sync::Arc::clone(&map.river_plans);
+        let deep_snow = std::sync::Arc::clone(&map.deep_snow);
         let river_mode = if map.sub_bsp_boundary.is_some() { 0 } else { map.river_promotion_mode };
         // A setting change can enqueue a costly PBR variant immediately before
         // the application requests a map rebuild. Cancel the obsolete variant
@@ -231,6 +232,7 @@ impl Renderer {
         self.map_water.clone_from(&map.water_brush_bounds);
         self.clear_seabed();
         self.sync_seabed();
+        self.install_deep_snow(&deep_snow, map.sun);
         let weather_occlusion = map.weather_occlusion.take();
         self.weather.rain.start_map_occlusion(weather_occlusion);
         self.weather.ground_debris.install(map.ground_debris.clone());
@@ -278,7 +280,7 @@ impl Renderer {
             .chain(map.inline_batches.iter())
             .any(|batch| {
                 u32::from(batch.surface_material) == MATERIAL_SNOW
-                    && batch.pipeline.class != DrawClass::Sky
+                    && batch.pipeline.class != DrawClass::Sky && !batch.deep_snow
             });
         // Decided per frame otherwise, which compiled the first world of a
         // snowing map without the snow ground and then all of it again.
@@ -466,6 +468,7 @@ impl Renderer {
             });
         }
         self.world = Some(world);
+        self.install_deep_snow_mesh();
         // Whether this map has a sun decides if the sun shadow maps run.
         self.sync_cached_sun_preview_shadows();
         self.marine_fish.reseed();
@@ -789,6 +792,7 @@ impl Renderer {
         if self.shadow_resources.water_caustics.install(&self.device, &self.queue, None) {
             self.rebuild_weather_surface_receiver_bind_group();
         }
+        self.install_deep_snow(&Default::default(), None);
         self.clear_seabed();
         self.weather
             .fog

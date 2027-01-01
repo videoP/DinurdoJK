@@ -48,8 +48,10 @@ float4 jka_lake_frozen(VertexOut input, float3 n, bool below) {
         * cloud_shadow(cloud_map, cloud_sampler, cloud_params, input.world);
     var color = twIceShade(slush, floes, footprint, wave, V, L, shadow);
     if (lake.offset.z > 0.5) { color = aerial_apply(color, input.world); }
-    if (twPonlaiHazeParams.flags.x > 0.5 && !in_room && jka_water_sky_admission(xz) > 0.0) {
-        color = ponlaiSeaHaze(color, -V, length(camera.position - input.world), camera.position.y, 1.0, sky_sampler);
+    let admission = jka_water_sky_admission(xz);
+    if (twPonlaiHazeParams.flags.x > 0.5 && !in_room && admission > 0.0) {
+        color = lerp(color, ponlaiSeaHaze(color, -V, length(camera.position - input.world), camera.position.y, 1.0, sky_sampler),
+            smoothstep(0.0, 0.2, admission));
     }
     return float4(djkWaterGrade(color, float3(0.0), 1.0, sky_sampler), 1.0);
 }

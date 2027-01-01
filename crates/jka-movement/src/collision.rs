@@ -145,6 +145,8 @@ pub struct CollisionWorld {
     source_generation: u32,
     source_candidates_scratch: Vec<usize>,
     placed: Arc<PlacedCollisionState>,
+    /// The map's trigger_space brushes: least and greatest corner.
+    space: Arc<[[[f32; 3]; 2]]>,
 }
 
 impl Clone for CollisionWorld {
@@ -155,6 +157,7 @@ impl Clone for CollisionWorld {
             source_generation: 1,
             source_candidates_scratch: Vec::new(),
             placed: Arc::clone(&self.placed),
+            space: Arc::clone(&self.space),
         }
     }
 }
@@ -206,6 +209,12 @@ impl CollisionWorld {
     }
 
     /// Validates every native collision reference before passing the original RBSP to OpenJK.
+    /// Whether a point is in a trigger_space, by the server's own test (space_touch: the origin in the brush's bounds).
+    /// The server keeps the answer to itself, but the brushes are in the map.
+    pub fn in_space(&self, point: [f32; 3]) -> bool {
+        self.space.iter().any(|[low, high]| (0..3).all(|i| point[i] >= low[i] && point[i] <= high[i]))
+    }
+
     pub fn from_bsp(data: &[u8]) -> Result<Self, String> {
         Self::from_bsp_with_sub_bsps(data, &[])
     }
@@ -275,6 +284,7 @@ impl CollisionWorld {
             source_generation: 1,
             source_candidates_scratch: Vec::new(),
             placed: Arc::new(PlacedCollisionState::default()),
+            space: space_bounds(&bsp),
         })
     }
 
@@ -296,6 +306,7 @@ impl CollisionWorld {
             source_generation: 1,
             source_candidates_scratch: Vec::new(),
             placed: Arc::new(PlacedCollisionState::default()),
+            space: Arc::default(),
         })
     }
 
@@ -348,6 +359,7 @@ impl CollisionWorld {
             source_generation: 1,
             source_candidates_scratch: Vec::new(),
             placed: Arc::new(PlacedCollisionState::default()),
+            space: Arc::default(),
         })
     }
 
@@ -509,6 +521,16 @@ impl CollisionWorld {
         }
         result
     }
+}
+
+fn space_bounds(bsp: &Bsp) -> Arc<[[[f32; 3]; 2]]> {
+    bsp.entities.iter().filter(|entity| entity.get(b"classname").is_some_and(|name| name.eq_ignore_ascii_case(b"trigger_space"))).filter_map(|entity| {
+        let text = |key: &[u8]| entity.get(key).and_then(|value| std::str::from_utf8(value).ok());
+        let model = bsp.models.get(text(b"model")?.strip_prefix('*')?.parse::<usize>().ok()?)?;
+        let mut origin = text(b"origin").unwrap_or_default().split_whitespace().map(|v| v.parse::<f32>().unwrap_or(0.0));
+        let origin: [f32; 3] = std::array::from_fn(|_| origin.next().unwrap_or(0.0));
+        Some([model.mins, model.maxs].map(|corner| std::array::from_fn(|i| corner[i] + origin[i])))
+    }).collect()
 }
 
 fn validated_bsp(data: &[u8]) -> Result<Bsp, String> {

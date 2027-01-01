@@ -1,6 +1,6 @@
 //! Coral impostor atlases (the reef's last LOD, `fs_impostor` in ocean/reef/reef.wgsl): baked from the coral
 //! pack on a worker thread after the reef assets load, through the shared `crate::impostor` bake and its disk
-//! cache (one file per variant, keyed by the pack's mesh and texture bytes). Until they arrive the corals draw
+//! cache (one file per variant, keyed by its own mesh and textures: a change to one coral leaves the others). Until they arrive the corals draw
 //! their last mesh.
 use crate::impostor::{self, Grid, Image, Material, Mesh, Model, Params};
 use crate::ocean::reef::CORALS;
@@ -50,17 +50,37 @@ fn layers(bytes: &[u8], repeat: bool) -> Result<Vec<Arc<Image>>, String> {
     }).collect()
 }
 
+/// What the bake can read of each layer of a DDS array (`layers`).
+fn layer_hashes(bytes: &[u8]) -> Result<Vec<u64>, String> {
+    let dds = image_dds::ddsfile::Dds::read(std::io::Cursor::new(bytes)).map_err(|e| e.to_string())?;
+    let surface = image_dds::Surface::from_dds(&dds).map_err(|e| e.to_string())?;
+    let layout = format!("{}x{} {} {:?}", surface.width, surface.height, surface.mipmaps, surface.image_format);
+    Ok((0..surface.layers).map(|layer| impostor::content_hash(std::iter::once(layout.as_bytes())
+        .chain((1..surface.mipmaps).filter_map(|mip| surface.get(layer, 0, mip))))).collect())
+}
+
 fn run(pack: &[u8], meshes: &[(usize, usize, usize)], albedo: &[u8], normal: &[u8]) -> Result<Atlases, String> {
     let started = std::time::Instant::now();
-    let key = impostor::content_hash([pack, albedo, normal]);
+    let (albedo_hashes, normal_hashes) = (layer_hashes(albedo)?, layer_hashes(normal)?);
     let mut maps: Option<(Vec<Arc<Image>>, Vec<Arc<Image>>)> = None;
     let mut baked = Vec::new();
     let mut from_cache = 0usize;
-    for (species_index, species) in CORALS.iter().enumerate() {
+    for species in CORALS.iter() {
         for (variant_index, variant) in species.variants.iter().enumerate() {
             let masked = species.surface == 25;
-            let id = impostor::content_hash([&(species_index as u32).to_le_bytes()[..], &(variant_index as u32).to_le_bytes()[..]]);
-            let mesh = variant.meshes[0];
+            let missing = || format!("variant {variant_index} of {} is not in the pack", species.name);
+            let &(offset, nv, ni) = meshes.get(variant.meshes[0]).ok_or_else(missing)?;
+            let float = |i: usize| f32::from_le_bytes(pack[i..i + 4].try_into().unwrap());
+            let vertex = |v: usize, k: usize| float(offset + v * 40 + k * 4);
+            let layer = vertex(0, 6).round().max(0.0) as usize;
+            let indices = &pack[offset + nv * 40..offset + nv * 40 + ni * 4];
+            // Position, normal and uv, as the model below.
+            let vertices: Vec<u8> = (0..nv).flat_map(|v| [0, 1, 2, 3, 4, 5, 8, 9].map(|k| vertex(v, k).to_le_bytes())).flatten().collect();
+            let key = impostor::content_hash([
+                &vertices[..], indices, &[u8::from(masked)], &variant.top.to_le_bytes(), &variant.radius.to_le_bytes(),
+                &albedo_hashes.get(layer).ok_or_else(missing)?.to_le_bytes(),
+                &normal_hashes.get(layer).copied().unwrap_or(0).to_le_bytes(),
+            ]);
             let model = || -> Option<Model> {
                 if maps.is_none() {
                     match (layers(albedo, true), layers(normal, true)) {
@@ -69,12 +89,7 @@ fn run(pack: &[u8], meshes: &[(usize, usize, usize)], albedo: &[u8], normal: &[u
                     }
                 }
                 let (albedo_layers, normal_layers) = maps.as_ref()?;
-                let &(offset, nv, ni) = meshes.get(mesh)?;
-                let float = |i: usize| f32::from_le_bytes(pack[i..i + 4].try_into().unwrap());
-                let vertex = |v: usize, k: usize| float(offset + v * 40 + k * 4);
-                let layer = vertex(0, 6).round().max(0.0) as usize;
-                let indices = pack[offset + nv * 40..offset + nv * 40 + ni * 4].chunks_exact(4)
-                    .map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
+                let indices = indices.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
                 Some(Model {
                     meshes: vec![Mesh {
                         positions: (0..nv).map(|v| [vertex(v, 0), vertex(v, 1), vertex(v, 2)]).collect(),
@@ -93,7 +108,7 @@ fn run(pack: &[u8], meshes: &[(usize, usize, usize)], albedo: &[u8], normal: &[u
                     radius: variant.radius,
                 })
             };
-            let (result, cached) = impostor::cached_or_bake("coral", key ^ id, &PARAMS, model)
+            let (result, cached) = impostor::cached_or_bake("coral", key, &PARAMS, model)
                 .ok_or_else(|| format!("variant {} of {} could not be baked", variant_index, species.name))?;
             from_cache += usize::from(cached);
             baked.push(result);
@@ -102,15 +117,9 @@ fn run(pack: &[u8], meshes: &[(usize, usize, usize)], albedo: &[u8], normal: &[u
     // BC3, layer-major: albedo levels 0.., normal/depth levels 1.. (half the albedo's resolution).
     let mut atlases = Atlases { albedo: Vec::new(), normal: Vec::new(), layers: baked.len() as u32, outlines: Vec::new() };
     for b in &baked {
-        atlases.outlines.extend(impostor::outlines(b, &PARAMS));
-        for (m, level) in b.albedo.iter().enumerate() {
-            let side = (b.size >> m) as usize;
-            atlases.albedo.extend(impostor::bc3(level, side, side));
-        }
-        for (m, level) in b.normal.iter().enumerate().skip(1) {
-            let side = (b.size >> m) as usize;
-            atlases.normal.extend(impostor::bc3(level, side, side));
-        }
+        atlases.outlines.extend_from_slice(&b.outlines);
+        atlases.albedo.extend_from_slice(&b.albedo);
+        atlases.normal.extend_from_slice(&b.normal[(b.size as usize).pow(2)..]);
     }
     eprintln!("[REEF] impostors: {} variants ({from_cache} from cache) in {:.0} ms", baked.len(), started.elapsed().as_secs_f64() * 1000.0);
     Ok(atlases)

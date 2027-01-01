@@ -24,7 +24,9 @@ pub(super) struct Patch {
     edges: HashMap<Edge, (usize, f32)>,
 }
 
-/// Where ShoreBreak can break, for the CDLOD break band (cdlod.rs).
+/// Margin on the break strip for the shader's slice frame against the CPU's cell-centre distances (metres).
+pub(super) const BREAK_PAD: f32 = 0.5;
+/// Where ShoreBreak can break, for the CDLOD break band (`cdlod::Hooks::detail`).
 /// Per 4x4-cell block, the range of its cells' signed distance from the
 /// landing contour (their nearest exposed break segment, `cells[1..3]`),
 /// seaward positive along the coast normal, over cells with a segment, a

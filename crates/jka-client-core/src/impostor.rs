@@ -87,6 +87,44 @@ pub struct Baked {
     pub corners: Vec<[[f32; 3]; 4]>,
 }
 
+/// A bake as it is kept and drawn: both atlases as BC3, their mips one after the other.
+pub struct Atlas {
+    pub size: u32,
+    pub mips: u32,
+    pub albedo: Vec<u8>,
+    pub normal: Vec<u8>,
+    pub corners: Vec<[[f32; 3]; 4]>,
+    /// `outlines` of the uncompressed bake.
+    pub outlines: Vec<[f32; 4]>,
+}
+impl Atlas {
+    fn new(baked: &Baked, params: &Params) -> Self {
+        let pack = |levels: &[Vec<u8>]| levels.iter().enumerate().flat_map(|(m, level)| {
+            let side = (baked.size >> m) as usize;
+            bc3(level, side, side)
+        }).collect();
+        Self { size: baked.size, mips: params.mips, albedo: pack(&baked.albedo), normal: pack(&baked.normal),
+            corners: baked.corners.clone(), outlines: outlines(baked, params) }
+    }
+    /// The albedo mips as RGBA8, for drawing without the impostor pass.
+    pub fn albedo_rgba(&self) -> Option<Vec<u8>> {
+        let surface = image_dds::Surface { width: self.size, height: self.size, depth: 1, layers: 1, mipmaps: self.mips,
+            image_format: image_dds::ImageFormat::BC3RgbaUnormSrgb, data: &self.albedo[..] };
+        surface.decode_rgba8().map(|rgba| rgba.data)
+            .map_err(|error| eprintln!("[IMPOSTOR] albedo: {error}")).ok()
+    }
+}
+
+/// `r_gamma` baked into a BC3 atlas: its block's two end colours, which the others lie between.
+pub fn bc3_gamma(blocks: &mut [u8], table: &[u8; 256]) {
+    for block in blocks.chunks_exact_mut(16) {
+        for end in block[8..12].chunks_exact_mut(2) {
+            let color = d565(u16::from_le_bytes([end[0], end[1]])).map(|c| f32::from(table[c.round() as usize]));
+            end.copy_from_slice(&q565(color).to_le_bytes());
+        }
+    }
+}
+
 type V3 = [f32; 3];
 fn sub(a: V3, b: V3) -> V3 { [a[0] - b[0], a[1] - b[1], a[2] - b[2]] }
 fn add(a: V3, b: V3) -> V3 { [a[0] + b[0], a[1] + b[1], a[2] + b[2]] }
@@ -531,8 +569,13 @@ pub fn bc3(rgba: &[u8], width: usize, height: usize) -> Vec<u8> {
 }
 
 // ---------------------------------------------------------------- cache
-const MAGIC: &[u8; 8] = b"DJIMP001"; // bump when the bake changes
+const MAGIC: &[u8; 8] = b"DJIMP002"; // bump when the bake changes
+const EXTENSION: &str = "bc3";
+/// Uncompressed RGBA8 atlases of earlier versions, four times the size.
+const OLD_EXTENSION: &str = "imp";
 const CACHE_MAX_BYTES: u64 = 256 * 1024 * 1024;
+/// Of the whole folder: past it the bakes unused for longest go. A map's models and corals take a small part of it.
+const DISK_BUDGET: u64 = 512 * 1024 * 1024;
 
 /// Stable FNV-1a over byte slices (independent of per-process hash seeds).
 pub fn content_hash<'a>(parts: impl IntoIterator<Item = &'a [u8]>) -> u64 {
@@ -544,16 +587,16 @@ pub fn content_hash<'a>(parts: impl IntoIterator<Item = &'a [u8]>) -> u64 {
     hash
 }
 
-/// `DinurdoJK/cache/impostors/<kind>-<key>.imp` (falls back to %LOCALAPPDATA%\DinurdoJK like the MD3 LOD cache).
+/// `DinurdoJK/cache/impostors/<kind>-<key>.bc3` (falls back to %LOCALAPPDATA%\DinurdoJK like the MD3 LOD cache).
 pub fn cache_path(kind: &str, key: u64) -> PathBuf {
     let root = jka_assets::pk3::installed_dinurdojk_directory().map(|dir| dir.join("cache")).unwrap_or_else(|| {
         std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("DinurdoJK")
     });
-    root.join("impostors").join(format!("{kind}-{key:016x}.imp"))
+    root.join("impostors").join(format!("{kind}-{key:016x}.{EXTENSION}"))
 }
 
 /// A cached bake made with exactly `params`, or None.
-pub fn load(path: &std::path::Path, params: &Params) -> Option<Baked> {
+pub fn load(path: &std::path::Path, params: &Params) -> Option<Atlas> {
     let file = std::fs::File::open(path).ok()?;
     if file.metadata().ok()?.len() > CACHE_MAX_BYTES { return None; }
     let mut data = Vec::new();
@@ -569,39 +612,62 @@ pub fn load(path: &std::path::Path, params: &Params) -> Option<Baked> {
         for v in c.iter_mut().flatten() { *v = f32::from_bits(word()?); }
         corners.push(c);
     }
-    let (mut albedo, mut normal) = (Vec::new(), Vec::new());
-    for m in 0..params.mips {
-        let len = ((size >> m).max(1) as usize).pow(2) * 4;
-        for out in [&mut albedo, &mut normal] {
-            out.push(data.get(pos..pos + len)?.to_vec());
-            pos += len;
-        }
+    let mut outlines = vec![[0.0f32; 4]; corners.len() * outline_stride(params)];
+    for v in outlines.iter_mut().flatten() { *v = f32::from_bits(word()?); }
+    // BC3: a byte per texel.
+    let len: usize = (0..params.mips).map(|m| ((size >> m) as usize).pow(2)).sum();
+    let atlases = data.get(pos..)?;
+    if atlases.len() != len * 2 { return None; }
+    let (albedo, normal) = atlases.split_at(len);
+    // `prune` goes by last use.
+    if let Ok(file) = std::fs::OpenOptions::new().write(true).open(path) { let _ = file.set_modified(std::time::SystemTime::now()); }
+    Some(Atlas { size, mips: params.mips, albedo: albedo.to_vec(), normal: normal.to_vec(), corners, outlines })
+}
+
+/// Bakes under keys that no longer come up (a changed model, texture or pack) leave this way too.
+fn prune(keep: &std::path::Path) {
+    let Some(entries) = keep.parent().and_then(|dir| std::fs::read_dir(dir).ok()) else { return };
+    let mut files: Vec<_> = entries.flatten()
+        .filter(|entry| match entry.path().extension().and_then(|e| e.to_str()) {
+            Some(OLD_EXTENSION) => { let _ = std::fs::remove_file(entry.path()); false }
+            extension => extension == Some(EXTENSION),
+        })
+        .filter_map(|entry| { let file = entry.metadata().ok()?; Some((file.modified().ok()?, file.len(), entry.path())) }).collect();
+    let mut bytes: u64 = files.iter().map(|file| file.1).sum();
+    if bytes <= DISK_BUDGET { return; }
+    files.sort();
+    for (_, len, path) in files {
+        if bytes <= DISK_BUDGET { break; }
+        if path != keep && std::fs::remove_file(&path).is_ok() { bytes -= len; }
     }
-    (pos == data.len()).then_some(Baked { size, albedo, normal, corners })
 }
 
 /// Write through a temporary file, so a crash never leaves a truncated cache behind.
-pub fn save(path: &std::path::Path, params: &Params, baked: &Baked) {
+pub fn save(path: &std::path::Path, params: &Params, atlas: &Atlas) {
     let write = || -> std::io::Result<()> {
         if let Some(dir) = path.parent() { std::fs::create_dir_all(dir)?; }
         let tmp = path.with_extension("tmp");
-        let mut w = flate2::write::DeflateEncoder::new(std::fs::File::create(&tmp)?, flate2::Compression::fast());
+        let mut w = flate2::write::DeflateEncoder::new(std::fs::File::create(&tmp)?, flate2::Compression::default());
         w.write_all(MAGIC)?;
         for v in params.words() { w.write_all(&v.to_le_bytes())?; }
-        for v in baked.corners.iter().flatten().flatten() { w.write_all(&v.to_bits().to_le_bytes())?; }
-        for (a, n) in baked.albedo.iter().zip(&baked.normal) { w.write_all(a)?; w.write_all(n)?; }
+        for v in atlas.corners.iter().flatten().flatten().chain(atlas.outlines.iter().flatten()) { w.write_all(&v.to_bits().to_le_bytes())?; }
+        w.write_all(&atlas.albedo)?;
+        w.write_all(&atlas.normal)?;
         w.finish()?.sync_all()?;
         std::fs::rename(&tmp, path)
     };
-    if let Err(error) = write() { eprintln!("[IMPOSTOR] cache write failed: {}: {error}", path.display()); }
+    match write() {
+        Ok(()) => prune(path),
+        Err(error) => eprintln!("[IMPOSTOR] cache write failed: {}: {error}", path.display()),
+    }
 }
 
 /// The cached bake for `key`, or a fresh one (then saved).
-pub fn cached_or_bake(kind: &str, key: u64, params: &Params, model: impl FnOnce() -> Option<Model>) -> Option<(Baked, bool)> {
+pub fn cached_or_bake(kind: &str, key: u64, params: &Params, model: impl FnOnce() -> Option<Model>) -> Option<(Atlas, bool)> {
     let layout: Vec<u8> = params.words().iter().flat_map(|w| w.to_le_bytes()).collect();
     let path = cache_path(kind, key ^ content_hash([&layout[..]]));
-    if let Some(baked) = load(&path, params) { return Some((baked, true)); }
-    let baked = bake(&model()?, params);
-    save(&path, params, &baked);
-    Some((baked, false))
+    if let Some(atlas) = load(&path, params) { return Some((atlas, true)); }
+    let atlas = Atlas::new(&bake(&model()?, params), params);
+    save(&path, params, &atlas);
+    Some((atlas, false))
 }

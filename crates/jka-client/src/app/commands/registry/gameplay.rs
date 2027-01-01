@@ -85,7 +85,7 @@ commands! {
         }
         CommandResult::Handled
     }
-    cmd_fishing ["fishing"] ("fishing [0|1|spin|tenkara|fly|release|sling|clear|test <1-60>]", "Toggle fishing, stow/equip, pick a rod, release or sling a catch, clear carried trophies, or put a chosen fish on the hook to look at it. Offline or on any server.", CommandScope::Always) |self, command| {
+    cmd_fishing ["fishing"] ("fishing [0|1|spin|tenkara|fly|release|sling|clear|test <1-60>]", "Toggle fishing, stow/equip, pick a rod, release a catch into the water or unhook it (sling) to finish it off on the ground, clear carried trophies, or put a chosen fish on the hook to look at it. Offline or on any server.", CommandScope::Always) |self, command| {
         match command.split_whitespace().nth(1) {
             None => self.toggle_fishing(),
             Some("0") => { self.stop_fishing(); self.publish_transient_ui(); },
@@ -102,7 +102,7 @@ commands! {
         CommandResult::Handled
     }
 
-    cmd_fish_inventory ["fish_inventory"] ("fish_inventory", "Open/close session fish inventory; drop a carried fish or sling the landed catch.", CommandScope::Always) |self, _command| {
+    cmd_fish_inventory ["fish_inventory"] ("fish_inventory", "Open/close session fish inventory; drop a carried fish, or unhook the landed catch.", CommandScope::Always) |self, _command| {
         self.toggle_fish_inventory();
         CommandResult::Handled
     }

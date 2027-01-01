@@ -1,6 +1,7 @@
 // Ninja lava bubble splash
 // DJK_ROW_MAJOR
 #include "full_compat.slang"
+#include "djk_shared/ninja_lava_relief.slang"
 
 struct Camera {
     float4x4 view_proj;
@@ -48,8 +49,7 @@ let xy_cm = float2(anchor.x, -anchor.z) * 2.54;
     let sim_uv = (xy_cm - splash_lava.time_origin.zw) / max(splash_lava.window.x, 1.0) + float2(0.5);
     let tile_b = textureSampleLevel(splash_tile, splash_tile_sampler, tile_uv, 0.0).b;
     let sim_b = textureSampleLevel(splash_sim, splash_sim_sampler, sim_uv, 0.0).b;
-    return (clamp(sim_b * 40.0 - 10.0, -100.0, 100.0)
-        + clamp(-80.0 * tile_b, -100.0, 100.0)) / 2.54;
+    return lava_relief_cm(splash_lava.time_origin.y > 0.5, sim_b, tile_b, float3(0.0, 0.0, 1.0), 1.0).z / 2.54;
 }
 
 

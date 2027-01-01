@@ -14,6 +14,7 @@ use crate::renderer::{
     EntityAmbientLightingMode, EntityLightMemo, PipelineJobManager, StaticImpostorAtlas,
 };
 use crate::pipeline_jobs::PipelineJobKey;
+use crate::renderer::world::reef::{impostor_array, MapSpec};
 use super::native::{self, Recipe};
 use bytemuck::{Pod, Zeroable};
 use std::collections::HashMap;
@@ -23,6 +24,8 @@ use wgpu::util::DeviceExt;
 
 const SLANG: &str = include_str!(concat!(env!("DJK_SHADER_DIR"), "/djk_slang/models/md3_impostor.slang"));
 const CAMERA: &[u32] = &[0, 1, 2, 3, 4];
+const ALBEDO: MapSpec = ("JKA static impostor albedo", image_dds::ImageFormat::BC3RgbaUnormSrgb, wgpu::TextureFormat::Bc3RgbaUnormSrgb, [0; 4]);
+const NORMAL: MapSpec = ("JKA static impostor normal", image_dds::ImageFormat::BC3RgbaUnorm, wgpu::TextureFormat::Bc3RgbaUnorm, [128, 255, 128, 128]);
 /// Group 1: the material slots of model_camera.slang / model_lighting_interface.slang plus the two atlases and
 /// the fitted-card data.
 const MATERIAL: &[u32] = &[0, 1, 2, 5, 6, 7];
@@ -69,8 +72,6 @@ struct Arrays {
     mips: u32,
     gamma: Option<f32>,
     bind_group: wgpu::BindGroup,
-    _albedo: wgpu::Texture,
-    _normal: wgpu::Texture,
     _outline: wgpu::Buffer,
 }
 
@@ -224,16 +225,6 @@ fn prepass_pipeline(device: &wgpu::Device, layout: &wgpu::PipelineLayout, fallba
         })
 }
 
-fn gamma_bake(pixels: &[u8], gamma: Option<f32>) -> std::borrow::Cow<'_, [u8]> {
-    let Some(gamma) = gamma else { return pixels.into() };
-    let table = crate::renderer::brightness::gamma_table(gamma);
-    let mut out = pixels.to_vec();
-    for px in out.chunks_exact_mut(4) {
-        for c in &mut px[..3] { *c = table[*c as usize]; }
-    }
-    out.into()
-}
-
 impl DynamicModelRenderer {
     /// Ready this frame's billboards (`static_impostor_frame`): PSOs (lazy jobs), atlas layers, instances with
     /// their classic lighting. Runs whether or not the frame draws them, so the pass is ready when the presenter
@@ -282,8 +273,10 @@ impl DynamicModelRenderer {
 
         // Atlas layers: every atlas of this frame must have one.
         let Some(first) = frame.atlases.first() else { return };
-        let (size, mips) = (first.albedo.width, first.albedo.mip_level_count.max(1));
-        let usable = |a: &StaticImpostorAtlas| a.albedo.width == size && a.albedo.height == size && a.albedo.mip_level_count.max(1) == mips;
+        let (size, mips) = (first.size, first.mips);
+        // BC3: a byte per texel.
+        let level_bytes: usize = (0..mips).map(|m| ((size >> m) as usize).pow(2)).sum();
+        let usable = |a: &StaticImpostorAtlas| a.size == size && a.mips == mips && a.albedo.len() == level_bytes && a.normal.len() == level_bytes;
         let stale = pass.arrays.as_ref().is_none_or(|arrays| arrays.size != size || arrays.mips != mips || arrays.gamma != gamma
             || frame.atlases.iter().any(|a| usable(a) && !arrays.index.contains_key(&a.key)));
         if stale {
@@ -303,26 +296,16 @@ impl DynamicModelRenderer {
             }
             layers.truncate(MAX_LAYERS);
             let count = layers.len() as u32;
-            let level_bytes: usize = (0..mips).map(|m| ((size >> m).max(1) as usize).pow(2) * 4).sum();
             let mut albedo = Vec::with_capacity(level_bytes * layers.len());
             let mut normal = Vec::with_capacity(level_bytes * layers.len());
             for layer in &layers {
-                let a = layer.atlas.albedo.rgba.as_slice();
-                let n = &layer.atlas.normal[..];
-                if a.len() < level_bytes || n.len() < level_bytes { albedo.resize(albedo.len() + level_bytes, 0); normal.resize(normal.len() + level_bytes, 0); continue; }
-                albedo.extend_from_slice(&gamma_bake(&a[..level_bytes], gamma));
-                normal.extend_from_slice(&n[..level_bytes]);
+                albedo.extend_from_slice(&layer.atlas.albedo);
+                normal.extend_from_slice(&layer.atlas.normal);
             }
-            let make = |label, format, data: &[u8]| device.create_texture_with_data(queue, &wgpu::TextureDescriptor {
-                label: Some(label), size: wgpu::Extent3d { width: size, height: size, depth_or_array_layers: count.max(1) },
-                mip_level_count: mips, sample_count: 1, dimension: wgpu::TextureDimension::D2, format,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING, view_formats: &[],
-            }, wgpu::util::TextureDataOrder::LayerMajor, data);
             if count == 0 { return; }
-            let albedo_tex = make("JKA static impostor albedo", wgpu::TextureFormat::Rgba8UnormSrgb, &albedo);
-            let normal_tex = make("JKA static impostor normal", wgpu::TextureFormat::Rgba8Unorm, &normal);
-            let view = |t: &wgpu::Texture| t.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default() });
-            let (albedo_view, normal_view) = (view(&albedo_tex), view(&normal_tex));
+            if let Some(gamma) = gamma { crate::impostor::bc3_gamma(&mut albedo, &crate::renderer::brightness::gamma_table(gamma)); }
+            let albedo_view = impostor_array(device, queue, &albedo, size, count, mips, ALBEDO);
+            let normal_view = impostor_array(device, queue, &normal, size, count, mips, NORMAL);
             // Fitted-card data per layer in layer order; a layer without it gets the full square (supports at the
             // tile border, the whole depth range).
             let stride = OUTLINE_LEN;
@@ -350,7 +333,7 @@ impl DynamicModelRenderer {
                 ],
             });
             let index = layers.iter().enumerate().map(|(i, l)| (l.atlas.key, i as u32)).collect();
-            pass.arrays = Some(Arrays { layers, index, size, mips, gamma, bind_group, _albedo: albedo_tex, _normal: normal_tex, _outline: outline_buffer });
+            pass.arrays = Some(Arrays { layers, index, size, mips, gamma, bind_group, _outline: outline_buffer });
         }
         let Some(arrays) = pass.arrays.as_mut() else { return };
         let now = pass.frame;

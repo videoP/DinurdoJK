@@ -45,6 +45,7 @@ fn minimal_key() -> WorldShaderVariantKey {
         runtime_celestial: false,
         water_caustics: false,
         seabed: false,
+        deep_snow: false,
         tidewater_lighting: false,
         planar_debug: false,
         deluxe: false,

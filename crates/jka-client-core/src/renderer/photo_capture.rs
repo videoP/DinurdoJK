@@ -567,6 +567,7 @@ fn capture(source: &mut Renderer, request: &mut PhotoCaptureRequest, plan: Optio
     source.dynamic_model_renderer.entity_water = Arc::clone(&snap.player_water);
     source.dynamic_model_renderer.static_prop_frame = snap.static_props.clone();
     if let Some(ocean) = source.ocean.as_mut() { ocean.set_lake_actors(&snap.ocean_actors); }
+    source.set_vehicle_fx(snap.vehicle_fx.clone(), snap.vehicle_vortices, snap.vehicle_vortex_smoke, snap.vehicle_wing_vapor);
     let models = snap.dynamic_models.iter().filter(|model| {
         if (options.panorama || options.hide_weapon) && (model.vertices.first().is_some_and(|v| v.depth_hack > 0.0)
             || model.ghoul2_gpu.as_ref().is_some_and(|skin| skin.view_model)) { return false; }

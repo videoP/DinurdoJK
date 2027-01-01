@@ -9,6 +9,11 @@ impl App {
         rows.section("Lava");
         rows.cvar_switch("Fluid Ninja lava", "Replace authored lava top sheets. Requires the local lava textures.",
             "r_lavaPromotion", self.video.lava_promotion);
+        rows.cvar_choice("Lava look", "Sea: black crust with thin bright veins. Pool: larger glowing spots between glossier crust.",
+            "r_lavaMaterial", &[("0", "Sea"), ("1", "Pool")], &r::lava_material().to_string());
+        rows.cvar_slider("Red light", "The melt's red light on its crust and steam.", "r_lavaRedLight", r::lava_red_light(), 0.0, 2.0, 0.05);
+        rows.cvar_slider("Bloom", "Wide glow around lava. Needs authored or combined glow; at 0 lava has the ordinary narrow glow.",
+            "r_lavaBloom", r::lava_bloom(), 0.0, 2.0, 0.05);
         rows.cvar_slider("Crust flow", "Less flow-map motion in crust. Reduces material flow-map displacement in crust-like regions.", "r_lavaCrustFlow", r::lava_crust_flow(), 0.0, 1.0, 0.01);
         rows.cvar_slider("Crust viscosity", "Density-dependent velocity diffusion. In the lava tile solver.", "r_lavaCrustViscosity", r::lava_crust_viscosity(), 0.0, 1.0, 0.01);
         rows.cvar_switch("Bubble splash meshes",

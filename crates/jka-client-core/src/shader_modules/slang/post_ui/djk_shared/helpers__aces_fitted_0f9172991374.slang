@@ -83,6 +83,9 @@ if ((settings.color.y == 5.0)) {
     if ((settings.color.y > 0.0 && settings.color.y < 2.0)) {
         return lerp(color, aces_fitted(color), settings.color.y);
     }
+    if ((settings.color.y < 0.0)) {
+        return lerp(color, ninja_demo_film(max(color, float3(0.0))), -settings.color.y);
+    }
     return color;
 }
 

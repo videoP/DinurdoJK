@@ -95,9 +95,11 @@ impl Claims{
         self.0.push((FishClaim{id,names:VISIBLE[species],point:(lure*U).to_array(),reach,length,strike:None,drawn_by:DrawnBy::Claimant},None));
         id
     }
-    /// For a spear: takes whichever catchable fish it meets. Give it the way of the spear with `strike`.
+    /// For a spear: takes whichever catchable fish it meets, but no whale shark. Give it the way of the spear with `strike`.
     pub(in crate::app) fn open_strike(&mut self)->u64{
-        static CATCHABLE:std::sync::LazyLock<Vec<&'static str>>=std::sync::LazyLock::new(||VISIBLE.concat());
+        static CATCHABLE:std::sync::LazyLock<Vec<&'static str>>=std::sync::LazyLock::new(||{
+            let mut names=VISIBLE.concat();names.retain(|n|*n!="WhaleShark");names
+        });
         let id=self.open(0,0.0,Vec3::ZERO);
         if let Some(c)=self.0.last_mut(){c.0.names=CATCHABLE.as_slice();c.0.strike=Some([[0.0;3];2]);c.0.drawn_by=DrawnBy::School(None);}
         id

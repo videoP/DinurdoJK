@@ -87,10 +87,63 @@ pub(in crate::renderer) struct NinjaLavaSteamState {
     active: bool,
     /// Per-frame scratch: (squared distance to the steam bounds, steam box index).
     selected: Vec<(f32, usize)>,
+    /// The light on each of `selected`, this frame.
+    light: Vec<SteamLight>,
     overflow_reported: bool,
 }
 
+/// The map's light on one lava body.
+#[derive(Clone, Copy)]
+pub(super) struct SteamLight {
+    /// As `SteamBox::light`, but of the relit map.
+    pub(super) color: Vec3,
+    /// Its share of the light the map was made with, 0..1; 1 on a map that is not relit.
+    pub(super) share: f32,
+}
+
+/// The melt's red light in the steam (r_lavaRedLight), as a steam colour.
+fn melt_glow() -> Vec3 { super::ninja_lava::MELT_LIGHT * (0.4 * super::ninja_lava::red_light()) }
+
+/// Of the daylight colour of the steam sprites, what the melt alone keeps lit (`COLOR` in lava_fog.rs).
+const MELT_SHARE: f32 = 0.16;
+
+impl SteamLight {
+    /// Factor for a steam colour that was picked by daylight.
+    pub(super) fn dim(&self) -> f32 { MELT_SHARE + (1.0 - MELT_SHARE) * self.share }
+}
+
 impl Renderer {
+    /// The light on the steam of `selected`: the map's own, or on a relit map the light models would have there.
+    fn light_lava_steam(&mut self, exposure: &LavaExposure) {
+        let relight = self.entity_sun_relight();
+        let relit = self.sun_override;
+        let grid = self.world.as_ref().and_then(|world| world.entity_light_grid.as_ref()).filter(|_| relit);
+        let boxes = self.ninja_lava.steam_boxes();
+        let NinjaLavaSteamState { selected, light, .. } = &mut self.ninja_lava_steam;
+        light.clear();
+        light.extend(selected.iter().map(|&(_, index)| {
+            let b = &boxes[index];
+            let own = SteamLight { color: Vec3::from_array(b.light), share: 1.0 };
+            let Some(grid) = grid else { return own; };
+            let body = &exposure.bodies[b.body];
+            let (mut old, mut new) = (Vec3::ZERO, Vec3::ZERO);
+            for [x, z] in [[0.5, 0.5], [0.25, 0.25], [0.75, 0.25], [0.25, 0.75], [0.75, 0.75]] {
+                let at = Vec3::new(body.min[0] + (body.max[0] - body.min[0]) * x, body.plane + 16.0,
+                    body.min[2] + (body.max[2] - body.min[2]) * z);
+                let origin = crate::scene::jka_position(at.to_array());
+                let (Some(was), Some(is)) = (grid.sample_classic_entity_light(origin),
+                    super::sample_entity_classic_light(grid, origin, relight)) else { continue; };
+                old += Vec3::from_array(was.ambient) + Vec3::from_array(was.directed);
+                new += Vec3::from_array(is.ambient) + Vec3::from_array(is.directed);
+            }
+            if old.max_element() <= 0.0 { return own; }
+            SteamLight {
+                color: own.color * new / old.max(Vec3::splat(1.0)),
+                share: (new.element_sum() / old.element_sum()).clamp(0.0, 1.0),
+            }
+        }));
+    }
+
     /// After `prepare_ninja_lava`, before frame planning: true when the steam is marched
     /// this frame. The caller then enables the post path, linear depth and the froxel
     /// lighting uniform. `view_proj` and `area_mask` describe the main view.
@@ -161,6 +214,7 @@ impl Renderer {
                 state.selected.truncate(MAX_BOXES);
             }
         }
+        self.light_lava_steam(&exposure);
         if mode == 4 {
             self.prepare_lava_fog(&exposure, camera);
             return false; // Drawn like the weather's ground fog, see `fog.active`.
@@ -183,7 +237,7 @@ impl Renderer {
         let Some(tile) = self.ninja_lava.tile_view() else { return false; };
         let time = self.ninja_lava.time();
         let boxes = self.ninja_lava.steam_boxes();
-        let NinjaLavaSteamState { gpu, selected, .. } = &mut self.ninja_lava_steam;
+        let NinjaLavaSteamState { gpu, selected, light, .. } = &mut self.ninja_lava_steam;
         let gpu = gpu.as_mut().expect("created above");
         if gpu.group.as_ref().is_none_or(|(old, _)| old != tile) {
             let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -207,14 +261,14 @@ impl Renderer {
         uniform.centre_time = centre.extend(time).to_array();
         uniform.half_count = half.extend(selected.len() as f32).to_array();
         uniform.resolution = [resolution[0], resolution[1], resolution[2], 0.0];
-        for (slot, &(_, index)) in uniform.boxes.iter_mut().zip(selected.iter()) {
+        for ((slot, &(_, index)), light) in uniform.boxes.iter_mut().zip(selected.iter()).zip(light.iter()) {
             let b = &boxes[index];
             let body = &exposure.bodies[b.body];
             let grid = body.grid;
             *slot = SteamBoxGpu {
                 centre_cm: [b.centre_cm[0], b.centre_cm[1], b.centre_cm[2], 0.0],
                 size_cm: [b.size_cm[0], b.size_cm[1], b.size_cm[2], 0.0],
-                light: [b.light[0], b.light[1], b.light[2], 0.0],
+                light: (light.color + melt_glow()).extend(0.0).to_array(),
                 mask: [grid.origin[0], grid.origin[1], grid.cell, body.plane],
                 mask_dims: [grid.dims[0] as f32, grid.dims[1] as f32, grid.offset as f32, 0.0],
             };
@@ -231,12 +285,9 @@ impl Renderer {
         let wind = self.weather_wind.sanitize().at(seconds);
         let Some(world) = self.world.as_ref() else { return };
         let boxes = self.ninja_lava.steam_boxes();
-        let NinjaLavaSteamState { fog, selected, .. } = &mut self.ninja_lava_steam;
-        let bodies = selected.iter().map(|&(_, index)| {
-            let b = &boxes[index];
-            (b.body, Vec3::from_array(b.light))
-        });
-        fog.prepare(&self.device, &self.queue, &mut self.pipeline_jobs, key, exposure, &world.lava_faces, bodies,
+        let NinjaLavaSteamState { fog, selected, light, .. } = &mut self.ninja_lava_steam;
+        let bodies = selected.iter().zip(light.iter()).map(|(&(_, index), light)| (boxes[index].body, light.color));
+        fog.prepare(&self.device, &self.queue, &mut self.pipeline_jobs, key, exposure, &world.lava_faces, bodies, melt_glow(),
             eye, wind, seconds, crate::renderer::ninja_lava::lights::tile_mapping(self.ninja_lava.time()));
     }
 }

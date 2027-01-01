@@ -102,11 +102,11 @@ impl LavaFog {
     pub(in crate::renderer) const RANGE: f32 = 3072.0;
 
     /// `bodies`: exposure body and map light (0..1) of each visible one. `wind` along
-    /// render x and z, map units per second. `tile`: `ninja_lava::lights::tile_mapping`.
+    /// render x and z, map units per second. `melt`: its red light. `tile`: `ninja_lava::lights::tile_mapping`.
     #[allow(clippy::too_many_arguments)]
     pub(in crate::renderer) fn prepare(
         &mut self, device: &wgpu::Device, queue: &wgpu::Queue, jobs: &mut PipelineJobManager, key: TargetKey,
-        exposure: &Arc<LavaExposure>, faces: &[LavaFace], bodies: impl Iterator<Item = (usize, Vec3)>,
+        exposure: &Arc<LavaExposure>, faces: &[LavaFace], bodies: impl Iterator<Item = (usize, Vec3)>, melt: Vec3,
         eye: Vec3, wind: [f32; 2], seconds: f32, tile: [f32; 3],
     ) {
         const RANGE: f32 = LavaFog::RANGE;
@@ -137,7 +137,7 @@ impl LavaFog {
                 hi: hi.extend(0.0).to_array(),
                 grid: [grid.origin[0], grid.origin[1], grid.cell, body.plane],
                 dims: [grid.dims[0], grid.dims[1], grid.offset, 0],
-                color: (COLOR + light * MAP_LIGHT).extend(0.0).to_array(),
+                color: (COLOR + light * MAP_LIGHT + melt).extend(0.0).to_array(),
             };
             self.count += 1;
         }

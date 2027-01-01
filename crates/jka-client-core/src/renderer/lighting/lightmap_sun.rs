@@ -26,6 +26,9 @@ pub mod direct_bake_cache;
 #[path = "adaptive_sun.rs"]
 pub mod adaptive_sun;
 
+#[path = "lamp_trace.rs"]
+mod lamp_trace;
+
 #[path = "local_photons.rs"]
 pub mod local_photons;
 
@@ -705,6 +708,8 @@ struct Key {
     /// Chart-exact RGB lamp sum, normally at the original luxel resolution.
     local_total_sizes: Vec<[u32; 2]>,
     locals: Vec<(usize, scene::DynamicLight)>,
+    /// `locals` as method 3 traces them, independent of the strength steps.
+    local_trace: Vec<scene::DynamicLight>,
     local_shapes: Vec<Option<scene::LampShape>>,
 }
 
@@ -1334,49 +1339,6 @@ impl LocalReceiverIndex {
     }
 }
 
-// A bounded center-pilot group. Refinement and RGB accumulation still run in
-// original fixture order, because they share a page-wide fine-detail budget.
-// Never retain several dense fixture layers or build a map-wide pair list.
-type PathPilot = (Vec<usize>, Option<Vec<(f32,f32)>>);
-fn path_pilot_group(key:&Key,gpu:&direct_gpu::GpuTrace,start:usize,index:&LocalReceiverIndex,
-    samples:&[Option<StaticAoTexelSample>],bounds:&[(Vec3,Vec3)],cancel:&AtomicBool,
-    fallback:&(impl Fn(StaticAoTexelSample,Vec3)->f32+Sync)) -> std::collections::VecDeque<PathPilot> {
-    let mut candidates=Vec::new();let mut points=Vec::new();let mut total=0;
-    for li in start..key.locals.len().min(start+direct_gpu::PATH_MAX_SOURCES) {
-        if cancel.load(Ordering::Relaxed)||gpu.failed.load(Ordering::Relaxed){break;}
-        let ids=index.candidates(bounds[li].0,bounds[li].1,samples);
-        // Large fixtures already fill batches on their own. Leave them on the
-        // streaming path rather than growing the pilot scratch allocation.
-        if total+ids.len()>direct_gpu::PATH_RECEIVER_BATCH {
-            if candidates.is_empty(){return std::collections::VecDeque::from([(ids,None)]);}
-            break;
-        }
-        total+=ids.len();
-        points.push(ids.iter().map(|&i|samples[i].unwrap()).collect::<Vec<_>>());
-        candidates.push(ids);
-    }
-    if candidates.is_empty(){return std::collections::VecDeque::new();}
-    let jobs:Vec<_>=points.iter().enumerate().map(|(i,points)| {
-        let li=start+i;
-        (&key.locals[li].1,key.local_shapes.get(li).and_then(Option::as_ref),points.as_slice())
-    }).collect();
-    let values=direct_gpu::path_fixture_group(gpu,&jobs,key.aa,cancel,fallback);
-    candidates.into_iter().zip(values.into_iter().map(Some)).collect()
-}
-
-// Dense random-access arrays are needed for chart-neighbor tests, but a
-// full-resolution mode-3 fixture only writes its candidates and guard cells.
-// Reuse them per page rather than initialize 12 bytes/luxel for every fixture.
-struct LocalPathScratch {
-    traced: Vec<(f32,f32)>,
-    layer: Vec<f32>,
-}
-impl LocalPathScratch {
-    fn new(index:&LocalReceiverIndex)->Self {
-        Self{traced:vec![(0.0,0.0);index.zero_layer.len()],layer:index.zero_layer.clone()}
-    }
-}
-
 /// Deterministic centered integration points; shared by CPU evaluation and
 /// GPU receiver prefetch so cache keys use identical floating-point offsets.
 fn aa_offset(index:usize, grid:usize) -> f32 {
@@ -1389,14 +1351,13 @@ fn aa_offset(index:usize, grid:usize) -> f32 {
 fn bake_local_layer(
     receivers: &[crate::renderer::StaticAoLightmapTriangle], ids: &[usize],
     samples: &[Option<StaticAoTexelSample>], index:&LocalReceiverIndex, size: [u32;2], aa: u8, terminator: bool,
-    cancel: &AtomicBool, retain_fine: bool, path_mode:bool, existing:&adaptive_sun::RgbFine, fine_cap:usize, new_cell_cap:usize,
+    cancel: &AtomicBool, retain_fine: bool, existing:&adaptive_sun::RgbFine, fine_cap:usize, new_cell_cap:usize,
     bounds:(Vec3,Vec3), color:[f32;3], budget:&mut adaptive_sun::LocalFineBudget, fixture: impl Fn(StaticAoTexelSample) -> (f32,f32) + Sync,
     batch: Option<&(dyn Fn(&[StaticAoTexelSample])->Vec<(f32,f32)>+Sync)>,
-    prefetched:Option<PathPilot>, mut scratch:Option<&mut LocalPathScratch>, report: impl Fn(u32) + Sync,
-) -> (Vec<f32>,Vec<(usize,[f32;64])>,Vec<usize>) {
-    let (mut candidates,prefetched_values)=prefetched.unwrap_or_else(||(index.candidates(bounds.0,bounds.1,samples),None));
+    report: impl Fn(u32) + Sync,
+) -> (Vec<f32>,Vec<(usize,[f32;64])>) {
+    let candidates=index.candidates(bounds.0,bounds.1,samples);
     let count=candidates.len();
-    let evaluated=if let Some(values)=prefetched_values {vec![values]} else {
     let pilot_done=AtomicU32::new(0);
     let evaluated:Vec<_>=candidates.par_chunks(if batch.is_some(){131072}else{256}).map(|chunk| {
         let values:Vec<_>=if let Some(batch)=batch {let points:Vec<_>=chunk.iter().map(|&i|samples[i].unwrap()).collect();batch(&points)} else {chunk.iter().map(|&i| {
@@ -1407,44 +1368,17 @@ fn bake_local_layer(
         report((40*u64::from(done)/count.max(1) as u64) as u32);
         values
     }).collect();
-    evaluated
-    };
-    let (mut traced,mut layer)=if let Some(s)=scratch.as_deref_mut() {
-        (std::mem::take(&mut s.traced),std::mem::take(&mut s.layer))
-    } else {(vec![(0.0f32,0.0f32);samples.len()],index.zero_layer.clone())};
+    let (mut traced,mut layer)=(vec![(0.0f32,0.0f32);samples.len()],index.zero_layer.clone());
     for (&i,value) in candidates.iter().zip(evaluated.into_iter().flatten()) {traced[i]=value;layer[i]=value.1;}
     report(40);
     if aa==0 || cancel.load(Ordering::Relaxed) {
-        if let Some(s)=scratch.as_deref_mut() {
-            for &i in &candidates {traced[i]=(0.0,0.0);}
-            s.traced=traced;
-        }
-        report(100);return (layer,Vec::new(),if path_mode {candidates}else{Vec::new()});
+        report(100);return (layer,Vec::new());
     }
     let visibility=|i:usize| {
         let (incident,lit)=traced[i];
         (incident>1e-8).then(|| (lit/incident).clamp(0.0,1.0))
     };
     let edges=direct_edge_indices(receivers,ids,samples,size,aa>=2,0.0625,candidates.iter().copied(),|i,_| visibility(i));
-    let mut edge_priority=HashMap::<usize,f32>::new();
-    if path_mode && retain_fine {
-        let [w,h]=size.map(|v|v as usize);
-        let color_max=color.into_iter().fold(0.0f32,f32::max);
-        for &i in &edges {
-            let Some(v)=visibility(i) else {continue;};
-            let x=i%w;let y=i/w;let mut error=0.0f32;
-            for yy in y.saturating_sub(1)..=(y+1).min(h-1) {for xx in x.saturating_sub(1)..=(x+1).min(w-1) {
-                let j=yy*w+xx;
-                let same=receivers.get(ids[i]).zip(receivers.get(ids[j])).is_some_and(|(a,b)|a.owner==b.owner && a.texture==b.texture && a.patch_group==b.patch_group);
-                if !same && !continuous_neighbors(receivers,ids,samples,i,j) {continue;}
-                if let Some(other)=visibility(j) {error=error.max((v-other).abs()*traced[i].0.max(traced[j].0)*color_max);}
-            }}
-            // Preserve the supporting guard cells around the actual edge.
-            for yy in y.saturating_sub(1)..=(y+1).min(h-1) {for xx in x.saturating_sub(1)..=(x+1).min(w-1) {
-                let e=edge_priority.entry(yy*w+xx).or_default();*e=(*e).max(error);
-            }}
-        }
-    }
     let mut work=if retain_fine {adaptive_sun_work(receivers,ids,size,&edges)} else {edges.into_iter().map(|i|(i,None)).collect()};
     // Rank by possible RGB correction, including neighboring edge seeds for
     // the guard band. Reuse existing RGB slots without consuming new budget.
@@ -1460,7 +1394,7 @@ fn bake_local_layer(
     };
     if retain_fine {
         // Sorting cached scores rather than recalculating in every comparison.
-        let mut ranked:Vec<_>=work.into_iter().map(|(i,r)|(i,r,if path_mode {edge_priority.get(&i).copied().unwrap_or(0.0)}else{score(i)})).collect();
+        let mut ranked:Vec<_>=work.into_iter().map(|(i,r)|(i,r,score(i))).collect();
         ranked.sort_unstable_by(|a,b|b.2.total_cmp(&a.2).then(a.0.cmp(&b.0)));
         // Avoid letting the first large fixture claim all RGB detail before
         // later strip/area emitters are evaluated. Existing cells are free.
@@ -1481,7 +1415,7 @@ fn bake_local_layer(
     // keep the old paths' chunk policy and GPU batch behavior unchanged.
     let chunk_size = if let Some(grid) = resolved_grid {
         if batch.is_some() { 32768 / (grid * grid) } else { 32 }
-    } else if path_mode && batch.is_some(){8192}else if batch.is_some(){2048}else{32};
+    } else if batch.is_some(){2048}else{32};
     let updates: Vec<_>=work.par_chunks(chunk_size).map(|chunk| {
         let mut cached=HashMap::<(usize,u32,u32),(f32,f32)>::new();
         if let Some(batch)=batch {
@@ -1584,18 +1518,13 @@ fn bake_local_layer(
         report(40+(55*u64::from(done)/work_len.max(1) as u64) as u32);
         values
     }).collect();
-    if let Some(s)=scratch.as_deref_mut() {
-        // All reads of traced have ended; only center candidates wrote it.
-        for &i in &candidates {traced[i]=(0.0,0.0);}
-        s.traced=traced;
-    }
     let mut fine=Vec::with_capacity(detailed);
-    for (i,value,detail) in updates.into_iter().flatten() {layer[i]=value;if path_mode {candidates.push(i);}if let Some(v)=detail {fine.push((i,*v));}}
+    for (i,value,detail) in updates.into_iter().flatten() {layer[i]=value;if let Some(v)=detail {fine.push((i,*v));}}
     if count>10000 || detailed>1000 {
         rverbose!(2, "[WorldLighting] local receiver work: {count}/{} centers, {work_len} edge/guard cells, {detailed} admitted detail cells",samples.len());
     }
     report(95);
-    (layer,fine,if path_mode {candidates}else{Vec::new()})
+    (layer,fine)
 }
 
 /// One coarse-luxel guard band around edge seeds (including diagonal taps).
@@ -1640,7 +1569,7 @@ struct Reuse {
 
 /// Inputs of the local lamp pages (`BakeOutput::local`, `local_totals`).
 fn same_local_inputs(a: &Key, b: &Key) -> bool {
-    a.run == b.run && a.locals == b.locals && a.local_shapes == b.local_shapes && a.local_sizes == b.local_sizes && a.local_total_sizes == b.local_total_sizes
+    a.run == b.run && a.locals == b.locals && a.local_trace == b.local_trace && a.local_shapes == b.local_shapes && a.local_sizes == b.local_sizes && a.local_total_sizes == b.local_total_sizes
         && a.visibility == b.visibility && a.models == b.models && a.tinted == b.tinted
         && a.lamp_shape_hash == b.lamp_shape_hash && a.local_method == b.local_method
         && a.aa == b.aa && a.normals == b.normals && a.terminator == b.terminator
@@ -2260,12 +2189,22 @@ fn trace_reusing(geometry: &Geometry, key: &Key, cancel: &AtomicBool, progress: 
     let batch_fixture=|li:usize,light:&scene::DynamicLight, samples:&[StaticAoTexelSample]| {
         let shape=key.local_shapes.get(li).and_then(Option::as_ref);
         if let Some(gpu)=gpu.as_ref() {
-            if key.local_method==3 {direct_gpu::path_fixtures(gpu,light,shape,key.aa,samples,cancel,&fallback)}
-            else {direct_gpu::fixtures(gpu,light,shape,key.aa,samples,cancel,&fallback)}
+            direct_gpu::fixtures(gpu,light,shape,key.aa,samples,cancel,&fallback)
         } else {samples.iter().map(|&sample| {
             fixture(li,light,sample)
         }).collect()}
     };
+    // Method 3 traces each lamp's strength-independent source and stores it.
+    let trace_stats=lamp_trace::Stats::default();
+    let trace_lamps=|jobs:&[(usize,&[StaticAoTexelSample])]| -> Vec<Vec<(f32,f32)>> {
+        let jobs:Vec<_>=jobs.iter().map(|&(li,samples)|(&key.local_trace[li],key.local_shapes.get(li).and_then(Option::as_ref),samples)).collect();
+        if let Some(gpu)=gpu.as_ref() {return direct_gpu::path_fixture_group(gpu,&jobs,key.aa,cancel,&fallback);}
+        // No static casters at all: nothing can shadow the lamp.
+        jobs.iter().map(|&(light,shape,samples)|samples.iter().map(|s| {
+            let light=super::lightmap_local::fixture_unoccluded(light,shape,Vec3::from_array(s.position),Vec3::from_array(s.normal));(light,light)
+        }).collect()).collect()
+    };
+    let stopped=||cancel.load(Ordering::Relaxed)||gpu.as_ref().is_some_and(|g|g.failed.load(Ordering::Relaxed));
     let photon_low=local_photons::is_photon(key.local_method) && !same_sizes;
     // Photon receivers do not need terminator displacement; the same first-hit
     // distribution can be reconstructed on both grids before dropping it.
@@ -2286,9 +2225,17 @@ fn trace_reusing(geometry: &Geometry, key: &Key, cancel: &AtomicBool, progress: 
             let mut budget=adaptive_sun::LocalFineBudget::new(full_size,key.local_total_sizes.len());
             // Only one full-resolution fixture layer exists at a time. The
             // final RGB sum retains the existing bounded three-layer format.
-            let mut path_pilots=std::collections::VecDeque::new();
-            let mut path_scratch=(key.local_method==3 && !same_sizes).then(||LocalPathScratch::new(&index));
-            for (li,(_,light)) in key.locals.iter().enumerate() {
+            if key.local_method==3 {
+                let mut detail=retain_local.then(||lamp_trace::Detail{rgb:std::mem::take(&mut fine_rgb),budget,cap:fine_cap,new_cell_cap});
+                let grid=lamp_trace::Page{receivers:&charted,ids:&ids,samples:full,owners:charts,index:&index,size:full_size,number:page_index};
+                lamp_trace::bake_page(geometry,common_disk_key,key,&bounds,&grid,detail.as_mut(),&trace_stats,&trace_lamps,&stopped,
+                    |_|advance(&AtomicU32::new(0),100),|li,layer,written| {
+                        let color=key.locals[li].1.color;
+                        for &i in written {if layer[i]>0.0 {for c in 0..3 {full_rgb[i][c]+=layer[i]*color[c];}}}
+                        if same_sizes && li<layers {page.extend(layer.iter().map(|v|v.max(0.0)));}
+                    });
+                if let Some(detail)=detail {fine_rgb=detail.rgb;}
+            } else {for (li,(_,light)) in key.locals.iter().enumerate() {
                 if cancel.load(Ordering::Relaxed) || gpu.as_ref().is_some_and(|g|g.failed.load(Ordering::Relaxed)) {break;}
                 let layer_progress=AtomicU32::new(0);
                 let started=Instant::now();
@@ -2298,19 +2245,13 @@ fn trace_reusing(geometry: &Geometry, key: &Key, cancel: &AtomicBool, progress: 
                     || (photon_low && photon_low_indices[page_index].has_candidates(bounds[li].0,bounds[li].1,&low_samples[page_index]));
                 let disk=if !retain_local && reaches {
                     let sizes=if photon_low {vec![full_size,low_size]} else {vec![full_size]};
-                    direct_bake_cache::fixture(geometry,common_disk_key,key,li,page_index,&sizes,if key.local_method==3 && !same_sizes {"full-sparse"}else{"full"},gpu.is_some())
+                    direct_bake_cache::fixture(geometry,common_disk_key,key,li,page_index,&sizes,"full",gpu.is_some())
                 } else {None};
                 if let Some(cached)=disk.as_ref().and_then(|d|d.read_layer()) {
                     fixture_hits.fetch_add(1,Ordering::Relaxed);
-                    // A previous miss may already have prefetched this pilot.
-                    if key.local_method==3 {path_pilots.pop_front();}
                     let mut cached=cached.into_iter();
                     let layer=cached.next().expect("validated fixture page");
-                    for (rgb,&v) in full_rgb.iter_mut().zip(&layer) {
-                        if key.local_method!=3 || same_sizes || v>0.0 {
-                            for c in 0..3 {rgb[c]+=v*light.color[c];}
-                        }
-                    }
+                    for (rgb,&v) in full_rgb.iter_mut().zip(&layer) {for c in 0..3 {rgb[c]+=v*light.color[c];}}
                     if same_sizes && li<layers {page.extend(layer);}
                     if photon_low {
                         let low=cached.next().expect("validated low fixture page");
@@ -2323,13 +2264,9 @@ fn trace_reusing(geometry: &Geometry, key: &Key, cancel: &AtomicBool, progress: 
                 }
                 if disk.is_some() {fixture_misses.fetch_add(1,Ordering::Relaxed);}
                 let mut cached_low=None;
-                if key.local_method==3 && path_pilots.is_empty() {
-                    if let Some(g)=gpu.as_ref(){path_pilots=path_pilot_group(key,g,li,&index,full,&bounds,cancel,&fallback);}
-                }
-                let prefetched=path_pilots.pop_front();
                 let gpu_batch=|samples:&[StaticAoTexelSample]|batch_fixture(li,light,samples);
-                let batch:Option<&(dyn Fn(&[StaticAoTexelSample])->Vec<(f32,f32)>+Sync)> = if matches!(key.local_method,2|3) {Some(&gpu_batch)}else{None};
-                let (mut layer,fine,touched)=if local_photons::is_photon(key.local_method) {
+                let batch:Option<&(dyn Fn(&[StaticAoTexelSample])->Vec<(f32,f32)>+Sync)> = if key.local_method==2 {Some(&gpu_batch)}else{None};
+                let (mut layer,fine)=if local_photons::is_photon(key.local_method) {
                     let shape=key.local_shapes.get(li).and_then(Option::as_ref);
                     let low_progress=AtomicU32::new(0);
                     let has_full=index.has_candidates(bounds[li].0,bounds[li].1,full);
@@ -2345,34 +2282,19 @@ fn trace_reusing(geometry: &Geometry, key: &Key, cancel: &AtomicBool, progress: 
                         if li<layers {page.extend(low);}
                         advance(&low_progress,100);
                     }
-                    (layer,Vec::new(),Vec::new())
-                } else {bake_local_layer(&charted,&ids,full,&index,full_size,key.aa,key.terminator,cancel,retain_local,key.local_method==3,&fine_rgb,fine_cap,new_cell_cap,bounds[li],light.color,&mut budget,|sample|fixture(li,light,sample),batch,prefetched,path_scratch.as_mut(),|v|advance(&layer_progress,v))};
+                    (layer,Vec::new())
+                } else {bake_local_layer(&charted,&ids,full,&index,full_size,key.aa,key.terminator,cancel,retain_local,&fine_rgb,fine_cap,new_cell_cap,bounds[li],light.color,&mut budget,|sample|fixture(li,light,sample),batch,|v|advance(&layer_progress,v))};
                 if started.elapsed().as_secs_f32()>1.0 || li==0 {
                     rverbose!(2, "[WorldLighting] local lamp {}/{} page {}: {} retained cells, {:.2}s",li+1,lights,page_index,fine.len(),started.elapsed().as_secs_f32());
                 }
-                if key.local_method==3 && !same_sizes {
-                    let affected=local_sparse_gutters(&mut layer,full_size,charts,touched);
-                    adaptive_sun::add_local_fine(full_size,&layer,light.color,fine,&mut fine_rgb,fine_cap);
-                    if let Some(d)=disk.as_ref().filter(|_|gpu.as_ref().is_none_or(|g|!g.failed.load(Ordering::Relaxed))) {
-                        d.write_layer(&[&layer],cancel);
-                    }
-                    for i in affected {
-                        if layer[i]>0.0 {for c in 0..3 {full_rgb[i][c]+=layer[i]*light.color[c];}}
-                        // Reset even zero/negative touched cells and all written
-                        // gutters, including invalid-texel sentinel values.
-                        layer[i]=index.zero_layer[i];
-                    }
-                    if let Some(s)=path_scratch.as_mut(){s.layer=std::mem::take(&mut layer);}
-                } else {
-                    fill_chart_border_owned(&mut layer,full_size,charts);
-                    if let Some(d)=disk.as_ref().filter(|_|gpu.as_ref().is_none_or(|g|!g.failed.load(Ordering::Relaxed))) {
-                        if let Some(low)=cached_low.as_ref() {d.write_layer(&[&layer,low],cancel);}
-                        else {d.write_layer(&[&layer],cancel);}
-                    }
-                    adaptive_sun::add_local_fine(full_size,&layer,light.color,fine,&mut fine_rgb,fine_cap);
-                    for (rgb,&v) in full_rgb.iter_mut().zip(&layer) {
-                        for c in 0..3 {rgb[c]+=v*light.color[c];}
-                    }
+                fill_chart_border_owned(&mut layer,full_size,charts);
+                if let Some(d)=disk.as_ref().filter(|_|gpu.as_ref().is_none_or(|g|!g.failed.load(Ordering::Relaxed))) {
+                    if let Some(low)=cached_low.as_ref() {d.write_layer(&[&layer,low],cancel);}
+                    else {d.write_layer(&[&layer],cancel);}
+                }
+                adaptive_sun::add_local_fine(full_size,&layer,light.color,fine,&mut fine_rgb,fine_cap);
+                for (rgb,&v) in full_rgb.iter_mut().zip(&layer) {
+                    for c in 0..3 {rgb[c]+=v*light.color[c];}
                 }
                 if same_sizes && li<layers {
                     // Exact same receiver grid: no duplicate rays and moving
@@ -2380,7 +2302,7 @@ fn trace_reusing(geometry: &Geometry, key: &Key, cancel: &AtomicBool, progress: 
                     page.extend(layer);
                 }
                 advance(&layer_progress,100);
-            }
+            }}
             let mut full_page=Vec::with_capacity(full_rgb.len()*3);
             for c in 0..3 {full_page.extend(full_rgb.iter().map(|rgb|rgb[c]));}
             if same_sizes {page.extend_from_slice(&full_page);} else if photon_low {for c in 0..3 {page.extend(photon_low_rgb.iter().map(|v|v[c]));}}
@@ -2401,27 +2323,29 @@ fn trace_reusing(geometry: &Geometry, key: &Key, cancel: &AtomicBool, progress: 
                 let mut budget=adaptive_sun::LocalFineBudget::new(size,key.local_sizes.len());
                 let mut page=Vec::with_capacity(samples.len()*(layers+3));
                 let mut rgb=vec![[0.0f32;3];samples.len()];
-                let mut path_pilots=std::collections::VecDeque::new();
-                for (li,(_,light)) in key.locals.iter().enumerate() {
+                if key.local_method==3 {
+                    let grid=lamp_trace::Page{receivers:&charted,ids:&ids,samples,owners:charts,index:&index,size,number:page_index};
+                    lamp_trace::bake_page(geometry,common_disk_key,key,&bounds,&grid,None,&trace_stats,&trace_lamps,&stopped,
+                        |_|advance(&AtomicU32::new(0),100),|li,layer,written| {
+                            let color=key.locals[li].1.color;
+                            for &i in written {if layer[i]>0.0 {for c in 0..3 {rgb[i][c]+=layer[i]*color[c];}}}
+                            if li<layers {page.extend(layer.iter().map(|v|v.max(0.0)));}
+                        });
+                } else {for (li,(_,light)) in key.locals.iter().enumerate() {
                     if cancel.load(Ordering::Relaxed) || gpu.as_ref().is_some_and(|g|g.failed.load(Ordering::Relaxed)) {break;}
                     let layer_progress=AtomicU32::new(0);
                     let disk=index.has_candidates(bounds[li].0,bounds[li].1,samples).then(||direct_bake_cache::fixture(geometry,common_disk_key,key,li,page_index,&[size],"low",gpu.is_some())).flatten();
                     if let Some(mut cached)=disk.as_ref().and_then(|d|d.read_layer()) {
                         fixture_hits.fetch_add(1,Ordering::Relaxed);
-                        if key.local_method==3 {path_pilots.pop_front();}
                         let layer=cached.pop().expect("validated fixture page");
                         for (sum,&v) in rgb.iter_mut().zip(&layer) {for c in 0..3 {sum[c]+=v*light.color[c];}}
                         if li<layers {page.extend(layer);}
                         advance(&layer_progress,100);continue;
                     }
                     if disk.is_some() {fixture_misses.fetch_add(1,Ordering::Relaxed);}
-                    if key.local_method==3 && path_pilots.is_empty() {
-                        if let Some(g)=gpu.as_ref(){path_pilots=path_pilot_group(key,g,li,&index,samples,&bounds,cancel,&fallback);}
-                    }
-                    let prefetched=path_pilots.pop_front();
                     let gpu_batch=|samples:&[StaticAoTexelSample]|batch_fixture(li,light,samples);
-                    let batch:Option<&(dyn Fn(&[StaticAoTexelSample])->Vec<(f32,f32)>+Sync)> = if matches!(key.local_method,2|3) {Some(&gpu_batch)}else{None};
-                    let (mut layer,_,_)= bake_local_layer(&charted,&ids,samples,&index,size,key.aa,key.terminator,cancel,false,key.local_method==3,&no_fine,0,0,bounds[li],light.color,&mut budget,|sample|fixture(li,light,sample),batch,prefetched,None,|v|advance(&layer_progress,v));
+                    let batch:Option<&(dyn Fn(&[StaticAoTexelSample])->Vec<(f32,f32)>+Sync)> = if key.local_method==2 {Some(&gpu_batch)}else{None};
+                    let (mut layer,_)=bake_local_layer(&charted,&ids,samples,&index,size,key.aa,key.terminator,cancel,false,&no_fine,0,0,bounds[li],light.color,&mut budget,|sample|fixture(li,light,sample),batch,|v|advance(&layer_progress,v));
                     fill_chart_border_owned(&mut layer,size,charts);
                     if let Some(d)=disk.as_ref().filter(|_|gpu.as_ref().is_none_or(|g|!g.failed.load(Ordering::Relaxed))) {d.write_layer(&[&layer],cancel);}
                     for (sum,&v) in rgb.iter_mut().zip(&layer) {
@@ -2429,14 +2353,15 @@ fn trace_reusing(geometry: &Geometry, key: &Key, cancel: &AtomicBool, progress: 
                     }
                     if li<layers {page.extend(layer);}
                     advance(&layer_progress,100);
-                }
+                }}
                 for c in 0..3 {page.extend(rgb.iter().map(|sum|sum[c]));}
                 page
             }).collect();
     }
     if key.run == 0 {
         direct_bake_cache::maintain_fixtures(geometry);
-        println!("[DIRECT FIXTURE CACHE] {} page hits, {} misses (adaptive full grids retain aggregate bake)",fixture_hits.load(Ordering::Relaxed),fixture_misses.load(Ordering::Relaxed));
+        if key.local_method==3 {trace_stats.report();}
+        else {println!("[DIRECT FIXTURE CACHE] {} page hits, {} misses (adaptive full grids retain aggregate bake)",fixture_hits.load(Ordering::Relaxed),fixture_misses.load(Ordering::Relaxed));}
     }
     (local,local_totals,adaptive_local)
 
@@ -3335,6 +3260,13 @@ impl Renderer {
         } else {
             Vec::new()
         };
+        let local_trace: Vec<_> = if local_method == 3 && bake_local {
+            world.static_bake_sources.iter()
+                .filter(|(_, light)| super::lightmap_local::source_enabled(light, light_sources))
+                .map(|(index, light)| super::lightmap_local::trace_source(light, light_sources,
+                    super::glow_estimate::fixture_gain(estimate_mode, &world.glow_grid_gains, &world.glow_fit.gains, *index, light)))
+                .collect()
+        } else { Vec::new() };
         // Only computed on a changed bake request, not every render frame.
         let lamp_shape_hash = {
             use std::hash::Hasher;
@@ -3413,6 +3345,7 @@ impl Renderer {
                 self.device.limits().max_texture_dimension_2d,
             ),
             local_shapes: locals.iter().map(|(index,_)| world.lamp_pieces.get(index).cloned()).collect(),
+            local_trace,
             locals,
         };
         if key.sizes.is_empty() {
@@ -3718,7 +3651,7 @@ impl StaticSun {
         // The adapter consumes completed RGB/flux pages, not menu switches.
         // Effective lights already include enabled-source precedence and gain.
         key.local_sources=0; key.local_strengths=[0;4]; key.local_estimate=(0,0);
-        if !local {key.locals.clear();key.local_shapes.clear();key.local_sizes.clear();key.local_total_sizes.clear();key.lamp_shape_hash=0;}
+        if !local {key.locals.clear();key.local_trace.clear();key.local_shapes.clear();key.local_sizes.clear();key.local_total_sizes.clear();key.lamp_shape_hash=0;}
         if !sun {key.bake_sun=false;key.sun_authored=false;key.direction=[0.0,-1.0,0.0];key.cloud_coverage_steps=0;key.angular_diameter_cdeg=0;}
         // Keep local_method even for sun-only inputs: method 2 changes the sun estimator.
         let mut h=scene::FoldHasher::default();
@@ -4037,6 +3970,7 @@ mod tests {
             local_sizes: Vec::new(),
             local_total_sizes: Vec::new(),
             locals: Vec::new(),
+            local_trace: Vec::new(),
             local_shapes: Vec::new(),
         };
         assert_eq!(bake_worker_count(1, 1), 1);

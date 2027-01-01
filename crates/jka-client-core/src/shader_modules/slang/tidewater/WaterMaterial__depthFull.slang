@@ -17,6 +17,14 @@
 // TW_SLICKS 0: no calm streaks (r_tidewaterSlicks 0); default in tw_seaDetail.
 // TW_SAILING 0: not a jaPRO sailing map's sea (tw_sailing_sea.slang).
 // TW_WIND_FOAM 0: no wind-drawn foam lines (r_tidewaterWindFoam 0, or too little wind).
+// TW_VEHICLE_FOAM 0: no foam of vehicles' wakes (tw_vehicle_foam.slang); with TW_NINJA_WAKE in the lean variants.
+// TW_GLOW 0: no glowing plankton (r_waterGlow 0, or daylight; water_glow.slang).
+#ifndef TW_GLOW
+#define TW_GLOW 1
+#endif
+#ifndef TW_VEHICLE_FOAM
+#define TW_VEHICLE_FOAM 1
+#endif
 #ifndef TW_WIND_FOAM
 #define TW_WIND_FOAM 1
 #endif
@@ -83,6 +91,9 @@ struct SeaDetailParams {
 	float foamCover; // the wind's foam lines (tw_wind_foam): mean share of the water, 0 off
 	float _pad;
 	float2 foamAlong; // unit vector along them
+	float2 foamDrift; // m the wind has carried the foam, its lines and its lace
+	float2 _padDrift;
+	float4 foamRest[2]; // m the foam has moved past oceanDisplacement's, cascades 0 and 1, 2 and 3
 };
 
 struct WaterSurfaceParams {
@@ -117,7 +128,8 @@ struct MaterialParams1 {
 	// r_waterFrozen: the calmed sea's wave height (m), for the floes' retreat from the shore
 	float waveHeight;
 	// Single floats: a float3 would start a new row and make the block 128 bytes.
-	float _padFrozen0;
+	// r_waterGlow times how dark it is (TW_GLOW)
+	float glow;
 	float _padFrozen1;
 	float _padFrozen2;
 };
@@ -418,15 +430,14 @@ float2 whaleWater( float2 xz ) {
 #include "djk_shared/tw_shore_foam.slang"
 #include "djk_shared/tw_sb_surface.slang"
 #include "djk_shared/tw_ninja_wake.slang"
+#include "djk_shared/tw_vehicle_foam.slang"
 // ---- cdlod
 
-struct CdlodVertex { float2 worldXZ; float spacing; float morphK; float lod; float size;};
-
-// cdlod.rs break band (twDjkClip.params.w = extra levels, 0 off). Extra levels
+// The break band (twDjkClip.params.w = extra levels, 0 off). Extra levels
 // where a crest is breaking now: brkProfile's crest weight of the two break slices,
 // from just before the lip throws (tn -0.8..BRK_TE) until it has landed and gone
 // (brkProfile fades it over tn 0.6..BRK_TEND), inside the strip around the landing
-// contour (cells[n*n] = x shoreward, y seaward reach in metres, cdlod.rs
+// contour (cells[n*n] = x shoreward, y seaward reach in metres, shoreline.rs
 // break_reach) and breakEdge's 48%. Elsewhere 0: the regular mesh.
 float cdlodBreakLevels( float2 p ) {
 	let e = twDjkClip.params.w;
@@ -447,78 +458,11 @@ float cdlodBreakLevels( float2 p ) {
 	return e * saturate( crest ) * strip;
 }
 
-// Morph parameters of LOD `lod`: (start, 1 / span, vertex spacing, -). Break-band
-// levels (lod < 0): range r0 / 2^-lod, morph over its outer 17%.
-float4 cdlodLevel( int lod ) {
-	var m = cdlod.morph[ max( 0, lod ) ];
-	if ( lod < 0 ) {
-		let r = ( m.x + 1. / m.y ) * exp2( float( lod ) );
-		m = float4( .83 * r, 1. / ( .17 * r ), m.z * exp2( float( lod ) ), 0. );
-	}
-	return m;
-}
-
-// LOD distance of a vertex at `w` with `n` break levels.
-float cdlodDistance( float2 w, float3 viewPos, float y0, float n ) {
-	return length( viewPos - float3( w.x, y0, w.y ) ) * exp2( -n );
-}
-
-// Place a point on LOD `lod`'s vertex lattice and morph it toward the next coarser
-// lattice, continuing level by level while a level is fully collapsed. The distance
-// is divided by 2^n (n = cdlodBreakLevels, or the wake window's twNinjaMeshLevels); a break-band level j < 0 also collapses
-// while n < -j, at any distance, so its nodes fold onto the regular mesh until a
-// crest breaks there. Every node covering a point computes the same position: the
-// cell size (cdlod.rs grid_for) need not be a power of two, so positions are always
-// a whole cell number times the spacing, never a sum of steps.
-CdlodVertex cdlodPlace( float2 origin, float2 offset, int lod, float3 viewPos, float y0 ) {
-	var m = cdlodLevel( lod );
-	let h = m.z;
-	var w = floor( round( origin / h * 64. ) / 64. + offset / h + 1. / 256. ) * h;
-	let n = max( cdlodBreakLevels( w ), twNinjaMeshLevels( w ) );
-	var dist = cdlodDistance( w, viewPos, y0, n );
-	var spacing = h;
-	var morphK = 0.;
-	for ( int j = lod; j < 12; j++ ) {
-		if ( j != lod ) { m = cdlodLevel( j ); }
-		var k = clamp( ( dist - m.x ) * m.y, 0.0, 1.0 );
-		if ( j < 0 ) { k = max( k, saturate( float( -j ) - n ) ); }
-		if ( j == lod ) { morphK = k; }
-		spacing = m.z * ( k + 1.0 );
-		if ( k <= 0. ) { break; }
-		let cell = round( w / m.z );
-		w = ( cell - frac( cell * 0.5 ) * 2.0 * k ) * m.z;
-		// A partly collapsed level leaves every coarser level uncollapsed.
-		if ( k < 1. ) { break; }
-		// Now a vertex of the next level: morph on from its place, as a node of that
-		// level does, or the seam between the two opens.
-		dist = cdlodDistance( w, viewPos, y0, n );
-	}
-	CdlodVertex o = {};
-	o.worldXZ = w;
-	o.spacing = spacing;
-	o.morphK = morphK;
-	o.lod = float( lod );
-	return o;
-}
-
-// node.w = lod + 8 + 32 * edges (cdlod.rs node_array). Quarter nodes of a partially
-// subdivided parent carry the parent's LOD, so their extra vertices first snap onto
-// that lattice. A vertex on an edge whose neighbour is coarser (edges, 4 bits each:
-// -x, +x, -z, +z) is placed as that neighbour's vertex, closing the T-junctions the
-// break band's LOD bias leaves.
-CdlodVertex cdlodMorph( float4 node, float2 grid, float3 viewPos, float y0 ) {
-	let packed = int( node.w );
-	let lod = ( packed & 31 ) - 8;
-	let edges = packed >> 5;
-	int coarser = 0;
-	if ( grid.x <= 0. ) { coarser = max( coarser, edges & 15 ); }
-	if ( grid.x >= 1. ) { coarser = max( coarser, ( edges >> 4 ) & 15 ); }
-	if ( grid.y <= 0. ) { coarser = max( coarser, ( edges >> 8 ) & 15 ); }
-	if ( grid.y >= 1. ) { coarser = max( coarser, ( edges >> 12 ) & 15 ); }
-	var o = cdlodPlace( node.xy, grid * node.z, lod + coarser, viewPos, y0 );
-	o.size = node.z;
-	return o;
-}
+// Crests keep their cells, and the Fluid Ninja wake's window its own.
+#define CDLOD_LEVELS 12
+#define CDLOD_ROW( j ) cdlod.morph[ j ]
+#define CDLOD_DETAIL( w ) max( cdlodBreakLevels( w ), twNinjaMeshLevels( w ) )
+#include "djk_shared/cdlod.slang"
 
 #include "djk_shared/tw_seaDetail_9ab15d07.slang"
 #if TW_WIND_FOAM
@@ -566,7 +510,7 @@ WaterSurfaceVertex waterSurfaceVertex( float4 node, float2 grid ) {
 		// foam coverage is smooth enough to evaluate per vertex (sampled at a fixed detail level,
 		// the displacement sample itself from there on)
 		var fv = s.w;
-		if ( level < 1.5 ) { fv = oceanDisplacementAt( oceanDisplacement, worldXZ, 0, 1.5 ).w; }
+		if ( level < 1.5 ) { fv = oceanDisplacementAt( oceanDisplacement, worldXZ - seaDetailParams.foamRest[ 0 ].xy, 0, 1.5 ).w; }
 		foam += fv * 0.350000 * att;
 	}
 	{
@@ -578,7 +522,7 @@ WaterSurfaceVertex waterSurfaceVertex( float4 node, float2 grid ) {
 		// foam coverage is smooth enough to evaluate per vertex (sampled at a fixed detail level,
 		// the displacement sample itself from there on)
 		var fv = s.w;
-		if ( level < 1.5 ) { fv = oceanDisplacementAt( oceanDisplacement, worldXZ, 1, 1.5 ).w; }
+		if ( level < 1.5 ) { fv = oceanDisplacementAt( oceanDisplacement, worldXZ - seaDetailParams.foamRest[ 0 ].zw, 1, 1.5 ).w; }
 		foam += fv * 0.450000 * att;
 	}
 	{
@@ -590,7 +534,7 @@ WaterSurfaceVertex waterSurfaceVertex( float4 node, float2 grid ) {
 		// foam coverage is smooth enough to evaluate per vertex (sampled at a fixed detail level,
 		// the displacement sample itself from there on)
 		var fv = s.w;
-		if ( level < 1.5 ) { fv = oceanDisplacementAt( oceanDisplacement, worldXZ, 2, 1.5 ).w; }
+		if ( level < 1.5 ) { fv = oceanDisplacementAt( oceanDisplacement, worldXZ - seaDetailParams.foamRest[ 1 ].xy, 2, 1.5 ).w; }
 		foam += fv * 0.500000 * att;
 	}
 	{
@@ -602,7 +546,7 @@ WaterSurfaceVertex waterSurfaceVertex( float4 node, float2 grid ) {
 		// foam coverage is smooth enough to evaluate per vertex (sampled at a fixed detail level,
 		// the displacement sample itself from there on)
 		var fv = s.w;
-		if ( level < 1.5 ) { fv = oceanDisplacementAt( oceanDisplacement, worldXZ, 3, 1.5 ).w; }
+		if ( level < 1.5 ) { fv = oceanDisplacementAt( oceanDisplacement, worldXZ - seaDetailParams.foamRest[ 1 ].zw, 3, 1.5 ).w; }
 		foam += fv * 0.250000 * att;
 	}
 
@@ -731,7 +675,7 @@ WaterSurfaceFrag waterSurfaceFragment( float2 lagXZ, float footprint, float dept
 #else
 	// foam pattern: an irregular bubbly mat thresholded by coverage, so foam grows, tears into
 	// lace and dissolves naturally
-	let fuv = lagXZ * waterSurface.foamScale + surfMask.x*float2(det.gust,rough)*0.08;
+	let fuv = ( lagXZ - seaDetailParams.foamDrift ) * waterSurface.foamScale + surfMask.x*float2(det.gust,rough)*0.08;
 	let p1 = waterFoamTex.Sample( smpAniso4Repeat, fuv );
 	// second layer at another scale, rotated, to break repetition
 	let r2 = float2( fuv.x * 0.8 - fuv.y * 0.6, fuv.x * 0.6 + fuv.y * 0.8 );
@@ -911,6 +855,9 @@ float ponlaiLum( float3 c ) { return dot( c, float3( 0.2126, 0.7152, 0.0722 ) );
 [[vk::binding(16, 1)]] Texture3D<float4> twPonlaiHaze;
 [[vk::binding(17, 1)]] ConstantBuffer<PonlaiSeaHaze> twPonlaiHazeParams;
 #include "djk_shared/ponlai_sea_haze.slang"
+#if TW_GLOW
+#include "djk_shared/water_glow.slang"
+#endif
 
 void materialVertex( inout VertexData v, inout VSOut o ) {
 
@@ -1039,6 +986,12 @@ void materialOutput( FragInput twIn, Surface s, inout FragResult r ) {
 #else
 	let ninjaWake = (float3)(0.0);
 #endif
+#if TW_VEHICLE_FOAM
+	let vehicleWake = twVehicleFoamAt( pos.xz, footprint );
+	foam = max( foam, vehicleWake.x );
+#else
+	let vehicleWake = (float2)(0.0);
+#endif
 
 	// Which medium is the view ray in before it reaches this fragment? The water surface is a closed
 	// interface: a front face (its air side towards the camera) is seen from the air, a back face from
@@ -1098,6 +1051,13 @@ void materialOutput( FragInput twIn, Surface s, inout FragResult r ) {
 	var ownLight = 1.0;
 	var mapLight = (float3)(0.0);
 
+#if TW_GLOW
+	// metres of water over the bed: the shore field's, else from the traced bed below
+	var glowDepth = 100.0;
+#if TW_SHOREBREAK
+	if ( shore.w > -19.0 ) { glowDepth = max( vHeight - shore.w, 0.0 ); }
+#endif
+#endif
 	if ( ! viewFromBelow ) {
 
 #if TW_FROZEN
@@ -1244,6 +1204,9 @@ void materialOutput( FragInput twIn, Surface s, inout FragResult r ) {
 		var bedH = -1e4;
 		if ( twDjkClip.params.y < 0.5 ) { bedH = _djkSeabedHeightAt( pos - V, surfViewZ, -1e4 ); }
 		let L0 = max( pos.y - bedH, 0.0 ) / tDown;
+#if TW_GLOW
+		glowDepth = min( glowDepth, max( pos.y - bedH, 0.0 ) );
+#endif
 		// deep water: the end point is capped at 80 m and the column is opaque long before, so the
 		// refinements can't change the result
 		var Lt = L0;
@@ -1293,7 +1256,7 @@ void materialOutput( FragInput twIn, Surface s, inout FragResult r ) {
 
 		// bubbles mixed into the water (the surf behind breakers, wakes): a strong scatterer, the water
 		// turns milky turquoise and the bottom disappears (WaterSurface.fragment aeration)
-		let aer = surf.aeration;
+		let aer = max( surf.aeration, vehicleWake.y );
 		// sand stirred up where the bores have just passed (the foam they left marks that water):
 		// clouds of sediment, not a uniform tint
 		let sandK = 1.0;
@@ -1340,7 +1303,7 @@ void materialOutput( FragInput twIn, Surface s, inout FragResult r ) {
 		let foamLit = ( sunLight * ( max( dot( N, L ), 0.0 ) * 0.75 + 0.25 ) * INV_PI + twSkyIrradiance() * 0.95 ) * 0.85;
 		// DinurdoJK: actor wake foam keeps only a quarter of the sun/sky tint, as the lake and Coast
 		let foamGrey = 0.5 * ( dot( foamLit, float3( 0.2126, 0.7152, 0.0722 ) ) + max( foamLit.r, max( foamLit.g, foamLit.b ) ) );
-		let foamCol = lerp( foamLit, (float3)( foamGrey ), 0.75 * sat( ninjaWake.z ) ) * mat.foamIntensity;
+		let foamCol = lerp( foamLit, (float3)( foamGrey ), 0.75 * sat( max( ninjaWake.z, vehicleWake.x ) ) ) * mat.foamIntensity;
 
 		// a thin bright rim just behind the edge: the rounded bead catches the sky
 		let rim = smoothstep( 0.0, 0.025, frontD ) * smoothstep( 0.1, 0.035, frontD ) * uprush;
@@ -1385,6 +1348,15 @@ void materialOutput( FragInput twIn, Surface s, inout FragResult r ) {
 			outCol = ponlaiSeaHaze( outCol, - V, dist, frame.cameraPos.y, frame.envIntensity, smpLinearClamp );
 		}
 		outCol = djkWaterGrade( outCol, min( mapLight, outCol ), ownLight, smpLinearClamp );
+#if TW_GLOW
+		// After the grade, which would take the blue out of it. Whitecaps out at sea glow less than the surf.
+		if ( mat.glow > 0.0 ) {
+			let seaFoam = max( foam, simState.x ) * lerp( 1.0, 0.35, smoothstep( 4.0, 15.0, glowDepth ) );
+			let stirred = max( seaFoam, max( ninjaWake.z, vehicleWake.x ) );
+			outCol += waterGlow( pos.xz, footprint, glowDepth, stirred, length( ninjaWake.xy ), frame.time )
+				* ( mat.glow * exp( dist * -0.0017 ) * smoothstep( 0.0, 0.01, thickness ) * edgeCoverage );
+		}
+#endif
 
 	} else {
 

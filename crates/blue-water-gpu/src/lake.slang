@@ -6,6 +6,10 @@
 #ifndef LAKE_FROZEN
 #define LAKE_FROZEN 0
 #endif
+// LAKE_RIVER 1: a map river (r_rivers 1, lake_river.slang) instead of a pool: its own mesh, normals and foam.
+#ifndef LAKE_RIVER
+#define LAKE_RIVER 0
+#endif
 float4 textureGatherCompare(Texture2D<float> tex, SamplerComparisonState samp, float2 uv, float z, int2 offset) { return tex.GatherCmp(samp, uv, z, offset); }
 float4 textureGatherCompare(Texture2DArray<float> tex, SamplerComparisonState samp, float2 uv, int layer, float z, int2 offset) { return tex.GatherCmp(samp, float3(uv, float(layer)), z, offset); }
 float4 textureGatherCompare(Texture2D<float> tex, SamplerComparisonState samp, float2 uv, float z) { return tex.GatherCmp(samp, uv, z); }
@@ -92,9 +96,8 @@ struct Lake {
     float4 light_color;
     float4 photo;
     float4 photo_haze;
-    float4 frames[10];
-    float4 clipmap;
-    float4 deformation;
+    float4 lod[10]; // cdlod.slang morph table
+    float4 deformation; // wave height (m), on, -, stretch
     float4 tint;
     float4 reflection;
     float4 base_color;
@@ -107,16 +110,23 @@ struct Lake {
     float4 room;
     float4 cube_boxes[3 * CUBE_PROBES]; // probe, minimum and maximum of each; the first w is their number
     float4 ice; // r_waterFrozen: floe coverage (0 open water), floe size, drift x and z (metres)
+    float4 gale; // wind xz unit heading, m/s, spray amount (lake_wind.slang)
+    float4 gale_foam; // foam lines' share of the water, drift x and z (metres), r_waterGlow times the dark (LAKE_GLOW)
+    float4 river; // LAKE_RIVER: wave height (m), foam amount, ripple strength, metres the water has run
+    float4 river_phase; // LAKE_RIVER: radians each of the three wave trains has run
 };
 struct VertexIn {
-    [[vk::location(0)]] float3 position : TEXCOORD0;
-    [[vk::location(1)]] float4 lake : TEXCOORD1;
+    [[vk::location(0)]] float3 grid : TEXCOORD0;
+    [[vk::location(1)]] float4 node : TEXCOORD1;
 };
 struct VertexOut {
     float4 clip : SV_Position;
     [[vk::location(0)]] float3 world : TEXCOORD0;
     [[vk::location(1)]] float2 depth : TEXCOORD1;
-    [[vk::location(2)]] float4 lake : TEXCOORD2;
+#if LAKE_RIVER
+    [[vk::location(3)]] float4 stream : TEXCOORD3;
+    [[vk::location(4)]] float4 bank : TEXCOORD4;
+#endif
 };
 struct Ripples {
     float2 slope;
@@ -203,8 +213,6 @@ static const float CUBEUV_MIN_TILE_SIZE = 16.0;
 [[vk::binding(5, 2)]] Texture3D<float4> twPonlaiHaze : register(t5, space2);
 [[vk::binding(6, 2)]] ConstantBuffer<PonlaiSeaHaze> twPonlaiHazeParams : register(b6, space2);
 static const float PI = 3.141592653589793;
-static const float COARSE_RISE = 10.0;
-static const float COARSE_SHARE = 0.03;
 static const float RIPPLE_RESOLVED = 0.6;
 static const uint SHADOW_QUALITY = 1u;
 [[vk::binding(10, 1)]] Texture2D<float4> jka_lake_noise : register(t10, space1);
@@ -222,9 +230,12 @@ static const uint SHADOW_QUALITY = 1u;
 static const float SOURCE_WATER_COAST_TILE_M = 19.2;
 [[vk::binding(16, 1)]] ConstantBuffer<JkaWaterBoundary> jka_boundary : register(b16, space1);
 [[vk::binding(22, 1)]] Texture2D<float4> jka_sky_roof : register(t22, space1);
-// The pool's light on a map without a sun (lake.room.z > 0): rgb E / PI, a 1 where no sky reflects.
+// The water's light where the map's baked light lights it: without a sun, and rivers of a map that is not relit
+// (lake.room.z > 0): rgb E / PI, a 1 where no sky reflects.
 [[vk::binding(31, 1)]] Texture2D<float4> jka_room_light : register(t31, space1);
 static const float JKA_WATER_COVER_REACH = 2048.0;
+// The sky the water sees past its roofs (jka-client-core weather/field/sky_share.rs): R share * known, G known.
+[[vk::binding(36, 1)]] Texture2D<float4> jka_sky_share : register(t36, space1);
 float3 curved(float3 world);
 float4 world_to_clip(float3 world);
 float view_depth(float depth);
@@ -267,7 +278,6 @@ float2 env_level(SkyEnvironment env, float roughness);
 float3 env_radiance_level(Texture2D<float4> atlas, SamplerState atlas_sampler, SkyEnvironment env, float3 direction, float2 level);
 float3 env_radiance(Texture2D<float4> atlas, SamplerState atlas_sampler, SkyEnvironment env, float3 direction, float roughness);
 float3 env_irradiance(Texture2D<float4> atlas, SamplerState atlas_sampler, SkyEnvironment env, float3 normal);
-float mask_led(float distance);
 void wavelet(inout Ripples r, float2 xz, float footprint, float2 wind, float variance, float4 turn, float3 shape);
 Ripples ripples(float2 xz, float footprint, float2 wind, float variance);
 Behind behind_at(int2 pixel, float3 world, float view_z);
@@ -295,6 +305,7 @@ float4 source_water_beneath(VertexOut input, float3 n);
 bool jka_water_is_admitted_exterior(float2 grid);
 bool jka_water_covered(float2 grid, float height);
 float jka_water_sky_admission(float2 grid);
+float jka_water_sun_admission(float2 grid, float sky);
 bool jka_water_contains(float2 grid);
 float3 curved(float3 world) {
 let across = world.xz - camera.position.xz;
@@ -687,28 +698,14 @@ return env_radiance_level(atlas, atlas_sampler, env, direction, env_level(env, r
 float3 env_irradiance(Texture2D<float4> atlas, SamplerState atlas_sampler, SkyEnvironment env, float3 normal) {
 return env_radiance(atlas, atlas_sampler, env, normal, 1.0) * naval_ocean_sky_environment_PI;
 }
-float mask_led(float distance) {
-return 0.0;
-}
 [shader("vertex")]
 VertexOut vertex(VertexIn input) {
-let world = jka_lake_world(input);
+    let world = jka_lake_world(input);
     let drawn = curved(world);
-    let to = drawn - camera.position;
-    let distance = max(length(to), 1e-3);
-    let share = mask_led(distance);
-    
-    
-    
-    let rise = max(abs(to.y) / distance, 0.02);
-    let over = max(share * COARSE_RISE, lake.sea.x - input.position.y);
-    let pull = min(over / rise, djk_select(0.5, COARSE_SHARE, lake.sea.x <= input.position.y) * distance);
-    let pulled = camera.position + to * (1.0 - pull / distance);
     VertexOut output = (VertexOut)0;
     output.clip = jka_lake_project(drawn);
     output.world = world;
-    output.depth = float2(-(mul(float4(drawn, 1.0), camera.view)).z, share);
-    output.lake = input.lake;
+    output.depth = float2(-(mul(float4(drawn, 1.0), camera.view)).z, 0.0);
     return output;
 }
 void wavelet(inout Ripples r, float2 xz, float footprint, float2 wind, float variance, float4 turn, float3 shape) {
@@ -854,25 +851,9 @@ var clip = mul(float4(world, 1.0), camera.view_projection);
     return clip;
 }
 float3 jka_lake_world(VertexIn input) {
-if (lake.deformation.y < 0.5) { return input.position; }
-    let level = uint(input.lake.z);
-    let frame = lake.frames[level];
-    
-    if (input.lake.w > 0.5) {
-        return float3(frame.x + input.position.x, 0.0, frame.y + input.position.z);
-    }
-    let finer = lake.frames[max(level, 1u) - 1u];
-    let lattice = input.position.xz * frame.w;
-    let inner = max(abs(lattice.x), abs(lattice.y)) <= lake.clipmap.x * 0.25 && level > 0u;
-    let index = lattice + djk_select(float2(0.0), (finer.xy - frame.xy) * frame.w, inner);
-    let snapped = frame.xy + index * frame.z;
-    let reach = max(abs(snapped.x - lake.clipmap.y), abs(snapped.y - lake.clipmap.z))
-        / (frame.z * lake.clipmap.x * 0.5);
-    let receding = djk_select(0.0, lake.clipmap.w, level == uint(lake.deformation.z));
-    let morph = max(smoothstep(0.6, 0.85, reach), receding);
-    let odd = index - floor(index * 0.5) * 2.0;
-    let grid = snapped - odd * morph * frame.z;
-    return float3(grid.x, jka_lake_surface(grid).x, grid.y);
+    let xz = cdlodIsRect(input.node) ? cdlodRect(input.node, input.grid.xz)
+        : cdlodMorph(input.node, input.grid.xz, camera.position, 0.0).worldXZ;
+    return float3(xz.x, jka_lake_surface(xz).x, xz.y);
 }
 [shader("fragment")]
 float4 jka_lake_wireframe(VertexOut input) : SV_Target0 {
@@ -992,7 +973,11 @@ let lx = ddx(world);
     return float3(n.xy - relief + ninja, n.z);
 }
 // The path over which distortion and the grazing reflection fade in from the shore.
+#if LAKE_RIVER
+static const float JKA_LAKE_SHORE_FADE_M = 12.0; // rivers are shallow
+#else
 static const float JKA_LAKE_SHORE_FADE_M = 60.96;
+#endif
 float source_water_fog(float below, float3 ray) {
 let path = below * length(ray) / max(abs(ray.y), 1e-3);
     return saturate(path / JKA_LAKE_SHORE_FADE_M);
@@ -1010,8 +995,10 @@ void jka_lake_light(float2 xz, out float3 sun, out float3 sky) {
         return;
     }
     let admission = jka_water_sky_admission(xz);
-    sun = jka_lake_sun() * admission;
-    sky = lerp(float3(0.3), env_irradiance(sky_atlas, sky_sampler, sky_env, float3(0.0, 1.0, 0.0)) / PI, admission);
+    sun = jka_lake_sun() * jka_water_sun_admission(xz, admission);
+    // A closed room has its own light. Under an open roof there is only less of the sky.
+    sky = env_irradiance(sky_atlas, sky_sampler, sky_env, float3(0.0, 1.0, 0.0)) / PI * admission
+        + 0.3 * (1.0 - smoothstep(0.0, 0.05, admission));
 }
 // Single scattering toward the eye along `path` metres of the refracted view `down`.
 float3 jka_lake_scatter(float3 down, float path, float3 sun, float3 sky) {
@@ -1205,22 +1192,37 @@ let size = int2(textureDimensions(scene_depth));
 [shader("fragment")]
 float4 jka_source_water_fragment(VertexOut input) : SV_Target0 {
 if (!jka_water_contains(input.world.xz)) { discard; }
+#if LAKE_RIVER
+    // The sheet may run downhill: under it, not just lower than this part of it.
+    let below = dot(camera.position - input.world, float3(input.bank.z, 1.0, input.bank.w)) < 0.0;
+#else
     let below = camera.position.y < input.world.y;
+#endif
     let source_beneath = lake.underwater.x > 0.5 && below;
     
     var ninja = jka_lake_ninja_wake(input.world.xz);
     ninja.z = max(ninja.z, jka_lake_host_foam(input.world.xz));
     // RG holds actor wakes. BA holds rain, including when actor wakes are off.
     let wake = lake_wake(input.world.xz);
+#if LAKE_RIVER
+    let n = river_normal(input, river_relief(input));
+    // Lets the ripples catch sky and sun as rain's do, or flow would hardly show from straight above.
+    let rain_slope = 0.6 * n.xy;
+#else
     let rain_slope = wake.ba;
     let n = source_water_normal(input.world.xz, source_beneath, ninja.xy + wake.rg + rain_slope);
+#endif
 #if LAKE_FROZEN
     if (lake.ice.x > 0.0) { return jka_lake_frozen(input, n, below); }
 #endif
     if (source_beneath) {
         return source_water_beneath(input, n);
     }
+#if LAKE_RIVER
+    let up = normalize(float3(n.x + input.bank.z, n.z, n.y + input.bank.w));
+#else
     let up = normalize(float3(n.x, n.z, n.y));
+#endif
     let view = normalize(camera.position - input.world);
     let size = int2(textureDimensions(scene_depth));
     let pixel = clamp(int2(input.clip.xy), int2(0), size - 1);
@@ -1279,7 +1281,7 @@ if (!jka_water_contains(input.world.xz)) { discard; }
         water_body_light = room_light.rgb;
     } else if (lake.underwater.w > 0.5) {
         let sky_diffuse = env_irradiance(sky_atlas, sky_sampler, sky_env, float3(0.0, 1.0, 0.0));
-        let incident = sky_diffuse + jka_lake_sun() * max(lake.light_direction_intensity.y, 0.0);
+        let incident = sky_diffuse + jka_lake_sun() * jka_water_sun_admission(input.world.xz, admission) * max(lake.light_direction_intensity.y, 0.0);
         water_body_light = lerp(float3(1.0), min(incident / PI, float3(1.0)), admission);
     }
     var refraction = lerp(textureLoad(scene_color, refract_pixel, 0).rgb, jka_boundary.shelf.rgb * water_body_light, shelf);
@@ -1299,7 +1301,11 @@ if (!jka_water_contains(input.world.xz)) { discard; }
 
     
     
+#if LAKE_RIVER
+    let n_dot_v = saturate(dot(view, up));
+#else
     let n_dot_v = saturate(dot(view, float3(n.x, n.z, n.y)));
+#endif
     let grazing = pow(1.0 - n_dot_v, 5.0);
     // A deep pool seen from above has nearly constant transmission and almost
     // zero grazing reflection. Let the ripple crests catch a little sky there.
@@ -1315,28 +1321,43 @@ if (!jka_water_contains(input.world.xz)) { discard; }
     
     
     
-    if (ninja.z > 0.0) {
+    // r_lakeWindFoam's lines, lit and laid on as the wake's foam.
+#if LAKE_RIVER
+    let foam = river_foam(input, behind.open ? 100.0 : input.world.y - behind.height);
+#else
+    let foam = max(saturate(ninja.z), lake.gale_foam.x > 0.0 ? jka_lake_wind_foam(input.world.xz, in_room ? 0.0 : admission) : 0.0);
+#endif
+    if (foam > 0.0) {
         let sun_direction = lake.light_direction_intensity.xyz;
         let sun_intensity = lake.light_direction_intensity.w;
-        let sun_radiance = jka_lake_sun();
         let shadow = water_sun_shadow(input.world, min(uint(lake.wind.w), SHADOW_QUALITY))
             * cloud_shadow(cloud_map, cloud_sampler, cloud_params, input.world);
         let lit = lerp(1.0, shadow, clamp(sun_intensity / 2.0, 0.0, 1.0));
         var daylight = env_irradiance(sky_atlas, sky_sampler, sky_env, float3(0.0, 1.0, 0.0)) * admission;
+        // The baked light has the sun in it.
         if (in_room) { daylight = room_light.rgb * PI; }
-        let foam_light = (daylight + sun_radiance * max(dot(up, sun_direction), 0.0) * lit) * (1.0 / PI);
+        let foam_light = (daylight + sun_light * max(dot(up, sun_direction), 0.0) * lit) * (1.0 / PI);
         // Wake foam keeps only a quarter of the sun/sky tint (ninja_wake_foam_white in Coast).
         let foam_grey = 0.5 * (dot(foam_light, float3(0.2126, 0.7152, 0.0722))
             + max(foam_light.r, max(foam_light.g, foam_light.b)));
-        water = lerp(water, lerp(foam_light, float3(foam_grey), 0.75), saturate(ninja.z));
+        water = lerp(water, lerp(foam_light, float3(foam_grey), 0.75), foam);
     }
     if (lake.offset.z > 0.5) { water = aerial_apply(water, input.world); }
     if (twPonlaiHazeParams.flags.x > 0.5 && !in_room && !below && admission > 0.0) {
-        water = ponlaiSeaHaze(water, -view, length(camera.position - input.world), camera.position.y, 1.0, sky_sampler);
+        water = lerp(water, ponlaiSeaHaze(water, -view, length(camera.position - input.world), camera.position.y, 1.0, sky_sampler),
+            smoothstep(0.0, 0.2, admission));
     }
     // The ungraded map shows through what the fog, the mirror and the foam leave of the refraction.
-    let seen = dot(through, float3(1.0 / 3.0)) * (1.0 - fresnel) * (1.0 - saturate(ninja.z)) * (1.0 - shelf);
-    return float4(djkWaterGrade(water, float3(0.0), 1.0 - seen, sky_sampler), 1.0);
+    let seen = dot(through, float3(1.0 / 3.0)) * (1.0 - fresnel) * (1.0 - foam) * (1.0 - shelf);
+    water = djkWaterGrade(water, float3(0.0), 1.0 - seen, sky_sampler);
+#ifdef LAKE_GLOW
+    // After the grade, which would take the blue out of it. Only under open sky: night does not reach a room.
+    let bed = behind.open ? 100.0 : max(input.world.y - behind.height, 0.0);
+    water += waterGlow(input.world.xz, max(length(fwidth(input.world.xz)), 1e-4), bed, foam,
+        length(wake.rg) + length(ninja.xy) + 0.5 * length(wake.ba), camera.time)
+        * (lake.gale_foam.w * admission * exp(length(camera.position - input.world) * -0.0017));
+#endif
+    return float4(water, 1.0);
 }
 bool jka_water_is_admitted_exterior(float2 grid) {
 let p = grid * jka_boundary.scale.x;
@@ -1351,9 +1372,60 @@ if (jka_boundary.sky_uv.z <= 0.0) { return false; }
     let above = djk_select(cover.y, cover.x, cover.x > height);
     return above > height && above < height + JKA_WATER_COVER_REACH;
 }
+// How much of the sky lights the water here: soft under platforms and bridges, 0 in a closed room.
 float jka_water_sky_admission(float2 grid) {
 if (jka_water_is_admitted_exterior(grid)) { return 1.0; }
+    let uv = (grid * jka_boundary.scale.x - jka_boundary.sky_uv.xy) * jka_boundary.sky_uv.zw;
+    if (jka_boundary.sky_uv.z > 0.0 && all(uv >= float2(0.0)) && all(uv < float2(1.0))) {
+        let share = jka_sky_share.SampleLevel(mask_sampler, uv, 0.0).xy;
+        if (share.y > 0.05) { return saturate(share.x / share.y); }
+    }
     return djk_select(1.0, 0.0, jka_water_covered(grid, jka_boundary.sky_plane.x + 8.0));
+}
+// Whether a roof `over` units above the water covers the cell.
+float jka_roof_at(int2 cell, float over) {
+    let cover = jka_sky_roof.Load(int3(cell, 0)).xy - jka_boundary.sky_plane.x;
+    return any(abs(cover - over) < float2(24.0)) ? 1.0 : 0.0;
+}
+// How much of the sun comes past the roofs, along its own direction, where `sky` of the sky is seen. Only overhangs
+// cast here, by the map's weather grid; walls do not.
+float jka_water_sun_admission(float2 grid, float sky) {
+    if (sky <= 0.0 || sky > 0.998 || jka_boundary.sky_uv.z <= 0.0) { return sky > 0.0 ? 1.0 : 0.0; }
+    let towards = lake.light_direction_intensity.xyz;
+    let size = float2(textureDimensions(jka_sky_roof));
+    let to_cells = jka_boundary.sky_uv.zw * size;
+    let from = (grid * jka_boundary.scale.x - jka_boundary.sky_uv.xy) * to_cells;
+    let slope = towards.xz / max(towards.y, 0.05) * to_cells;
+    var blocked = 0.0;
+    var last = -1.0;
+    var height = 8.0;
+    for (var i = 0; i < 15 && blocked < 1.0; i += 1) {
+        let at = from + slope * height;
+        height *= 1.48;
+        if (any(at < float2(0.0)) || any(at >= size)) { break; }
+        let cover = jka_sky_roof.Load(int3(int2(at), 0)).xy - jka_boundary.sky_plane.x;
+        let over = cover.x > 8.0 ? cover.x : cover.y;
+        if (over <= 8.0 || over >= JKA_WATER_COVER_REACH || abs(over - last) < 1.0) { continue; }
+        last = over;
+        // Where the sun's ray is at that roof's height: its cells there, smoothed (a quadratic spline over 3x3).
+        let hit = from + slope * over;
+        let cell = floor(hit);
+        let f = hit - cell;
+        let w0 = 0.5 * (1.0 - f) * (1.0 - f);
+        let w2 = 0.5 * f * f;
+        let w1 = 1.0 - w0 - w2;
+        let wx = float3(w0.x, w1.x, w2.x);
+        let wy = float3(w0.y, w1.y, w2.y);
+        var covered = 0.0;
+        for (var y = 0; y < 3; y += 1) {
+            for (var x = 0; x < 3; x += 1) {
+                covered += wx[x] * wy[y] * jka_roof_at(int2(cell) + int2(x - 1, y - 1), over);
+            }
+        }
+        // The march finds a roof from inside its edge only, so the soft edge lies inside too.
+        blocked = max(blocked, smoothstep(0.4, 1.0, covered));
+    }
+    return (1.0 - blocked) * smoothstep(0.0, 0.2, sky);
 }
 bool jka_water_contains(float2 grid) {
 if (jka_boundary.counts.w == 2u) { return true; }

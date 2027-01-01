@@ -106,6 +106,12 @@ fn q3map2_light_color(name: &str, shader: &Shader,
     shader.light_image.as_deref().and_then(|image| image_color(image, assets))
         .or_else(|| shader.sky_box.as_ref().and_then(|base| image_color(&format!("{base}_up"), assets)))
         .or_else(|| image_color(name, assets))
+        // Not q3map2: retail paks omit some compiler-only light images
+        // (textures/taspir/lava00). Same visible-image fallback as `SurfaceLight`.
+        .or_else(|| shader.stages.iter().filter(|_| !shader.sky)
+            .map(|stage| stage.image.as_str())
+            .find(|image| !image.is_empty() && !image.starts_with('$'))
+            .and_then(|image| image_color(image, assets)))
 }
 
 /// q3map2 area-light radiance in engine light units.

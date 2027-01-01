@@ -134,7 +134,7 @@ fn skin(bones: &[Bone], v: &Ghoul2GpuVertex) -> Vec3 {
     let p = Vec3::from_array(v.position);
     v.bone_indices.iter().zip(&v.weights).take(v.weight_count as usize).map(|(&j, &w)| { let b = &bones[j as usize]; (b.m * p + b.t) * w }).sum()
 }
-fn half(v: u16) -> f32 {
+pub(super) fn half(v: u16) -> f32 {
     let sign = if v >> 15 != 0 { -1.0 } else { 1.0 };
     let (exponent, fraction) = (i32::from(v >> 10 & 31), f32::from(v & 1023) / 1024.0);
     sign * if exponent == 0 { fraction * 2.0_f32.powi(-14) } else { (1.0 + fraction) * 2.0_f32.powi(exponent - 15) }

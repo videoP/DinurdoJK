@@ -7,6 +7,8 @@ use spirv_tools::{val::Validator, TargetEnv};
 
 #[path = "slang_stage_ram.rs"]
 pub mod slang_stage_ram;
+#[path = "shader_cache_files.rs"]
+pub mod shader_cache_files;
 
 #[cfg(windows)]
 #[path = "slang_dx12.rs"]
@@ -188,11 +190,12 @@ pub fn validate_khronos(words: &[u32]) -> Result<(), String> {
 
 pub fn install_cache_root(base: &Path) -> Result<(), String> {
     let isolated = crate::pipeline_cache::shader_test_root(base)?;
+    let live = isolated.is_none();
     let root = isolated.unwrap_or_else(|| jka_assets::pk3::dinurdojk_cache_directory(base)).join("world_spirv");
     if std::env::var_os("DINURDOJK_VK_CACHE_TEST_ROOT").is_some() {
         eprintln!("[SHADER PROFILE] isolated world cache={}", root.display());
     }
-    let _ = CACHE_ROOT.set(root);
+    if CACHE_ROOT.set(root.clone()).is_ok() && live { shader_cache_files::tidy(root); }
     Ok(())
 }
 
@@ -219,13 +222,14 @@ fn read_cache(path: &Path, id: &[u8; 32]) -> Option<Vec<u8>> {
 
 fn read_stage_cache(path: &Path, id: &[u8; 32], linked: Option<&[u8; 32]>) -> Option<(Vec<u8>, bool)> {
     let _profile = crate::slang_runtime::ShaderProfile::new("spv.read_checksum");
-    let mut bytes = std::fs::read(path).ok()?;
-    let data_len = bytes.len().checked_sub(32)?;
-    let (data, checksum) = bytes.split_at(data_len);
-    let is_linked = cache_checksum(id, data).as_slice() != checksum;
-    if is_linked && cache_checksum(linked?, data).as_slice() != checksum { return None; }
-    bytes.truncate(data_len);
-    Some((bytes, is_linked))
+    let file = std::fs::read(path).ok()?;
+    let packed = shader_cache_files::is_packed(&file);
+    let (data, checksum) = shader_cache_files::unpack(file)?;
+    let is_linked = cache_checksum(id, &data) != checksum;
+    if is_linked && cache_checksum(linked?, &data) != checksum { return None; }
+    if packed { shader_cache_files::touch(path); }
+    else if let Ok(file) = shader_cache_files::pack(&data, &checksum) { write_file(path, &file); }
+    Some((data, is_linked))
 }
 
 fn read_stage_words(path: &Path, id: &[u8; 32], linked: Option<&[u8; 32]>) -> Option<(Vec<u32>, bool)> {
@@ -236,19 +240,21 @@ fn read_stage_words(path: &Path, id: &[u8; 32], linked: Option<&[u8; 32]>) -> Op
         .collect::<Vec<_>>();
     (words.first() == Some(&0x0723_0203)).then_some((words, is_linked))
 }
-fn persist_cache(path: &Path, id: &[u8; 32], mut bytes: Vec<u8>) -> bool {
+fn persist_cache(path: &Path, id: &[u8; 32], bytes: Vec<u8>) -> bool {
     let _profile = crate::slang_runtime::ShaderProfile::new("spv.persist");
     if let Some(parent) = path.parent() {
         if std::fs::create_dir_all(parent).is_err() { return false; }
     }
-    let checksum = cache_checksum(id, &bytes);
-    bytes.extend_from_slice(&checksum);
-    // Atomic publication keeps incomplete writes out of future lookups.
+    shader_cache_files::pack(&bytes, &cache_checksum(id, &bytes)).is_ok_and(|file| write_file(path, &file))
+}
+
+/// Atomic publication keeps incomplete writes out of future lookups.
+fn write_file(path: &Path, bytes: &[u8]) -> bool {
     let thread_id = format!("{:?}", std::thread::current().id())
         .replace('(', "_").replace(')', "");
     let extension = path.extension().and_then(|ext| ext.to_str()).unwrap_or_default();
     let temporary = path.with_extension(format!("{extension}.{}.{thread_id}.tmp", std::process::id()));
-    let saved = std::fs::write(&temporary, &bytes)
+    let saved = std::fs::write(&temporary, bytes)
         .and_then(|()| std::fs::rename(&temporary, path)).is_ok();
     let _ = std::fs::remove_file(temporary);
     saved

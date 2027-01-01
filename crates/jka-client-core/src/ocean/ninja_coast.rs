@@ -35,7 +35,7 @@ pub(super) const EXTENT_M: f32 = 100.0;
 /// Ninja Optimized's solver cells per axis = the reference's / this.
 const OPTIMIZED_SOLVER_DIVISOR: u32 = 2;
 const CM_PER_UNIT: f32 = 100.0 / OCEAN_UNITS_PER_METER;
-/// The window follows the clipmap centre once it is this many capture cells
+/// The window follows the mesh centre once it is this many capture cells
 /// (~1 m) away; smaller moves keep the bed upload off most frames.
 const FOLLOW_CELLS: i32 = 5;
 const CLAMP_TO_ACTOR_CM: f32 = jka_ninja::COAST_CLAMP_CM - jka_ninja::COAST_SIM_Z_CM;
@@ -545,6 +545,14 @@ impl Renderer {
         self.sim_shown[index] && self.water_distance[index].is_finite()
     }
 
+    /// The window whose share of the sim is not 0 (ninja_coast_surface.wgsl `ninja_domain_share`).
+    pub fn displaced(&self, index: usize) -> Option<[f64; 4]> {
+        let slot = self.slots[index].as_ref().filter(|_| self.sim_displaces(index))?;
+        let [x, z] = slot.center.map(f64::from);
+        let half = f64::from(EXTENT_M) * 0.5;
+        Some([x - half, z - half, x + half, z + half])
+    }
+
     pub fn eye_source(&self, index: usize) -> Option<&wgpu::Buffer> {
         if self.epoch != timeline_epoch() { return None; }
         let slot = self.slots.get(index)?.as_ref()?;
@@ -566,7 +574,7 @@ impl Renderer {
         let (Some(a), Some(source)) = (self.assets.as_ref(), self.source.as_ref()) else { return Ok(()) };
         // Sim attached to the camera (reference: "SIM ATTACHED TO PAWN, MOVING
         // RANGE: INFINITE"): a world-cell-aligned window that follows the
-        // clipmap centre by whole capture cells, keeping its history.
+        // mesh centre by whole capture cells, keeping its history.
         let (resolution, vd) = sim_resolution(a.authority.resolution, self.optimized);
         let n = resolution / 4;
         let cell = EXTENT_M * OCEAN_UNITS_PER_METER / n as f32;

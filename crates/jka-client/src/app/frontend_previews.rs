@@ -1832,8 +1832,9 @@ impl App {
             return;
         };
         let policy = PlayerViewPolicyState::from_entity_view(entity_view, player_view.legs_timer);
+        let view_rule = self.view_rule();
         let render_third_person = mode == JoinMode::Player
-            && rendering_third_person(self.third_person, self.fpls_mode != 0 || self.spearfishing.active(), policy);
+            && rendering_third_person(view_rule.0, view_rule.1, policy);
         let first_person_saber = mode == JoinMode::Player
             && !render_third_person
             && self.fpls_mode != 0

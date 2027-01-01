@@ -136,6 +136,8 @@ pub(in crate::app) struct GameSession {
     pub(in crate::app) snow_impacts: Arc<Vec<crate::weather::melt_impacts::MeltImpact>>,
     // Non-player native collider sources exclusively for the Ninja painter.
     pub(in crate::app) ninja_entities: Option<Arc<Vec<jka_river::river_ninja::ActorSample>>>,
+    /// The vehicles of this frame, for their water wakes and vortices.
+    pub(in crate::app) vehicle_fx: Option<Arc<crate::vehicle_fx::VehicleFrame>>,
     /// japro sailing weapon ripples, emitted into `ninja_entities` as shared-wake points.
     pub(in crate::app) water_impacts: super::water_impacts::WaterImpacts,
     pub(in crate::app) ocean_interaction_enabled: bool,
@@ -150,6 +152,8 @@ pub(in crate::app) struct GameSession {
     /// Live per-frame client-only viewmodel controls; independent of server snapshots.
     pub(in crate::app) view_weapon: crate::camera::ViewWeaponSettings,
     pub(in crate::app) fishing_active: bool,
+    /// Grabbing a landed fish: first person with the player's own bare hands.
+    pub(in crate::app) fishing_grab: bool,
     /// 0..1 while the camera follows a player under Force Speed (cg_speedTrail 2),
     /// and the server time it was last advanced.
     pub(in crate::app) speed_blur: (f32, i32),

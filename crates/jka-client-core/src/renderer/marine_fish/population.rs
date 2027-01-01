@@ -21,6 +21,10 @@ const LARGE: f32 = 0.85;
 const RAYS: usize = 32;
 // Furthest a frightened fish leaves its path (m), and how quickly it returns (rad/s).
 pub(super) const DRIFT: f32 = 8.0;
+/// A shot frightens fish this far (m) from the diver. They react after the shortest to the longest time, and dart this long.
+const ALARM_REACH: f32 = 10.0;
+const ALARM_REACTION: (f32, f32) = (0.08, 0.28);
+const ALARM_SECONDS: f32 = 0.5;
 const CALM: f32 = 0.6;
 
 // A fixed map-space raster per authored water surface, not a camera-centred window.
@@ -388,26 +392,42 @@ impl Population {
         let sp=SPECIES[self.groups[g].sp];let f=&self.fish[i];
         time*f64::from(sp.freq[0])+s*f64::from(sp.freq[1]*sp.cruise)+f64::from(f.beat+f.extra)
     }
-    /// Moves a fish away from `scare` and back towards its path. Returns the path position, displaced position and start of an escape burst.
-    pub fn advance(&mut self, g: usize, i: usize, s: f64, dt: f32, scare: &[Vec3], fresh: bool) -> (Vec3,Vec3,bool) {
+    /// Moves a fish away from `scare` (eyes, and how many times further than usual they frighten) and back towards its path. Returns the path position, displaced position and start of an escape burst.
+    pub fn advance(&mut self, g: usize, i: usize, s: f64, dt: f32, scare: &[(Vec3,f32)], alarm: Option<super::Alarm>, fresh: bool) -> (Vec3,Vec3,bool) {
         let base=self.at(&self.groups[g],&self.fish[i],s);
         let sp=SPECIES[self.groups[g].sp];
         let f=&mut self.fish[i];
         if fresh {f.drift=Vec3::ZERO;f.rush=Vec3::ZERO;f.heading=Vec3::ZERO;f.steering=Default::default();f.bend=0.0;f.shown=1.0;}
-        let scale=f.length*U;let reach=sp.flee*U;
+        let scale=f.length*U;
         let mut push=Vec3::ZERO;
-        for &eye in scare {
+        for &(eye,wary) in scare {
+            let reach=sp.flee*wary*U;
             let away=base+f.drift-eye;let distance=away.length();
             if distance<reach {
                 let k=1.0-distance/reach;let d=away.normalize_or_zero();
                 push+=Vec3::new(d.x,d.y*0.4,d.z)*(k*k*12.0+k*3.0)*sp.accel*scale;
             }
         }
+        let mut burst=sp.burst;
+        if let Some(alarm)=alarm.filter(|_|sp.flee>0.0) {
+            // Every fish has its own reaction time. Then it darts out of the way of the spear, and off.
+            let t=alarm.age-(ALARM_REACTION.0+(ALARM_REACTION.1-ALARM_REACTION.0)*f.seed);
+            let away=base+f.drift-alarm.at;
+            if (0.0..ALARM_SECONDS).contains(&t) && away.length()<ALARM_REACH*U {
+                let beside=away-alarm.along*away.dot(alarm.along);
+                // One right on the line goes to the side its seed says.
+                let side=Vec3::Y.cross(alarm.along).normalize_or(Vec3::X)*if f.seed*16.0%1.0<0.5 {1.0}else{-1.0};
+                let flat=Vec3::new(beside.x,beside.y*0.5,beside.z);
+                let d=(flat+side*0.1*U).normalize_or(side)+alarm.along*0.4;
+                burst*=1.6;
+                push+=d.normalize_or(side)*burst*scale*12.0;
+            }
+        }
         if push==Vec3::ZERO && f.drift==Vec3::ZERO && f.rush==Vec3::ZERO {return (base,base,false);}
         let threshold = (super::INK_SPEED * scale).powi(2);
         let starting = push != Vec3::ZERO && f.rush.length_squared() <= threshold;
         f.rush+=(push-f.drift*(CALM*CALM)-f.rush*(2.0*CALM))*dt;
-        f.rush=f.rush.clamp_length_max(sp.burst*scale);
+        f.rush=f.rush.clamp_length_max(burst*scale);
         f.drift=(f.drift+f.rush*dt).clamp_length_max(DRIFT*U);
         f.extra+=sp.freq[1]*f.rush.length()/scale*dt;
         if push==Vec3::ZERO && f.drift.length()<0.005*U && f.rush.length()<0.005*U {f.drift=Vec3::ZERO;f.rush=Vec3::ZERO;}
@@ -494,13 +514,13 @@ mod tests {
     fn a_scared_fish_returns_to_the_shared_path() {
         let mut tiles=pool(40,8.0,7);
         let p=&mut tiles[0];
-        let (base,_,_)=p.advance(0,0,0.0,0.05,&[],true);
+        let (base,_,_)=p.advance(0,0,0.0,0.05,&[],None,true);
         let eye=base+Vec3::new(0.5*U,0.0,0.0);
-        for _ in 0..40 {p.advance(0,0,0.0,0.05,&[eye],false);}
-        let (base,now,_)=p.advance(0,0,0.0,0.05,&[eye],false);
+        for _ in 0..40 {p.advance(0,0,0.0,0.05,&[(eye,1.0)],None,false);}
+        let (base,now,_)=p.advance(0,0,0.0,0.05,&[(eye,1.0)],None,false);
         assert!(now.distance(base)>0.05*U);
-        for _ in 0..1200 {p.advance(0,0,0.0,0.05,&[],false);}
-        let (base,now,_)=p.advance(0,0,0.0,0.05,&[],false);
+        for _ in 0..1200 {p.advance(0,0,0.0,0.05,&[],None,false);}
+        let (base,now,_)=p.advance(0,0,0.0,0.05,&[],None,false);
         assert_eq!(base,now);
     }
 }

@@ -426,6 +426,19 @@ impl App {
         let size = window.inner_size();
         let l = demo_browser::layout(size.width, size.height);
         let point = [self.cursor_position.0 as f32, self.cursor_position.1 as f32];
+        // The neon footer (BACK / QUIT) hit-tests in egui: keep its pointer
+        // current and leave clicks below the browser to it.
+        if matches!(event, WindowEvent::CursorMoved { .. }) {
+            if let (Some(window), Some(state)) = (self.window.as_ref(), self.egui_state.as_mut()) {
+                self.egui_repaint_requested |= state.on_window_event(window, event).repaint;
+            }
+        }
+        if self.demo_scroll_drag.is_none() && !flex::contains(l.outer, point)
+            && point[1] >= self.frontend_footer_top(size.height)
+            && matches!(event, WindowEvent::MouseInput { .. } | WindowEvent::MouseWheel { .. })
+        {
+            return false;
+        }
         match event {
             WindowEvent::CursorMoved { position, .. } => {
                 if let Some((pane, drag)) = self.demo_scroll_drag {

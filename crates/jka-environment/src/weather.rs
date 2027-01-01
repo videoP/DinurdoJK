@@ -30,7 +30,7 @@ pub fn full_brightness(color: [f32; 3]) -> [f32; 3] {
     if peak > 1e-4 { color.map(|c| c.max(0.0) / peak) } else { [1.0; 3] }
 }
 pub use cpu_field::CpuField;
-pub use ground_debris::{GroundDebrisFrame, GroundDebrisSystem};
+pub use ground_debris::{DebrisWhirl, GroundDebrisFrame, GroundDebrisSystem};
 
 pub struct WeatherSystem {
     pub rain: RainSystem,

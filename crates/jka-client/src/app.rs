@@ -79,6 +79,7 @@ pub(crate) use quality::preset_cfg_lines;
 mod session;
 mod settings;
 mod siege;
+mod native_dialog;
 mod text_input;
 #[cfg(windows)]
 pub(crate) mod alt_codes;
@@ -322,6 +323,7 @@ pub struct App {
     neon_chrome_sent: Option<crate::neon_menu::ChromeFrame>,
     /// Confirmation for QUIT in the shared frontend footer.
     frontend_quit_confirmation: bool,
+    native_dialog: native_dialog::State,
     solo_maps: Vec<SoloMapEntry>,
     /// Version-keyed BSP lists requested by jk2_devmap, separate from the Solo page selection.
     /// An empty entry also marks a pending or unavailable catalog until FS refresh.

@@ -296,7 +296,9 @@ let n = fluid_up_normal(normal);
         
         wpo = n * (clamp(tile_density, 0.0, 1.0) - 0.5) * 24.0;
     } else {
-        wpo = ninja_lava_wpo_cm(FLUID_IDLE_SIM.b, tile_density, n);
+        // The deeper relief only where the lava is deep enough for its troughs.
+        wpo = lava_relief_cm(lava_pool_material(), FLUID_IDLE_SIM.b, tile_density, n,
+            smoothstep(FLUID_RELIEF_DEPTH_CM, 2.0 * FLUID_RELIEF_DEPTH_CM, depth_cm));
     }
     let world_cm = base_cm + wpo * smoothstep(0.0, FLUID_RELIEF_DEPTH_CM, depth_cm) + float3(0.0, 0.0, event.x);
     let render = float3(world_cm.x, world_cm.z, -world_cm.y) / LAVA_CM_PER_UNIT;
@@ -306,6 +308,8 @@ let n = fluid_up_normal(normal);
     djk_out.ambient = ambient.rgb;
     djk_out.directed = directed.rgb;
     djk_out.light_dir = fluid_octahedral_decode(float2(ambient.w, directed.w));
+    lava_relight(render, djk_out.ambient, djk_out.directed, djk_out.light_dir);
+    djk_out.ambient += lava_melt_light(base_cm.xy);
     djk_out.normal = n;
     djk_out.lookup = lookup;
     djk_out.base_z = base_cm.z;
@@ -478,14 +482,13 @@ let velocity_cm_s = field.zw * FLUID_LAVA_PER_RIVER;
         
         var sim = FLUID_IDLE_SIM;
         sim = float4(velocity_cm_s / fluid_velocity_unit(ninja_lava_flow_params()), sim.b, sim.a);
-        s = ninja_lava_surface_with_sim(lava_flow, lava_flow_sampler, lava_tile, lava_tile_sampler,
-            sim, FLUID_IDLE_SIM_NORMAL,
+        s = lava_material(sim, FLUID_IDLE_SIM_NORMAL,
             djk_make_NinjaLavaInputs(in.world_cm.xy + in.flow_shift, lava.time_origin.x, float2(0.0), sign, lava.window.y));
         let crust = 1.0 - saturate(s.base_color.r / NINJA_LAVA_COLOR2.r);
         let activity = fluid_events_heat(in.world_cm.xy, depth_cm, crust);
         let molten = NINJA_LAVA_COLOR2 * lerp(0.2, 0.65, activity.y) * activity.x;
         s.base_color = max(s.base_color, molten);
-        s.emissive = max(s.emissive, molten * NINJA_LAVA_EMISSIVE_MULT);
+        s.emissive = max(s.emissive, molten * lava_emissive_mult());
         s.normal_ts -= float3(event.yz, 0.0) * sign;
     }
     

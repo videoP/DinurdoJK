@@ -15,6 +15,8 @@ struct GroundDebrisSim {
     float4 collision_uv; // weather heightfield: min X/Z, inverse extent X/Z
     uint4 counts;        // slots that may lift, ground points, heightfield width, height
     uint4 step;          // tick, slots
+    float4 whirl;        // a tornado: foot X/Z, radius of its strongest wind, that wind (negative the other way about)
+    float4 whirl_reach;  // x where it ends, 0 = none
 };
 
 [[vk::binding(0, 0)]] RWStructuredBuffer<GroundDebrisParticle> particles;
@@ -69,6 +71,18 @@ float2 local_wind(float2 world_xz) {
         * (speed * lerp(0.75, 1.25, strength));
 }
 
+// A tornado's wind near the ground: around its foot, inward, and up around its core.
+float3 whirl_wind(float2 world_xz) {
+    let from_foot = world_xz - sim.whirl.xy;
+    let r = max(length(from_foot), 1.0);
+    if (r >= sim.whirl_reach.x) { return float3(0.0); }
+    let core = max(sim.whirl.z, 1.0);
+    let share = (r < core ? r / core : pow(core / r, 0.7)) * (1.0 - smoothstep(0.7, 1.0, r / sim.whirl_reach.x));
+    let out_dir = from_foot / r;
+    let along = float2(out_dir.y, -out_dir.x) * sim.whirl.w * share - out_dir * (abs(sim.whirl.w) * share * 0.35 * smoothstep(0.3, 1.2, r / core));
+    return float3(along.x, abs(sim.whirl.w) * 0.45 * share * share, along.y);
+}
+
 // Highest rain cover over a point.
 float cover_height(float3 position) {
     let size = sim.counts.zw;
@@ -91,7 +105,7 @@ GroundDebrisParticle lift_off(uint seed) {
         + float3(cos(angle), 0.0, sin(angle)) * (12.0 * hash01(seed ^ 0xa4093822u)) + float3(0.0, 1.0, 0.0);
     let kind = root.look >> 24u;
     let motion = ground_motion(kind);
-    let wind = local_wind(position.xz);
+    let wind = local_wind(position.xz) + whirl_wind(position.xz).xz;
     let gust = saturate((length(wind) - motion.lift.x) / (motion.lift.y - motion.lift.x));
     if (hash01(seed ^ 0x299f31d0u) >= gust) { return p; }
     if (cover_height(position) > position.y + 24.0) { return p; }
@@ -120,7 +134,8 @@ void cs_main(uint3 id : SV_DispatchThreadID) {
     let motion = ground_motion(p.look.x >> 24u);
     let seed = p.look.y;
     let own = hash01(seed ^ 0x38d01377u);
-    let wind = local_wind(p.position_age.xz);
+    let whirl = whirl_wind(p.position_age.xz);
+    let wind = local_wind(p.position_age.xz) + whirl.xz;
     let speed = length(wind);
     let age = p.position_age.w + dt;
     let phase = own * TAU + age * lerp(2.0, 4.5, own);
@@ -128,7 +143,7 @@ void cs_main(uint3 id : SV_DispatchThreadID) {
     let updraft = sin(phase * 0.63 + own * 11.0) * min(speed * 0.16, motion.fall * 1.4);
     let follow = 1.0 - exp(-dt * motion.follow * lerp(0.7, 1.3, own));
     var velocity = p.velocity_life.xyz;
-    let air = float3(wind.x + flutter.x, updraft - motion.fall, wind.y + flutter.y);
+    let air = float3(wind.x + flutter.x, updraft + whirl.y - motion.fall, wind.y + flutter.y);
     velocity = lerp(velocity, air, float3(follow));
     var position = p.position_age.xyz + velocity * dt;
 

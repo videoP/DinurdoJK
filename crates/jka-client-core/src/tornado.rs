@@ -68,11 +68,17 @@ pub struct TornadoLook {
     /// Spread of the cloud around its top.
     pub cloud: f32,
     pub speed: f32,
+    /// Of the smoke that whirls over the ground into its foot, and of the pieces it carries round.
+    pub smoke: f32,
+    pub smoke_width: f32,
+    pub smoke_height: f32,
+    pub debris: f32,
 }
 impl Default for TornadoLook {
     fn default() -> Self {
         Self { width: 1.0, height: 1.0, taper: 0.75, flare: 1.0, bend: 1.0, bend_length: 1.0, wander: 1.0, bulge: 1.0,
-            dust: 1.0, fade: 0.5, cloud: 1.0, speed: 1.0 }
+            dust: 1.0, fade: 0.5, cloud: 1.0, speed: 1.0, smoke: 1.0, smoke_width: 1.0,
+            smoke_height: 1.0, debris: 1.0 }
     }
 }
 impl TornadoLook {
@@ -128,6 +134,13 @@ impl TornadoFrame {
     pub fn girth(&self) -> f32 {
         let authored = (self.core_radius / self.units() / FILM_WAIST).clamp(0.2, 1.3);
         1.0 + (authored - 1.0) * self.over_water
+    }
+    /// How far the smoke at its foot reaches on land and how high, the original's metres.
+    pub fn smoke_size(&self) -> [f32; 2] {
+        let foot = 200.0 * self.look.width * (1.0 - self.look.taper).max(0.04) * self.girth();
+        let reach = (3.0 * foot + 44.0).min(525.0);
+        // Above 300 the ground no longer lifts it.
+        [reach * self.look.smoke_width, ((reach * 0.67).min(204.0) * self.look.smoke_height).min(300.0)]
     }
     /// A smaller storm turns faster, as the square root of its size.
     pub fn speed(&self) -> f64 { f64::from(OCEAN_UNITS_PER_METER / self.units()).sqrt().clamp(0.3, 6.0) * f64::from(self.look.speed) }

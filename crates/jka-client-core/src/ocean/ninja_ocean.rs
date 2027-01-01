@@ -3,7 +3,7 @@
 //! coordinate transforms, resources and render scheduling.
 use jka_ninja::{OceanDesc, OceanField, OceanFrame, WAKE_MAX_TRACKS as MAX_TRACKS};
 use jka_river::river_ninja::{ActorHistory, ActorSample, checked_scope, timeline_epoch, water_points};
-use blue_water_gpu::{geometry, ninja_surface::SurfaceLayouts, shader_composer};
+use blue_water_gpu::{cdlod, ninja_surface::SurfaceLayouts, shader_composer};
 use super::{OCEAN_MAX_SURFACES, OCEAN_UNITS_PER_METER};
 
 const EXTENT_M: f32 = 300.0;
@@ -102,7 +102,7 @@ pub(super) struct Renderer {
     format:wgpu::TextureFormat,samples:u32,
 }
 pub(super) fn draw_pipeline(device:&wgpu::Device,layout:&wgpu::PipelineLayout,shader:&wgpu::ShaderModule,format:wgpu::TextureFormat,samples:u32,wire:bool)->wgpu::RenderPipeline{
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor{label:Some("Ocean2 native surface"),layout:Some(layout),vertex:wgpu::VertexState{module:shader,entry_point:Some("vertex"),compilation_options:Default::default(),buffers:&[Some(geometry::OceanVertex::LAYOUT)]},fragment:Some(wgpu::FragmentState{module:shader,entry_point:Some(if wire{"ninja_wire"}else{"fragment"}),compilation_options:Default::default(),targets:&[Some(format.into())]}),primitive:wgpu::PrimitiveState{topology:wgpu::PrimitiveTopology::TriangleList,front_face:wgpu::FrontFace::Ccw,cull_mode:None,polygon_mode:if wire{wgpu::PolygonMode::Line}else{wgpu::PolygonMode::Fill},..Default::default()},depth_stencil:Some(wgpu::DepthStencilState{format:wgpu::TextureFormat::Depth32Float,depth_write_enabled:Some(!wire),depth_compare:Some(if wire{wgpu::CompareFunction::Always}else{wgpu::CompareFunction::GreaterEqual}),stencil:Default::default(),bias:Default::default()}),multisample:wgpu::MultisampleState{count:samples,..Default::default()},multiview_mask:None,cache:None})
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor{label:Some("Ocean2 native surface"),layout:Some(layout),vertex:wgpu::VertexState{module:shader,entry_point:Some("vertex"),compilation_options:Default::default(),buffers:&[Some(cdlod::GRID_LAYOUT),Some(cdlod::NODE_LAYOUT)]},fragment:Some(wgpu::FragmentState{module:shader,entry_point:Some(if wire{"ninja_wire"}else{"fragment"}),compilation_options:Default::default(),targets:&[Some(format.into())]}),primitive:wgpu::PrimitiveState{topology:wgpu::PrimitiveTopology::TriangleList,front_face:wgpu::FrontFace::Ccw,cull_mode:None,polygon_mode:if wire{wgpu::PolygonMode::Line}else{wgpu::PolygonMode::Fill},..Default::default()},depth_stencil:Some(wgpu::DepthStencilState{format:wgpu::TextureFormat::Depth32Float,depth_write_enabled:Some(!wire),depth_compare:Some(if wire{wgpu::CompareFunction::Always}else{wgpu::CompareFunction::GreaterEqual}),stencil:Default::default(),bias:Default::default()}),multisample:wgpu::MultisampleState{count:samples,..Default::default()},multiview_mask:None,cache:None})
 }
 impl Renderer {
     pub fn new(device:&wgpu::Device,queue:&wgpu::Queue,base:&SurfaceLayouts,format:wgpu::TextureFormat,samples:u32,steps:u32,ssr:bool)->Result<Self,String>{
@@ -255,8 +255,9 @@ impl Surface {
     pub fn group(&self,index:usize)->Option<&wgpu::BindGroup>{each!(self,r=>r.group(index))}
     /// Coast wet-map receiver can affect a pixel this frame (eye low enough).
     pub fn wet_visible(&self,index:usize)->bool{match self{Self::Coast(r)=>r.wet_visible(index),Self::Ocean2(_)=>false}}
-    /// The Ninja sim can displace pool `index`'s vertices (Ocean2: always, its WPO covers its domain).
-    pub fn sim_displaces(&self,index:usize)->bool{match self{Self::Coast(r)=>r.sim_displaces(index),Self::Ocean2(_)=>true}}
+    /// Where the sim can displace pool `index`'s vertices, `[x0, z0, x1, z1]` in native metres; None: nowhere.
+    /// Ocean2's WPO covers its domain: everywhere.
+    pub fn displaced(&self,index:usize)->Option<[f64;4]>{match self{Self::Coast(r)=>r.displaced(index),Self::Ocean2(_)=>Some([f64::NEG_INFINITY,f64::NEG_INFINITY,f64::INFINITY,f64::INFINITY])}}
     /// Coast whitewater sprites drawn after the pool's surface; Ocean2 has none.
     pub fn whitewater(&self,index:usize)->Option<(&wgpu::RenderPipeline,&wgpu::BindGroup,&wgpu::Buffer)>{match self{Self::Coast(r)=>r.whitewater(index),Self::Ocean2(_)=>None}}
     pub fn eye_source(&self,index:usize)->Option<&wgpu::Buffer>{each!(self,r=>r.eye_source(index))}

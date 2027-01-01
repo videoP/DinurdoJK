@@ -1,15 +1,35 @@
-//! River fast-solve convergence: occasional GPU state comparisons and a tiny
-//! *asynchronous* readback. No per-step overhead, no blocking GPU waits, and
-//! no measurement resources at all once the river has settled to 1x.
+//! Steady-flow detection for every river: occasional GPU state comparisons and
+//! a tiny *asynchronous* readback. No per-step overhead and no blocking GPU
+//! waits. It answers two questions, one after the other: is the flow solved
+//! (fast solving ends, a map river may be shown), and has it settled for good
+//! (the solver stops until something disturbs the water).
+use std::collections::BTreeMap;
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
 use crate::river_gpu::Simulation;
+use crate::river_tiles::{CollisionBody, SparseSimulation};
 
-pub(super) const SHADER: &str = include_str!("slang/river_solve_probe.slang");
+const DENSE_SHADER: &str = concat!(include_str!("slang/river_solve_dense.slang"), include_str!("slang/river_solve_probe.slang"));
+const POOL_SHADER: &str = concat!(include_str!("slang/river_solve_pool.slang"), include_str!("slang/river_solve_probe.slang"));
+/// Cells per side of a summarized block; tiles are whole blocks.
+const BLOCK: u32 = 8;
+const BLOCK_BYTES: u64 = 32;
 const SAMPLE_INTERVAL: Duration = Duration::from_millis(850);
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 const REQUIRED_STEADY_SAMPLES: u32 = 4;
+/// About ten seconds: what still moves then is the river's own rapids.
+const RESTLESS_SAMPLES: u32 = 10;
+/// A new flow rests once the amount of water has held for about 30 seconds.
+const REST_SAMPLES: u32 = 35;
+/// Water that was at rest before only has to lose the ripples of what touched it.
+const REST_AGAIN_SAMPLES: u32 = 6;
+const RIPPLE_TIME: Duration = Duration::from_secs(6);
+/// Change of the whole volume that still counts as held. Single places may
+/// swirl for ever: water this fast sheds eddies behind every rock.
+const REST_VOLUME_CHANGE: f64 = 0.01;
+/// A block that was dry and now holds this much on average (cm) is a front on its way.
+const FRONT_DEPTH_CM: f32 = 2.0;
 
 #[derive(Clone, Copy, Debug, Default)]
 struct FlowMetrics {
@@ -38,15 +58,112 @@ impl FlowMetrics {
     /// An authored channel starts full, so it only has to look calm: the level
     /// moves by less than about a centimetre per sample and the river is
     /// neither draining nor flooding. A share of the volume would ask too much
-    /// of a shallow stream.
-    fn presentable(self, authored_wet: f64, authored_depth_sum_cm: f64) -> bool {
+    /// of a shallow stream. Rapids never calm down: after `samples` enough of
+    /// them it is steady when its volume is.
+    fn presentable(self, authored_wet: f64, authored_depth_sum_cm: f64, samples: u32) -> bool {
         let wet = self.wet_cells.max(1.0);
+        let (depth_change, velocity_change) = if samples < RESTLESS_SAMPLES { (1.0, 10.0) }
+            else { ((self.water_depth_sum_cm / wet * 0.05).max(1.0), 120.0) };
         self.wet_cells >= authored_wet * 0.85
             && self.water_depth_sum_cm >= authored_depth_sum_cm * 0.75
             && self.water_depth_sum_cm <= authored_depth_sum_cm * 1.25
-            && self.depth_change_cm / wet < 1.0
-            && self.velocity_change_cm_s / wet < 10.0
+            && self.depth_change_cm / wet < depth_change
+            && self.velocity_change_cm_s / wet < velocity_change
     }
+}
+
+/// The hydraulic state the probe reads.
+#[derive(Clone, Copy)]
+pub(super) enum Field<'a> {
+    Dense(&'a Simulation),
+    Pool(&'a SparseSimulation),
+}
+
+/// Samples compare only while the state keeps its storage:
+/// (pool buffers, slot numbering, slots).
+type Identity = (u64, u64, u32);
+
+impl Field<'_> {
+    fn identity(self) -> Identity {
+        match self {
+            Self::Dense(_) => (0, 0, 0),
+            Self::Pool(pool) => pool.state_identity(),
+        }
+    }
+
+    /// Workgroups of one comparison.
+    fn groups(self) -> [u32; 3] {
+        match self {
+            Self::Dense(simulation) => {
+                let size = simulation.state().size();
+                [size.width.div_ceil(BLOCK), size.height.div_ceil(BLOCK), 1]
+            }
+            Self::Pool(pool) => {
+                let side = pool.lattice().tile().div_ceil(BLOCK);
+                [side, side, pool.state_identity().2]
+            }
+        }
+    }
+
+    fn block_position(self, index: usize) -> [i32; 2] {
+        let [w, h, _] = self.groups().map(|v| v as usize);
+        let (layer, at) = (index / (w * h), index % (w * h));
+        let origin = match self {
+            Self::Dense(_) => [0; 2],
+            Self::Pool(pool) => pool.slot_tile(layer as u32).map(|v| v * w as i32),
+        };
+        [origin[0] + (at % w) as i32, origin[1] + (at / w) as i32]
+    }
+}
+
+/// The water when the current steady spell began.
+struct Spell {
+    depth_sum_cm: f64,
+    /// Mean depth of each block.
+    depths: Vec<f32>,
+}
+
+impl Spell {
+    fn new(depth_sum_cm: f64, blocks: &[[f32; 8]]) -> Self {
+        Self { depth_sum_cm, depths: blocks.iter().map(|b| b[3] / (BLOCK * BLOCK) as f32).collect() }
+    }
+
+    fn holds(&self, now: &Self) -> bool {
+        now.depth_sum_cm > 1.0
+            && (now.depth_sum_cm - self.depth_sum_cm).abs() <= self.depth_sum_cm * REST_VOLUME_CHANGE
+            && self.depths.iter().zip(&now.depths).all(|(before, now)| *before > 0.01 || *now < FRONT_DEPTH_CM)
+    }
+}
+
+/// Lowest and highest water surface of every wet block (grid-local cm), to
+/// tell whether a body touches the water.
+#[derive(Default)]
+pub(super) struct Levels(BTreeMap<[i32; 2], [f32; 2]>);
+
+impl Levels {
+    pub(super) fn touches(&self, body: &CollisionBody, dx_cm: f32) -> bool {
+        let range = |a: usize| {
+            let block = |v: f32| (v / dx_cm).floor() as i32;
+            let (lo, hi) = (body.centre[a] - 0.5 * body.extent[a], body.centre[a] + 0.5 * body.extent[a]);
+            (block(lo) - 1).div_euclid(BLOCK as i32)..=(block(hi) + 1).div_euclid(BLOCK as i32)
+        };
+        let margin = 0.5 * dx_cm;
+        let (low, high) = (body.centre[2] - 0.5 * body.extent[2] - margin, body.centre[2] + 0.5 * body.extent[2] + margin);
+        range(1).any(|y| range(0).any(|x| self.0.get(&[x, y]).is_some_and(|l| l[0] <= high && l[1] >= low)))
+    }
+}
+
+pub(super) enum Event {
+    /// Steady enough to run at normal speed and to be shown.
+    Solved,
+    /// Nothing new will come of it: the solver may stop.
+    AtRest,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Goal {
+    Solved,
+    Rest,
 }
 
 enum Readback {
@@ -55,15 +172,27 @@ enum Readback {
     Mapping(Receiver<Result<(), wgpu::BufferAsyncError>>),
 }
 
-pub(super) struct SolveConvergence {
-    pipeline: wgpu::ComputePipeline,
+enum Snapshot {
+    Texture(wgpu::Texture),
+    Buffer(wgpu::Buffer),
+}
+
+/// Buffers for one set of state storage; the solver keeps its own state.
+struct Storage {
+    generation: u64,
     groups: [wgpu::BindGroup; 2],
-    snapshot: wgpu::Texture,
+    snapshot: Snapshot,
     summaries: wgpu::Buffer,
     readback: wgpu::Buffer,
-    groups_xy: [u32; 2],
-    bytes: u64,
+}
+
+pub(super) struct Probe {
+    pipeline: wgpu::ComputePipeline,
+    layout: wgpu::BindGroupLayout,
+    storage: Option<Storage>,
     readback_state: Readback,
+    /// What the outstanding sample or the snapshot was taken from.
+    sampled: Identity,
     has_snapshot: bool,
     discard_pending: bool,
     last_sample: Instant,
@@ -71,88 +200,33 @@ pub(super) struct SolveConvergence {
     last_sim_seconds: f64,
     consecutive: u32,
     samples: u32,
+    goal: Goal,
+    required: u32,
+    spell: Option<Spell>,
+    /// From the latest sample.
+    levels: Levels,
+    last_touch: Option<Instant>,
     authored_reference: Option<(f64, f64)>,
 }
 
-impl SolveConvergence {
-    pub(super) fn new(device: &wgpu::Device, simulation: &Simulation) -> Self {
-        let state = simulation.state();
-        let size = state.size();
-        let snapshot = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("River solve previous hydraulic state"),
-            size,
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: crate::river_gpu::WATER_FORMAT,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
-        let groups_xy = [size.width.div_ceil(8), size.height.div_ceil(8)];
-        let bytes = u64::from(groups_xy[0]) * u64::from(groups_xy[1]) * 16;
-        let summaries = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("River solve per-tile change summaries"),
-            size: bytes,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
-        let readback = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("River solve async summary readback"),
-            size: bytes,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("River solve probe layout"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                        view_dimension: wgpu::TextureViewDimension::D2Array,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                        view_dimension: wgpu::TextureViewDimension::D2Array,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: false },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-            ],
-        });
-        // Borrow the ping-pong textures; the Simulation retains ownership.
-        let views: [wgpu::TextureView; 2] = std::array::from_fn(|i| {
-            simulation.state_textures()[i].create_view(&wgpu::TextureViewDescriptor::default())
-        });
-        let prior_view = snapshot.create_view(&wgpu::TextureViewDescriptor::default());
-        let groups = std::array::from_fn(|i| device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("River solve hydraulic state + previous snapshot"),
-            layout: &layout,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&views[i]) },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&prior_view) },
-                wgpu::BindGroupEntry { binding: 2, resource: summaries.as_entire_binding() },
-            ],
-        }));
-        let shader_source = SHADER;
-        let shader = |entry: &str| crate::shader_host::compute(device, &shader_source, entry);
+impl Probe {
+    pub(super) fn new(device: &wgpu::Device, field: Field<'_>, goal: Goal) -> Self {
+        let dense = matches!(field, Field::Dense(_));
+        let entry = |binding, ty| wgpu::BindGroupLayoutEntry { binding, visibility: wgpu::ShaderStages::COMPUTE, ty, count: None };
+        let buffer = |ty| wgpu::BindingType::Buffer { ty, has_dynamic_offset: false, min_binding_size: None };
+        let state = if dense {
+            wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                view_dimension: wgpu::TextureViewDimension::D2Array,
+                multisampled: false,
+            }
+        } else {
+            buffer(wgpu::BufferBindingType::Storage { read_only: true })
+        };
+        let mut entries = vec![entry(0, state), entry(1, state), entry(2, buffer(wgpu::BufferBindingType::Storage { read_only: false }))];
+        if !dense { entries.push(entry(3, buffer(wgpu::BufferBindingType::Uniform))); }
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("River solve probe layout"), entries: &entries });
+        let shader_source = if dense { DENSE_SHADER } else { POOL_SHADER };
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("River solve probe pipeline layout"),
             bind_group_layouts: &[Some(&layout)],
@@ -161,18 +235,75 @@ impl SolveConvergence {
         let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("River solve convergence probe"),
             layout: Some(&pipeline_layout),
-            module: &shader("main"),
+            module: &crate::shader_host::compute(device, &shader_source, "main"),
             entry_point: Some("main"),
             compilation_options: Default::default(),
             cache: None,
         });
         let now = Instant::now();
         Self {
-            pipeline, groups, snapshot, summaries, readback, groups_xy, bytes,
-            readback_state: Readback::Idle, has_snapshot: false, discard_pending: false,
+            pipeline, layout, storage: None,
+            readback_state: Readback::Idle, sampled: field.identity(), has_snapshot: false, discard_pending: false,
             last_sample: now, last_poll: now, last_sim_seconds: 0.0,
-            consecutive: 0, samples: 0, authored_reference: None,
+            consecutive: 0, samples: 0, goal, required: required(goal),
+            spell: None, levels: Levels::default(), last_touch: None, authored_reference: None,
         }
+    }
+
+    fn create_storage(&self, device: &wgpu::Device, field: Field<'_>) -> Storage {
+        use wgpu::util::DeviceExt;
+        let blocks = match field {
+            Field::Dense(_) => field.groups(),
+            // Room for every slot of this pool, so that only a new pool needs new buffers.
+            Field::Pool(pool) => { let [x, y, _] = field.groups(); [x, y, pool.pool_capacity()] }
+        };
+        let bytes = blocks.iter().map(|v| u64::from(*v)).product::<u64>() * BLOCK_BYTES;
+        let buffer = |label, size, usage| device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage, mapped_at_creation: false });
+        let summaries = buffer("River solve per-block change summaries", bytes, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC);
+        let readback = buffer("River solve async summary readback", bytes, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
+        let group = |current: wgpu::BindingResource<'_>, prior: wgpu::BindingResource<'_>, tile: Option<&wgpu::Buffer>| {
+            let mut entries = vec![
+                wgpu::BindGroupEntry { binding: 0, resource: current },
+                wgpu::BindGroupEntry { binding: 1, resource: prior },
+                wgpu::BindGroupEntry { binding: 2, resource: summaries.as_entire_binding() },
+            ];
+            entries.extend(tile.map(|tile| wgpu::BindGroupEntry { binding: 3, resource: tile.as_entire_binding() }));
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("River solve hydraulic state + previous snapshot"), layout: &self.layout, entries: &entries,
+            })
+        };
+        let (snapshot, groups) = match field {
+            Field::Dense(simulation) => {
+                let snapshot = device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("River solve previous hydraulic state"),
+                    size: simulation.state().size(),
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: crate::river_gpu::WATER_FORMAT,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
+                });
+                let view = |texture: &wgpu::Texture| texture.create_view(&wgpu::TextureViewDescriptor::default());
+                let prior = view(&snapshot);
+                let groups = simulation.state_textures().each_ref().map(|state| {
+                    group(wgpu::BindingResource::TextureView(&view(state)), wgpu::BindingResource::TextureView(&prior), None)
+                });
+                (Snapshot::Texture(snapshot), groups)
+            }
+            Field::Pool(pool) => {
+                let (state, _) = pool.state_buffers();
+                let snapshot = buffer("River solve previous tile pool state", state[0].size(), wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST);
+                let tile = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("River solve probe tile size"),
+                    contents: bytemuck::cast_slice(&[pool.lattice().tile(), 0, 0, 0]),
+                    usage: wgpu::BufferUsages::UNIFORM,
+                });
+                let groups = state.each_ref().map(|state| group(state.as_entire_binding(), snapshot.as_entire_binding(), Some(&tile)));
+                (Snapshot::Buffer(snapshot), groups)
+            }
+        };
+        Storage { generation: field.identity().0, groups, snapshot, summaries, readback }
     }
 
     /// Reject convergence to a mostly drained or overfilled authored channel.
@@ -185,24 +316,45 @@ impl SolveConvergence {
         (u32::from(self.has_snapshot) + self.consecutive, 1 + REQUIRED_STEADY_SAMPLES)
     }
 
-    /// A live source edit invalidates comparisons from the old flow. Reuse the
-    /// probe allocation and drain any outstanding async map without counting it.
-    pub(super) fn restart(&mut self, simulated_seconds: f64) {
-        self.has_snapshot = false;
-        self.consecutive = 0;
+    pub(super) fn goal(&self) -> Goal { self.goal }
+
+    /// Comparisons with the old flow are void. Reuse the probe allocation and
+    /// drain any outstanding async map without counting it.
+    pub(super) fn restart(&mut self, simulated_seconds: f64, goal: Goal) {
+        self.goal = goal;
+        self.required = required(goal);
+        self.void();
         self.samples = 0;
         self.last_sample = Instant::now();
         self.last_sim_seconds = simulated_seconds;
         self.discard_pending = !matches!(&self.readback_state, Readback::Idle);
     }
 
-    /// Poll only occasionally and never Wait. Called each render frame while
-    /// fast-solving; async callbacks complete as WGPU is polled normally.
-    /// Returns true exactly when the sample streak establishes steady flow.
-    pub(super) fn poll(&mut self, device: &wgpu::Device, solve_speed: f32, debug: u8) -> bool {
+    pub(super) fn levels(&self) -> &Levels { &self.levels }
+
+    /// A body moves in the water; `resting`: whose solver was stopped.
+    pub(super) fn touched(&mut self, simulated_seconds: f64, resting: bool) {
+        self.last_touch = Some(Instant::now());
+        if resting {
+            self.restart(simulated_seconds, Goal::Rest);
+            self.required = REST_AGAIN_SAMPLES;
+        }
+    }
+
+    fn void(&mut self) {
+        self.has_snapshot = false;
+        self.spell = None;
+        self.consecutive = 0;
+    }
+
+    /// Poll only occasionally and never Wait. Called each render frame; async
+    /// callbacks complete as WGPU is polled normally. Returns an event exactly
+    /// when the sample streak reaches the goal.
+    pub(super) fn poll(&mut self, device: &wgpu::Device, field: Field<'_>, solve_speed: f32, debug: u8) -> Option<Event> {
+        let readback = &self.storage.as_ref()?.readback;
         if matches!(&self.readback_state, Readback::Copied) {
             let (tx, rx) = mpsc::channel();
-            self.readback.slice(..).map_async(wgpu::MapMode::Read, move |result| {
+            readback.slice(..).map_async(wgpu::MapMode::Read, move |result| {
                 let _ = tx.send(result);
             });
             self.readback_state = Readback::Mapping(rx);
@@ -211,107 +363,156 @@ impl SolveConvergence {
             let _ = device.poll(wgpu::PollType::Poll);
             self.last_poll = Instant::now();
         }
-        let result = match &self.readback_state {
-            Readback::Mapping(rx) => rx.try_recv().ok(),
-            _ => None,
-        };
-        let Some(result) = result else { return false; };
+        let Readback::Mapping(rx) = &self.readback_state else { return None };
+        let result = rx.try_recv().ok()?;
         self.readback_state = Readback::Idle;
-        if std::mem::take(&mut self.discard_pending) {
-            if result.is_ok() { self.readback.unmap(); }
-            return false;
+        let moved = self.sampled != field.identity();
+        if std::mem::take(&mut self.discard_pending) || moved {
+            if result.is_ok() { readback.unmap(); }
+            if moved { self.void(); }
+            return None;
         }
         if let Err(error) = result {
             self.consecutive = 0;
             if debug > 0 { eprintln!("[RIVER SOLVE] async readback failed: {error}"); }
-            return false;
+            return None;
         }
-        let mut metrics = FlowMetrics::default();
         // Even after a successful map_async, wgpu 30 returns a Result here.
         // Handle a failed view acquisition without attempting to read it.
-        let view = match self.readback.slice(..).get_mapped_range() {
-            Ok(view) => view,
+        let used = field.groups().iter().map(|v| u64::from(*v)).product::<u64>() * BLOCK_BYTES;
+        let blocks: Vec<[f32; 8]> = match readback.slice(..used).get_mapped_range() {
+            Ok(view) => view.chunks_exact(BLOCK_BYTES as usize)
+                .map(|chunk| std::array::from_fn(|i| f32::from_le_bytes(chunk[i * 4..i * 4 + 4].try_into().unwrap())))
+                .collect(),
             Err(error) => {
-                self.readback.unmap();
+                readback.unmap();
                 self.consecutive = 0;
                 if debug > 0 {
                     eprintln!("[RIVER SOLVE] mapped readback access failed: {error:?}");
                 }
-                return false;
+                return None;
             }
         };
-        for chunk in view.chunks_exact(16) {
-            let read = |offset: usize| -> f64 {
-                f64::from(f32::from_le_bytes(chunk[offset..offset + 4].try_into().unwrap()))
-            };
-            metrics.depth_change_cm += read(0);
-            metrics.velocity_change_cm_s += read(4);
-            metrics.wet_cells += read(8);
-            metrics.water_depth_sum_cm += read(12);
+        readback.unmap();
+        let mut metrics = FlowMetrics::default();
+        for block in &blocks {
+            let [depth_change, velocity_change, wet, depth, ..] = block.map(f64::from);
+            metrics.depth_change_cm += depth_change;
+            metrics.velocity_change_cm_s += velocity_change;
+            metrics.wet_cells += wet;
+            metrics.water_depth_sum_cm += depth;
         }
-        drop(view); // Release BufferView before unmapping its buffer.
-        self.readback.unmap();
         self.samples += 1;
-        let qualifies = match self.authored_reference {
-            Some((wet, depth)) => metrics.presentable(wet, depth),
-            None => metrics.qualifies(),
+        self.levels = Levels(blocks.iter().enumerate()
+            .filter(|(_, block)| block[2] > 0.0)
+            .map(|(i, block)| (field.block_position(i), [block[4], block[5]]))
+            .collect());
+        let now = Spell::new(metrics.water_depth_sum_cm, &blocks);
+        let net_change = self.spell.as_ref().map_or(0.0, |s| now.depth_sum_cm / s.depth_sum_cm.max(1.0) - 1.0);
+        let qualifies = match (self.goal, self.authored_reference) {
+            (Goal::Rest, _) => self.spell.as_ref().is_some_and(|spell| spell.holds(&now)),
+            (Goal::Solved, Some((wet, depth))) => metrics.presentable(wet, depth, self.samples),
+            (Goal::Solved, None) => metrics.qualifies(),
         };
         self.consecutive = if qualifies { self.consecutive + 1 } else { 0 };
-        let mean_depth = metrics.depth_change_cm / metrics.wet_cells.max(1.0);
-        let mean_velocity = metrics.velocity_change_cm_s / metrics.wet_cells.max(1.0);
+        if !qualifies || self.spell.is_none() { self.spell = Some(now); }
+        let done = self.consecutive >= self.required
+            && (self.goal == Goal::Solved || self.last_touch.is_none_or(|t| t.elapsed() >= RIPPLE_TIME));
         if debug > 0 {
-            eprintln!("[RIVER SOLVE] state={} speed={solve_speed}x wet_cells={:.0} depth_change={mean_depth:.3}cm/cell ({:.3}% volume) velocity_change={mean_velocity:.2}cm/s steady={}/{} samples={}{}",
+            let mean_depth = metrics.depth_change_cm / metrics.wet_cells.max(1.0);
+            let mean_velocity = metrics.velocity_change_cm_s / metrics.wet_cells.max(1.0);
+            eprintln!("[RIVER SOLVE] goal={} state={} speed={solve_speed}x wet_cells={:.0} depth_change={mean_depth:.3}cm/cell ({:.3}% volume) velocity_change={mean_velocity:.2}cm/s net_volume={:+.3}% steady={}/{} samples={}{}",
+                if self.goal == Goal::Rest { "REST" } else { "SOLVED" },
                 if qualifies { "SETTLING" } else if metrics.wet_cells < 2.0 { "DRY" } else { "CHANGING" },
                 metrics.wet_cells,
                 100.0 * metrics.depth_change_cm / metrics.water_depth_sum_cm.max(1.0),
-                self.consecutive, REQUIRED_STEADY_SAMPLES, self.samples,
-                if self.consecutive == REQUIRED_STEADY_SAMPLES { " -> NORMAL" } else { "" });
+                100.0 * net_change,
+                self.consecutive, self.required, self.samples,
+                if done { " -> DONE" } else { "" });
         }
-        self.consecutive >= REQUIRED_STEADY_SAMPLES
+        done.then_some(match self.goal {
+            Goal::Solved => Event::Solved,
+            Goal::Rest => Event::AtRest,
+        })
     }
 
     /// Queue one GPU comparison per ~850 ms real time. One group per 8x8
-    /// hydraulic cells; a copy of the full state is kept GPU-only. The CPU
-    /// receives only (grid_width/8 * grid_height/8) x 16 bytes. The first
-    /// sample establishes the baseline and never counts as stable.
-    pub(super) fn encode_sample(
-        &mut self,
-        encoder: &mut wgpu::CommandEncoder,
-        simulation: &Simulation,
-        simulated_seconds: f64,
-    ) {
+    /// hydraulic cells; a copy of the full state is kept GPU-only. The first
+    /// sample establishes the baseline and never counts as steady.
+    pub(super) fn encode_sample(&mut self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, field: Field<'_>, simulated_seconds: f64) {
         if !matches!(&self.readback_state, Readback::Idle)
             || self.last_sample.elapsed() < SAMPLE_INTERVAL
             || simulated_seconds - self.last_sim_seconds < 0.5
         {
             return;
         }
+        let identity = field.identity();
+        if identity != self.sampled { self.void(); }
+        if self.storage.as_ref().is_none_or(|s| s.generation != identity.0) {
+            self.storage = Some(self.create_storage(device, field));
+            self.void();
+        }
+        self.sampled = identity;
         self.last_sim_seconds = simulated_seconds;
         self.last_sample = Instant::now();
+        let storage = self.storage.as_ref().expect("created above");
+        let groups = field.groups();
         if self.has_snapshot {
+            let parity = match field {
+                Field::Dense(simulation) => simulation.state_index(),
+                Field::Pool(pool) => pool.state_buffers().1,
+            };
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("River solve steady flow comparison"),
                 timestamp_writes: None,
             });
             pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &self.groups[simulation.state_index()], &[]);
-            pass.dispatch_workgroups(self.groups_xy[0], self.groups_xy[1], 1);
+            pass.set_bind_group(0, &storage.groups[parity], &[]);
+            pass.dispatch_workgroups(groups[0], groups[1], groups[2]);
             drop(pass);
-            encoder.copy_buffer_to_buffer(&self.summaries, 0, &self.readback, 0, self.bytes);
+            let bytes = groups.iter().map(|v| u64::from(*v)).product::<u64>() * BLOCK_BYTES;
+            encoder.copy_buffer_to_buffer(&storage.summaries, 0, &storage.readback, 0, bytes);
             self.readback_state = Readback::Copied;
         }
-        encoder.copy_texture_to_texture(
-            simulation.state().as_image_copy(),
-            self.snapshot.as_image_copy(),
-            simulation.state().size(),
-        );
+        match (&storage.snapshot, field) {
+            (Snapshot::Texture(snapshot), Field::Dense(simulation)) => encoder.copy_texture_to_texture(
+                simulation.state().as_image_copy(),
+                snapshot.as_image_copy(),
+                simulation.state().size(),
+            ),
+            (Snapshot::Buffer(snapshot), Field::Pool(pool)) => {
+                let (state, current) = pool.state_buffers();
+                let tile = u64::from(pool.lattice().tile());
+                encoder.copy_buffer_to_buffer(&state[current], 0, snapshot, 0, u64::from(identity.2) * tile * tile * 16);
+            }
+            _ => unreachable!("a river keeps its solver kind"),
+        }
         self.has_snapshot = true;
+    }
+}
+
+fn required(goal: Goal) -> u32 {
+    match goal {
+        Goal::Solved => REQUIRED_STEADY_SAMPLES,
+        Goal::Rest => REST_SAMPLES,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rest_needs_a_held_volume_and_no_wet_front() {
+        let blocks = |depths: [f32; 3]| depths.map(|d| [0.0, 0.0, 64.0, d * 64.0, 0.0, 0.0, 0.0, 0.0]);
+        let spell = |depths: [f32; 3]| Spell::new(depths.iter().map(|d| f64::from(*d) * 64.0).sum(), &blocks(depths));
+        let start = spell([300.0, 200.0, 0.0]);
+        // Eddies move water around without changing its amount.
+        assert!(start.holds(&spell([320.0, 180.0, 0.0])));
+        assert!(!start.holds(&spell([310.0, 200.0, 0.0])));
+        assert!(!start.holds(&spell([298.0, 199.0, 3.0])));
+        assert!(!spell([0.0; 3]).holds(&spell([0.0; 3])));
+    }
 
     #[test]
     fn dry_or_still_filling_never_counts_as_stable() {

@@ -1379,6 +1379,66 @@ app_cvars! {
         }), archive: Some((87, |state| format!("{:.3}", state.video.tornado_look.dust))), ..CvarBinding::NONE },
         implementations: []
     }
+    APP_R_TORNADOSMOKE {
+        runtime: CvarDef::new("r_tornadoSmoke", "1", "0..2", "Smoke that whirls over the ground into the tornado's foot, on land. 0 is off.",
+            CvarType::Float { min: 0.0, max: 2.0 }, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::Float(app.video.tornado_look.smoke),
+            |app, value| {
+                let value = value.to_string().parse::<f32>().map_err(|_| "Expected a number".to_owned())?;
+                if !value.is_finite() { return Err("Expected a number".into()); }
+                app.video.tornado_look.smoke = value.clamp(0.0, 2.0);
+                app.mark_config_dirty(); app.publish_ui(); Ok(())
+            }),
+        config: CvarBinding { load_video: Some(|settings, _, value, _| {
+            if let Some(v) = value.trim().parse::<f32>().ok().filter(|v| v.is_finite()) { settings.tornado_look.smoke = v.clamp(0.0, 2.0); }
+        }), archive: Some((87, |state| format!("{:.3}", state.video.tornado_look.smoke))), ..CvarBinding::NONE },
+        implementations: []
+    }
+    APP_R_TORNADOSMOKEWIDTH {
+        runtime: CvarDef::new("r_tornadoSmokeWidth", "1", "0.25..2", "How far the smoke at the tornado's foot, and the debris over it, reach out.",
+            CvarType::Float { min: 0.25, max: 2.0 }, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::Float(app.video.tornado_look.smoke_width),
+            |app, value| {
+                let value = value.to_string().parse::<f32>().map_err(|_| "Expected a number".to_owned())?;
+                if !value.is_finite() { return Err("Expected a number".into()); }
+                app.video.tornado_look.smoke_width = value.clamp(0.25, 2.0);
+                app.mark_config_dirty(); app.publish_ui(); Ok(())
+            }),
+        config: CvarBinding { load_video: Some(|settings, _, value, _| {
+            if let Some(v) = value.trim().parse::<f32>().ok().filter(|v| v.is_finite()) { settings.tornado_look.smoke_width = v.clamp(0.25, 2.0); }
+        }), archive: Some((87, |state| format!("{:.3}", state.video.tornado_look.smoke_width))), ..CvarBinding::NONE },
+        implementations: []
+    }
+    APP_R_TORNADOSMOKEHEIGHT {
+        runtime: CvarDef::new("r_tornadoSmokeHeight", "1", "0.25..2", "How high the smoke at the tornado's foot climbs the column.",
+            CvarType::Float { min: 0.25, max: 2.0 }, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::Float(app.video.tornado_look.smoke_height),
+            |app, value| {
+                let value = value.to_string().parse::<f32>().map_err(|_| "Expected a number".to_owned())?;
+                if !value.is_finite() { return Err("Expected a number".into()); }
+                app.video.tornado_look.smoke_height = value.clamp(0.25, 2.0);
+                app.mark_config_dirty(); app.publish_ui(); Ok(())
+            }),
+        config: CvarBinding { load_video: Some(|settings, _, value, _| {
+            if let Some(v) = value.trim().parse::<f32>().ok().filter(|v| v.is_finite()) { settings.tornado_look.smoke_height = v.clamp(0.25, 2.0); }
+        }), archive: Some((87, |state| format!("{:.3}", state.video.tornado_look.smoke_height))), ..CvarBinding::NONE },
+        implementations: []
+    }
+    APP_R_TORNADODEBRIS {
+        runtime: CvarDef::new("r_tornadoDebris", "1", "0..2", "Pieces the tornado carries round its foot, on land. 0 is off.",
+            CvarType::Float { min: 0.0, max: 2.0 }, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::Float(app.video.tornado_look.debris),
+            |app, value| {
+                let value = value.to_string().parse::<f32>().map_err(|_| "Expected a number".to_owned())?;
+                if !value.is_finite() { return Err("Expected a number".into()); }
+                app.video.tornado_look.debris = value.clamp(0.0, 2.0);
+                app.mark_config_dirty(); app.publish_ui(); Ok(())
+            }),
+        config: CvarBinding { load_video: Some(|settings, _, value, _| {
+            if let Some(v) = value.trim().parse::<f32>().ok().filter(|v| v.is_finite()) { settings.tornado_look.debris = v.clamp(0.0, 2.0); }
+        }), archive: Some((87, |state| format!("{:.3}", state.video.tornado_look.debris))), ..CvarBinding::NONE },
+        implementations: []
+    }
     APP_R_TORNADOSPEED {
         runtime: CvarDef::new("r_tornadoSpeed", "1", "0.25..2", "The tornado's shape: how fast it turns and moves.",
             CvarType::Float { min: 0.25, max: 2.0 }, CvarFlags::ARCHIVE, LatchScope::None,
@@ -1405,6 +1465,47 @@ app_cvars! {
         config: CvarBinding { load_video: Some(|settings, _, value, _| {
             settings.thunderstorm = parse_bool(value).unwrap_or(settings.thunderstorm);
         }), archive: Some((87, |state| u8::from(state.video.thunderstorm).to_string())), ..CvarBinding::NONE },
+        implementations: []
+    }
+    APP_R_VEHICLEVORTICES {
+        runtime: CvarDef::new("r_vehicleVortices", "1", "0..2", "Condensation trails off the wingtips of flying vehicles in turns and pull-ups, strongest in tight ones. The value is how moist the air is: higher makes them thicker and longer. 0 off, no cost. Shitter and Minimal set 0, the other presets 1. Applies live.",
+            CvarType::Float { min: 0.0, max: 2.0 }, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::Float(app.video.vehicle_vortices),
+            |app, value| {
+                let value = value.to_string().parse::<f32>().map_err(|_| "Expected a number".to_owned())?;
+                if !value.is_finite() { return Err("Expected a number".into()); }
+                app.video.vehicle_vortices = value.clamp(0.0, 2.0);
+                app.mark_config_dirty(); app.publish_ui(); Ok(())
+            }),
+        config: CvarBinding { load_video: Some(|settings, _, value, _| {
+            if let Some(v) = value.trim().parse::<f32>().ok().filter(|v| v.is_finite()) { settings.vehicle_vortices = v.clamp(0.0, 2.0); }
+        }), archive: Some((87, |state| format!("{:.3}", state.video.vehicle_vortices))), ..CvarBinding::NONE },
+        implementations: []
+    }
+    APP_R_VEHICLEVORTEXSMOKE {
+        runtime: CvarDef::new("r_vehicleVortexSmoke", "1", "0/1", "Look of the r_vehicleVortices trails: 0 is thin lines, 1 is smoke that Fluid Ninja simulates behind the three nearest vehicles. Without Fluid Ninja in the build it is always lines. Shitter and Minimal set 0, the other presets 1. Applies live.",
+            CvarType::Bool, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::Bool(app.video.vehicle_vortex_smoke),
+            |app, value| {
+                app.video.vehicle_vortex_smoke = App::parse_cvar_bool("r_vehicleVortexSmoke", &value.to_string())?;
+                app.mark_config_dirty(); app.publish_ui(); Ok(())
+            }),
+        config: CvarBinding { load_video: Some(|settings, _, value, _| {
+            settings.vehicle_vortex_smoke = parse_bool(value).unwrap_or(settings.vehicle_vortex_smoke);
+        }), archive: Some((87, |state| u8::from(state.video.vehicle_vortex_smoke).to_string())), ..CvarBinding::NONE },
+        implementations: []
+    }
+    APP_R_VEHICLEWINGVAPOR {
+        runtime: CvarDef::new("r_vehicleWingVapor", "0", "0/1", "Vapor over the wings of the six nearest flying vehicles in hard turns, thicker in harder ones. Only on models with flat wings, such as the X-wing and Z-95. Works without r_vehicleVortices. 0 off, no cost. Applies live.",
+            CvarType::Bool, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::Bool(app.video.vehicle_wing_vapor),
+            |app, value| {
+                app.video.vehicle_wing_vapor = App::parse_cvar_bool("r_vehicleWingVapor", &value.to_string())?;
+                app.mark_config_dirty(); app.publish_ui(); Ok(())
+            }),
+        config: CvarBinding { load_video: Some(|settings, _, value, _| {
+            settings.vehicle_wing_vapor = parse_bool(value).unwrap_or(settings.vehicle_wing_vapor);
+        }), archive: Some((87, |state| u8::from(state.video.vehicle_wing_vapor).to_string())), ..CvarBinding::NONE },
         implementations: []
     }
     APP_R_LIGHTNINGRATE {

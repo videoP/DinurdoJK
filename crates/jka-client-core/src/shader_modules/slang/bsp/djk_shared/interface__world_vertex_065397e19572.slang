@@ -15,6 +15,9 @@ VertexOut output = (VertexOut)0;
             allow_shell
         );
     }
+    if (ENABLE_DEEP_SNOW && allow_shell && deep_snow_flagged(material_flags_w())) {
+        deformation = float4(deep_snow_vertex(input.position, material_flags_w(), instance_index), 0.0);
+    }
     let world_position = foliage_wind_position(deformation.xyz, material_flags_w(), camera.foliage_wind);
     output.clip_position = mul(float4(world_position, 1.0), camera.view_proj);
     output.uv = generated_uv(input);
@@ -46,6 +49,7 @@ VertexOut output = (VertexOut)0;
     }
     output.vertex_dlight = transient_vertex_dlight(world_position, output.world_normal);
     output.shell_kind = djk_select(0u, 1u, instance_index != 0u);
+    if (ENABLE_DEEP_SNOW && deep_snow_flagged(material_flags_w())) { output.shell_kind = instance_index >> 9u; }
     output.shell_coverage = deformation.w;
     let vertex_lightgrid = sample_vertex_static_lightgrid(world_position, output.world_normal);
     output.pbr_lightgrid_direction = vertex_lightgrid.direction;

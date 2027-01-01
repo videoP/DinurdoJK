@@ -107,6 +107,8 @@ pub(in crate::renderer) fn occludes(batch: &WorldBatch, variant: &WorldPipelineV
         && !batch.is_inline_entity
         && batch.ocean_pool.is_none()
         && !batch.promotion_replaced()
+        // Tracks open holes in it.
+        && !source.deep_snow
         && variant.pipeline(batch, false).is_some()
 }
 
@@ -128,7 +130,7 @@ pub(in crate::renderer) fn hiz_side(batch: &WorldBatch) -> Option<usize> {
         && batch.ocean_pool.is_none()
         && batch.ocean_owners == 0
         && batch.river_owner.is_none()
-        && !(batch.lava_owned || batch.slime_owned || batch.under_sea);
+        && !(batch.lava_owned || batch.slime_owned || batch.under_sea || source.deep_snow);
     solid.then(|| CULL_MODES.iter().position(|&mode| mode == state.cull).unwrap_or(0))
 }
 

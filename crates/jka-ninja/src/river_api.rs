@@ -18,6 +18,10 @@ pub struct RiverDesc {
     pub resolution: [u32; 2],
     /// World extent of the domain in centimetres.
     pub extent_cm: [f32; 2],
+    /// Land between the water and every border of the domain, centimetres. The
+    /// field fades out within it. 0: water may cross the borders (a window on a
+    /// longer river), which keeps the authored, much wider fade.
+    pub margin_cm: f32,
 }
 
 /// Per-frame inputs, valid inside the current command encoder only.

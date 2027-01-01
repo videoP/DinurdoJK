@@ -228,7 +228,8 @@ impl PlayerPresenter {
                 let visible = surface_selection.map_or(asset.default_visible, |selection| {
                     selection.contains(&asset.surface_index)
                 });
-                if !visible {
+                // customShader replaces the surface shader, so it still draws.
+                if !visible || (asset.no_passes && custom_material.is_none()) {
                     return None;
                 }
                 let surface = lod
@@ -271,6 +272,7 @@ impl PlayerPresenter {
             let capsule_proxy = self.capsule_proxy_enabled.then(|| {
                 let mut meshes: Vec<_> = surface_assets.iter().filter_map(|asset| {
                     if !surface_selection.map_or(asset.default_visible, |selection| selection.contains(&asset.surface_index)) {return None;}
+                    if asset.no_passes && custom_material.is_none() {return None;}
                     let (alpha,glow)=custom_material.as_ref().map_or((asset.alpha_mode,asset.authored_glow),|(_,a,g)|(*a,*g));
                     if glow || !matches!(alpha,DynamicModelAlphaMode::Opaque|DynamicModelAlphaMode::Mask) {return None;}
                     let m = if self.capsule_proxy_lowest {

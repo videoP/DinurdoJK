@@ -7,7 +7,7 @@ use crate::ui::InlineTransformMode;
 type CvarDef = crate::console::cvars::CvarDef<App>;
 
 // Preserve legacy textual booleans while accepting the four strength steps.
-/// Index into `crate::ui::MAP_LIGHT_GAINS` (0 off .. 6 = 50x).
+/// Index into `crate::ui::MAP_LIGHT_GAINS` (0 off .. 5 = 25x).
 fn parse_map_light_strength(value: &str) -> Option<u8> {
     match value.trim().parse::<u8>() {
         Ok(index) if usize::from(index) < crate::ui::MAP_LIGHT_GAINS.len() => Some(index),
@@ -59,6 +59,51 @@ app_cvars! {
                 Ok(())
             }
         }]
+    }
+
+    APP_R_LAVAMATERIAL {
+        runtime: CvarDef::new("r_lavaMaterial", "0", "0|1", "Look of Fluid Ninja lava (r_lavaPromotion, spawnlava). 0: the demo's lava sea, mostly black crust with thin bright veins. 1: its lava pools, larger glowing spots between glossier crust. Applies immediately.", CvarType::Int { min: 0, max: 1 }, CvarFlags::ARCHIVE, LatchScope::None,
+            |_app| CvarValue::Int(i32::from(crate::renderer::lava_material())),
+            |app, value| {
+                if let CvarValue::Int(v) = value { crate::renderer::set_lava_material(v as u8); app.mark_config_dirty(); app.publish_ui(); }
+                Ok(())
+            }),
+        config: CvarBinding {
+            load_video: Some(|_settings, _name, value, _context| { if let Ok(v) = value.parse::<u8>() { crate::renderer::set_lava_material(v); } }),
+            archive: Some((56027, |_state| crate::renderer::lava_material().to_string())),
+            ..CvarBinding::NONE
+        },
+        implementations: []
+    }
+
+    APP_R_LAVAREDLIGHT {
+        runtime: CvarDef::new("r_lavaRedLight", "1", "0..2", "Red light of Fluid Ninja lava on its own crust and steam, in the colour of the demo's lights (r_lavaPromotion, spawnlava). 0 off, 1 default. Applies immediately.", CvarType::Float { min: 0.0, max: 2.0 }, CvarFlags::ARCHIVE, LatchScope::None,
+            |_app| CvarValue::Float(crate::renderer::lava_red_light()),
+            |app, value| {
+                if let CvarValue::Float(v) = value { crate::renderer::set_lava_red_light(v); app.mark_config_dirty(); app.publish_ui(); }
+                Ok(())
+            }),
+        config: CvarBinding {
+            load_video: Some(|_settings, _name, value, _context| { if let Ok(v) = value.parse::<f32>() { crate::renderer::set_lava_red_light(v); } }),
+            archive: Some((56028, |_state| crate::renderer::lava_red_light().to_string())),
+            ..CvarBinding::NONE
+        },
+        implementations: []
+    }
+
+    APP_R_LAVABLOOM {
+        runtime: CvarDef::new("r_lavaBloom", "1", "0..2", "Wide bloom of Fluid Ninja lava, with the demo's own bloom settings (r_lavaPromotion, spawnlava). Needs r_glow authored or combined. 0: the ordinary narrow glow, 1 as in the demo. Applies immediately.", CvarType::Float { min: 0.0, max: 2.0 }, CvarFlags::ARCHIVE, LatchScope::None,
+            |_app| CvarValue::Float(crate::renderer::lava_bloom()),
+            |app, value| {
+                if let CvarValue::Float(v) = value { crate::renderer::set_lava_bloom(v); app.mark_config_dirty(); app.publish_ui(); }
+                Ok(())
+            }),
+        config: CvarBinding {
+            load_video: Some(|_settings, _name, value, _context| { if let Ok(v) = value.parse::<f32>() { crate::renderer::set_lava_bloom(v); } }),
+            archive: Some((56029, |_state| crate::renderer::lava_bloom().to_string())),
+            ..CvarBinding::NONE
+        },
+        implementations: []
     }
 
     APP_R_LAVAPROMOTION {
@@ -2147,8 +2192,8 @@ app_cvars! {
         runtime: CvarDef::new(
                 "r_promoteShaderGlow",
                 "",
-                "0..6",
-                "Glow-stage light strength: 0 off, 1 = 1x, 2 = 2x, 3 = 5x, 4 = 10x, 5 = 25x, 6 = 50x.",
+                "0..5",
+                "Glow-stage light strength: 0 off, 1 = 1x, 2 = 2x, 3 = 5x, 4 = 10x, 5 = 25x.",
                 CvarType::String,
                 CvarFlags::ARCHIVE,
                 LatchScope::None,
@@ -2168,7 +2213,7 @@ app_cvars! {
                 fn cvar_get_r_promoteshaderglow(&self) -> String { self.video.promote_shader_glow.to_string() }
                 fn cvar_set_r_promoteshaderglow(&mut self, name: &str, value: &str) -> Result<(), String> {
                     self.video.promote_shader_glow = parse_map_light_strength(value)
-                        .ok_or_else(|| format!("{name}: expected 0..6"))?;
+                        .ok_or_else(|| format!("{name}: expected 0..5"))?;
                     self.sync_added_map_lights();
                     self.mark_config_dirty();
                     self.publish_ui();
@@ -2182,8 +2227,8 @@ app_cvars! {
         runtime: CvarDef::new(
                 "r_promoteShaderAdditive",
                 "",
-                "0..6",
-                "Additive-stage light strength: 0 off, 1 = 1x, 2 = 2x, 3 = 5x, 4 = 10x, 5 = 25x, 6 = 50x.",
+                "0..5",
+                "Additive-stage light strength: 0 off, 1 = 1x, 2 = 2x, 3 = 5x, 4 = 10x, 5 = 25x.",
                 CvarType::String,
                 CvarFlags::ARCHIVE,
                 LatchScope::None,
@@ -2203,7 +2248,7 @@ app_cvars! {
                 fn cvar_get_r_promoteshaderadditive(&self) -> String { self.video.promote_shader_additive.to_string() }
                 fn cvar_set_r_promoteshaderadditive(&mut self, name: &str, value: &str) -> Result<(), String> {
                     self.video.promote_shader_additive = parse_map_light_strength(value)
-                        .ok_or_else(|| format!("{name}: expected 0..6"))?;
+                        .ok_or_else(|| format!("{name}: expected 0..5"))?;
                     self.sync_added_map_lights();
                     self.mark_config_dirty();
                     self.publish_ui();
@@ -2217,8 +2262,8 @@ app_cvars! {
         runtime: CvarDef::new(
                 "r_promoteShaderEmissive",
                 "",
-                "0..6",
-                "Emissive companion-map light strength: 0 off, 1 = 1x, 2 = 2x, 3 = 5x, 4 = 10x, 5 = 25x, 6 = 50x.",
+                "0..5",
+                "Emissive companion-map light strength: 0 off, 1 = 1x, 2 = 2x, 3 = 5x, 4 = 10x, 5 = 25x.",
                 CvarType::String,
                 CvarFlags::ARCHIVE,
                 LatchScope::None,
@@ -2238,7 +2283,7 @@ app_cvars! {
                 fn cvar_get_r_promoteshaderemissive(&self) -> String { self.video.promote_shader_emissive.to_string() }
                 fn cvar_set_r_promoteshaderemissive(&mut self, name: &str, value: &str) -> Result<(), String> {
                     self.video.promote_shader_emissive = parse_map_light_strength(value)
-                        .ok_or_else(|| format!("{name}: expected 0..6"))?;
+                        .ok_or_else(|| format!("{name}: expected 0..5"))?;
                     self.sync_added_map_lights();
                     self.mark_config_dirty();
                     self.publish_ui();
@@ -2324,8 +2369,8 @@ app_cvars! {
         runtime: CvarDef::new(
                 "r_emissiveAreaLights",
                 "",
-                "0..6",
-                "Mapper-authored q3map_surfacelight strength: 0 off, 1 = 1x, 2 = 2x, 3 = 5x, 4 = 10x, 5 = 25x, 6 = 50x. Promotion strengths remain independent.",
+                "0..5",
+                "Mapper-authored q3map_surfacelight strength: 0 off, 1 = 1x, 2 = 2x, 3 = 5x, 4 = 10x, 5 = 25x. Promotion strengths remain independent.",
                 CvarType::String,
                 CvarFlags::ARCHIVE,
                 LatchScope::None,
@@ -2360,7 +2405,7 @@ app_cvars! {
                 fn cvar_set_r_emissivearealights(&mut self, name: &str, value: &str) -> Result<(), String> {
                     {
                         self.video.emissive_area_lights = parse_map_light_strength(value)
-                        .ok_or_else(|| format!("{name}: expected 0..6"))?;
+                        .ok_or_else(|| format!("{name}: expected 0..5"))?;
                         self.sync_added_map_lights();
                         self.mark_config_dirty();
                         self.publish_ui();

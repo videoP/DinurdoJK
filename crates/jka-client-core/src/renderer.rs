@@ -385,12 +385,16 @@ pub mod ninja_hvol;
 pub mod ninja_snow_volume;
 mod snow_clouds;
 pub mod ninja_snow_berm;
+pub mod deep_snow;
 pub mod ninja_lava;
 pub mod ninja_lava_steam;
 pub mod frame;
 pub mod marine_fish;
 mod life_shadows;
 mod thunderstorm;
+mod vortex_trails;
+mod vortex_smoke;
+mod wing_vapor;
 mod tornado;
 pub mod frametime_graph;
 pub mod glass;
@@ -441,8 +445,10 @@ pub use ninja_lava::{slime_source_hints, set_slime_source_hints, slime_color, se
 pub use ninja_lava::{slime_enabled, set_slime_enabled, slime_emission, set_slime_emission};
 pub use ninja_lava::{spurt_enabled as lava_spurt_enabled, set_spurt_enabled as set_lava_spurt_enabled,
     spurt_debug_mode as lava_spurt_debug_mode, set_spurt_debug_mode as set_lava_spurt_debug_mode,
-    crust_flow as lava_crust_flow, set_crust_flow as set_lava_crust_flow,
-    crust_viscosity as lava_crust_viscosity, set_crust_viscosity as set_lava_crust_viscosity};
+    crust_flow as lava_crust_flow, set_crust_flow as set_lava_crust_flow, lava_material, set_lava_material,
+    crust_viscosity as lava_crust_viscosity, set_crust_viscosity as set_lava_crust_viscosity,
+    red_light as lava_red_light, set_red_light as set_lava_red_light};
+pub use ninja_lava::bloom::{strength as lava_bloom, set_strength as set_lava_bloom};
 pub use ninja_lava::trail::set_enhanced as set_lava_enhanced_wake;
 pub use ninja_lava::lights::{mode as lava_lights_mode, set_mode as set_lava_lights_mode,
     scale as lava_light_scale, set_scale as set_lava_light_scale};
@@ -1093,6 +1099,8 @@ struct Renderer {
     // Photo views use frozen exposure and no cross-view visibility history.
     photo_capture_active: bool,
     view_projection_gpu: Option<view_projection::ProjectionGpu>,
+    /// Drawn look over the finished scene (`r_stylize`); empty while off.
+    stylize: post::stylize::Stylize,
     /// CGame's multiplayer/demo serverTime for deterministic native lightning.
     weather_server_time_ms: Option<i32>,
     vanilla_water_tint_time_ms: Option<i32>,
@@ -1190,6 +1198,8 @@ struct Renderer {
     ocean: Option<crate::ocean::OceanGpu>,
     /// Developer "spawnriver" patches: native Unreal river solver, debug view.
     live_rivers: Vec<crate::river_runtime::LiveRiver>,
+    /// Map rivers as running Source water (`r_rivers 1`).
+    source_rivers: crate::ocean::source_river::SourceRivers,
     /// Map-owned replacement candidates and the mask of ready candidates.
     river_promotion_claims: Vec<live_river::PromotionClaim>,
     river_promotion_active: u8,
@@ -1217,6 +1227,8 @@ struct Renderer {
     // Lazy: no vector capacity or GPU work until the Ninja path is requested.
     river_ninja_history: Option<jka_river::river_ninja::ActorHistory>,
     river_ninja_entities: Option<Arc<Vec<jka_river::river_ninja::ActorSample>>>,
+    /// Tracks in the map's deep snow; none without any (`deep_snow.rs`).
+    deep_snow: Option<deep_snow::DeepSnow>,
     /// Fluid Ninja input images: None = not loaded, Some(None) = load failed (no retry until toggled).
     river_ninja_textures: Option<Option<live_river::NinjaInputTextures>>,
     /// The Water menu's player deformation toggle and strength as set, before
@@ -1237,6 +1249,9 @@ struct Renderer {
     /// RenderSnapshot::free_spectator: the camera is a detached free-fly spectator. Fish keep their
     /// routine instead of fleeing it, and the Tidewater lens stays dry.
     free_spectator: bool,
+    /// RenderSnapshot::fish_wariness for this frame.
+    fish_wariness: f32,
+    fish_alarm: Option<marine_fish::Alarm>,
     /// RenderSnapshot::speed_blur for this frame.
     speed_blur: f32,
     /// r_motionBlur: the snapshot this frame's models are compared with. Taken by
@@ -1254,6 +1269,9 @@ struct Renderer {
     marine_fish: marine_fish::MarineFish,
     life_shadows: life_shadows::LifeShadowDecal,
     thunderstorm: thunderstorm::Thunderstorm,
+    vortex_trails: vortex_trails::VortexTrails,
+    vortex_smoke: vortex_smoke::VortexSmoke,
+    wing_vapor: wing_vapor::WingVapor,
     tornado: tornado::Tornado,
     ocean_sky_extend: bool,
     /// Mesh-free far-plane continuation, live only in r_oceanSkyExtend 2.
@@ -1542,6 +1560,8 @@ struct Renderer {
     hdr_enabled: bool,
     tone_mapping_enabled: bool,
     tone_mapping_strength: f32,
+    /// r_tonemapCurve 1: the Unreal film curve, which only the private build has.
+    tone_mapping_unreal: bool,
     auto_exposure_enabled: bool,
     auto_exposure_strength: f32,
     glow_mode: GlowMode,
@@ -1645,7 +1665,6 @@ struct Renderer {
     sky_fractal_override: bool,
     sky_backend: u8,
     ponlai_hour: f32,
-    ponlai_cache_root: std::path::PathBuf,
     ponlai_selection: environment::ponlai_host::Selection,
     blue_water_environment: crate::blue_water_environment::Settings,
     /// 1x1 depth for the post layout's unused depth slot.

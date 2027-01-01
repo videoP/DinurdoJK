@@ -143,6 +143,9 @@ struct RiverAuthored {
     float4 ninja_foam_color;
     float4 ninja_water_highlights;
     float4 ninja_foam_highlights;
+    // Per cm, of the map shader a promoted river replaces (source_water.rs); w 1 when it is used.
+    float4 source_scattering;
+    float4 source_absorption;
 };
 
 [[vk::binding(9, 1)]] ConstantBuffer<RiverAuthored> authored : register(b9, space1);
@@ -438,6 +441,14 @@ float3 river_to_view(float3 v) {
     return float3(dot(v, river_view.right.xyz), dot(v, river_view.up.xyz), dot(v, river_view.forward.xyz));
 }
 
+// The map shader's colour and clarity, with the player's River edits on top.
+RiverSlwCoefficients river_source_hint(RiverSlwCoefficients c) {
+    var hinted = c;
+    hinted.scattering = authored.source_scattering.rgb * authored.ninja_scattering.rgb;
+    hinted.absorption = authored.source_absorption.rgb * authored.ninja_absorption.rgb;
+    return hinted;
+}
+
 [shader("fragment")]
 float4 fs(RiverOut input, bool front : SV_IsFrontFace) : SV_Target0 {
     return river_window_shade(input, front, false);
@@ -536,6 +547,7 @@ float4 river_base_pass(float4 clip, float3 world, bool front, float3 graph_norma
 
         coefficients = river_slw_coefficients(p, foam.scattering, float2(0.0), two_sided_sign);
     }
+    if (authored.source_scattering.w > 0.5) { coefficients = river_source_hint(coefficients); }
 
     let roughness = attributes.roughness;
     let specular = attributes.specular;

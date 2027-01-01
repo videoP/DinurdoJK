@@ -95,6 +95,8 @@ pub const fn buffer(ty: wgpu::BufferBindingType) -> wgpu::BindingType {
 #[derive(Clone, Copy)]
 pub enum ScreenShader {
     SnowflowSim,
+    /// Every pass of `renderer/deep_snow.rs`.
+    DeepSnow,
     /// The BRDF integration table (no bindings).
     CubemapBrdf,
     /// Reflection cubemap downsample and prefilter.
@@ -178,6 +180,7 @@ impl ScreenShader {
     fn parts(self) -> (&'static str, &'static [&'static [u32]]) {
         use ScreenShader::*;
         match self {
+            DeepSnow => (slang!("passes/deep_snow"), &[&[0, 1, 2, 3, 4, 5, 6]]),
             SnowflowSim => (slang!("passes/snowflow_sim_generated"), &[&[0, 1, 2, 3]]),
             CubemapBrdf => (slang!("passes/cubemap_filter_generated"), &[]),
             CubemapFilter => (slang!("passes/cubemap_filter_generated"), &[&[0, 1, 2]]),

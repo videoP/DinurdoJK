@@ -90,7 +90,7 @@ impl Inputs {
         if let Some(h)=look.sea_haze.as_ref(){look.bloom.flare.transmittance=super::display_state::sky_transmittance(eye[1],look.bloom.flare.direction,h);}
         let look=std::sync::Arc::new(look);
         // Host::desire seals the identity against actual immutable depth bytes.
-        // A zero digest here is not a valid disk-cache key.
+        // A zero digest here is not a valid capture key.
         Ok(Request{key:CaptureKey{scene_digest:[0;32],size:self.cube_size,pre_exposure_bits:scale.to_bits(),eye_bits:self.eye.to_array().map(f32::to_bits)},
             state,look,medium:self.medium,view,view_size:self.cloud_view_size,band_push:self.band_push,haze,cloud_shadow,haze_subsamples:self.haze_subsamples,settle_cycles:self.settle_cycles,cached:self.cached})
     }

@@ -42,7 +42,10 @@ pub(super) fn pack_index(model:usize)->usize {
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Clip { pub first_matrix:u32, pub frames:usize, pub seconds:f32, role:u32 }
 #[derive(Debug)]
-pub(super) struct Rig { pub joints: u32, pub clips: Vec<Clip>, pub lods: [Lod; LODS] }
+pub(super) struct Rig { pub joints: u32, pub clips: Vec<Clip>, pub lods: [Lod; LODS], pub body: Body }
+/// The ellipsoid a fish is hit as, in body lengths: its middle and half its width, height and length (+Z is ahead).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct Body { pub middle: glam::Vec3, pub half: glam::Vec3 }
 #[derive(Clone, Copy, Default)]
 pub(super) struct Steering {
     clip: u8,
@@ -100,6 +103,48 @@ impl Rig {
     }
 }
 
+impl Body {
+    /// From the second level of detail in four poses of the swim loop. The outermost 2 % of the vertices do not count,
+    /// so that trailing fins and a ray's tail do not make a fish easier to hit.
+    fn measure(vertices: &[u8], indices: &[u8], matrices: &[u8], rig: &Rig) -> Option<Self> {
+        let (lod, clip) = (rig.lods[1], rig.clips[0]);
+        let first = lod.first_index as usize * 2;
+        let count = indices.get(first..first + lod.count as usize * 2)?.chunks_exact(2)
+            .map(|b| usize::from(u16::from_le_bytes([b[0], b[1]])) + 1).max()?;
+        let first = lod.base_vertex as usize * VERTEX;
+        let vertices = vertices.get(first..first + count * VERTEX)?;
+        let mut axes: [Vec<f32>; 3] = std::array::from_fn(|_| Vec::with_capacity(count * 4));
+        for pose in 0..4 {
+            let bones = clip.first_matrix as usize + clip.frames * pose / 4 * rig.joints as usize;
+            for v in vertices.chunks_exact(VERTEX) {
+                let f = |i: usize| f32::from_le_bytes([v[i], v[i + 1], v[i + 2], v[i + 3]]);
+                let p = [f(0), f(4), f(8), 1.0];
+                let mut at = [0.0_f32; 3];
+                for k in 0..4 {
+                    let weight = f32::from(v[24 + k]) / 255.0;
+                    if weight == 0.0 { continue; }
+                    let bone = (bones + usize::from(v[20 + k])) * MATRIX;
+                    let bone = matrices.get(bone..bone + MATRIX)?;
+                    for (row, at) in at.iter_mut().enumerate() {
+                        for (column, p) in p.iter().enumerate() {
+                            let i = (row * 4 + column) * 2;
+                            *at += super::models::half(u16::from_le_bytes([bone[i], bone[i + 1]])) * p * weight;
+                        }
+                    }
+                }
+                for (axis, at) in axes.iter_mut().zip(at) { axis.push(at); }
+            }
+        }
+        let ends = axes.map(|mut axis| {
+            axis.sort_unstable_by(f32::total_cmp);
+            let skip = axis.len() / 50;
+            (axis[skip], axis[axis.len() - 1 - skip])
+        });
+        let body = Self { middle: ends.map(|(a, b)| (a + b) * 0.5).into(), half: ends.map(|(a, b)| (b - a) * 0.5).into() };
+        (body.middle.is_finite() && body.half.is_finite()).then_some(body)
+    }
+}
+
 /// The pack's tables and the byte ranges of its three arrays, all checked against the file.
 #[derive(Debug)]
 pub(super) struct Layout { pub fish: Vec<Rig>, pub vertices: std::ops::Range<usize>, pub indices: std::ops::Range<usize>, pub matrices: std::ops::Range<usize> }
@@ -151,12 +196,14 @@ impl Layout {
                 return Err(format!("fish {f}: missing swim cycle"));
             };
             clips.swap(0, swim);
-            let mut rig=Rig{joints,clips,lods:Default::default()};
+            let mut rig=Rig{joints,clips,lods:Default::default(),body:Default::default()};
             let at=at+usize::from(!legacy);
             for (l, lod) in rig.lods.iter_mut().enumerate() {
                 *lod = Lod { base_vertex: word(at + 2 + l * 3)? as i32, first_index: word(at + 3 + l * 3)?, count: word(at + 4 + l * 3)? };
                 if lod.base_vertex as usize >= nv || lod.first_index as usize + lod.count as usize > ni { return Err(format!("fish {f}: mesh out of range")); }
             }
+            rig.body = Body::measure(&bytes[vertices.clone()], &bytes[indices.clone()], &bytes[matrices.clone()], &rig)
+                .ok_or_else(|| format!("fish {f}: cannot be measured"))?;
             fish.push(rig);
         }
         Ok(Self { fish, vertices, indices, matrices })

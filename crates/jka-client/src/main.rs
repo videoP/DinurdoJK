@@ -508,7 +508,19 @@ fn main() -> std::process::ExitCode {
         println!("Validating {label}...");
         // JKA_AUDIT_LOW=1 mirrors r_reflectionQuality low + r_pbr 0 so the AUTO 4
         // audit measures the same batch topology the client builds in game.
+        // JKA_AUDIT_RIVER=<r_riverDetection + 1> also lists the map's rivers, simulated; `source` those of r_rivers 1.
+        let (river_promotion, river_source) = match std::env::var("JKA_AUDIT_RIVER").as_deref() {
+            Ok("source") => (scene::river_promotion::AGGRESSIVE, true),
+            Ok(mode) => (mode.parse().unwrap_or(0), false),
+            Err(_) => (0, false),
+        };
         let prepared = match (&options.source, std::env::var_os("JKA_AUDIT_LOW")) {
+            (scene::MapSource::Bsp(name), _) if river_promotion != 0 => scene::prepare_with_options(
+                &options.base,
+                game_dir.as_deref(),
+                name,
+                scene::MapPrepareOptions { river_promotion, river_source, ..Default::default() },
+            ),
             (scene::MapSource::Bsp(name), Some(_)) => scene::prepare_with_options(
                 &options.base,
                 game_dir.as_deref(),
@@ -559,6 +571,11 @@ fn main() -> std::process::ExitCode {
                         stats.reconstruction_ms,
                         stats.worker_count,
                     );
+                }
+                if river_promotion != 0 {
+                    for line in scene::river_promotion::debug::describe(&map.river_debug) {
+                        println!("{line}");
+                    }
                 }
                 for line in scene::auto4_audit_lines(&map, renderer::audit_world_program) {
                     println!("{line}");

@@ -158,7 +158,7 @@ pub(super) struct Sea {
 }
 
 /// Share of the breaking crests that throw spray: none in a breeze, all from 13 m/s.
-fn gate(wind: f32) -> f32 {
+pub(in crate::ocean) fn gate(wind: f32) -> f32 {
     let t = ((wind - 5.0) / 8.0).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
 }

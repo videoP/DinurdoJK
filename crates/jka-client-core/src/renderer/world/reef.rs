@@ -422,7 +422,7 @@ const CORAL_NORMAL:MapSpec=("textures/reef/corals_normal.dds",image_dds::ImageFo
 /// coverage and BC3 object-space normal + view depth. 1x1 placeholders until the bake arrives.
 const CORAL_IMPOSTOR_ALBEDO:MapSpec=("coral impostor albedo",image_dds::ImageFormat::BC3RgbaUnormSrgb,wgpu::TextureFormat::Bc3RgbaUnormSrgb,[0,0,0,0]);
 const CORAL_IMPOSTOR_NORMAL:MapSpec=("coral impostor normal",image_dds::ImageFormat::BC3RgbaUnorm,wgpu::TextureFormat::Bc3RgbaUnorm,[128,255,128,128]);
-type MapSpec=(&'static str,image_dds::ImageFormat,wgpu::TextureFormat,[u8;4]);
+pub(in crate::renderer) type MapSpec=(&'static str,image_dds::ImageFormat,wgpu::TextureFormat,[u8;4]);
 /// corals.bin: per mesh nv, ni (u32 LE), nv 40-byte vertices (pos3, normal3, data4 = texture set, ao, u, v),
 /// ni u32 indices.
 struct MeshPack { bytes: Vec<u8>, meshes: Vec<(usize, usize, usize)> }
@@ -1112,7 +1112,7 @@ pub(in crate::renderer) fn texture_array(device:&wgpu::Device,queue:&wgpu::Queue
 }
 /// A baked impostor atlas (BC3 2D array, layer-major with `mips` levels): as BC when the device has it, else
 /// decoded to RGBA8.
-fn impostor_array(device:&wgpu::Device,queue:&wgpu::Queue,bc:&[u8],size:u32,layers:u32,mips:u32,spec:MapSpec)->wgpu::TextureView {
+pub(in crate::renderer) fn impostor_array(device:&wgpu::Device,queue:&wgpu::Queue,bc:&[u8],size:u32,layers:u32,mips:u32,spec:MapSpec)->wgpu::TextureView {
     let (label,image_format,bc_format,_)=spec;
     let srgb=bc_format==wgpu::TextureFormat::Bc3RgbaUnormSrgb;
     let (format,data)=if device.features().contains(wgpu::Features::TEXTURE_COMPRESSION_BC) {(bc_format,std::borrow::Cow::Borrowed(bc))} else {

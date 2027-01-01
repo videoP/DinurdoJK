@@ -15,8 +15,6 @@ impl App {
         if self.frontend_page == FrontendPage::Main && self.egui_display_overlay() != OverlayMode::Video {
             self.draw_neon_main_menu(ui);
             self.egui_frontend_neon_footer(ui);
-            self.egui_disconnect_notice(ui);
-            self.egui_frontend_quit_confirmation(ui);
             return;
         }
         // Play and Developer Tools share Main's actual HDR tubes, ignition,
@@ -30,9 +28,7 @@ impl App {
             if let Some(kind) = submenu {
                 self.draw_neon_frontend_submenu(ui, kind);
                 self.egui_frontend_neon_footer(ui);
-                self.egui_disconnect_notice(ui);
-                self.egui_frontend_quit_confirmation(ui);
-                return;
+                        return;
             }
         }
         self.release_neon_main_menu();
@@ -42,8 +38,6 @@ impl App {
         if self.frontend_page == FrontendPage::PlayDemo
             && self.egui_display_overlay() != OverlayMode::Video {
             self.egui_frontend_neon_footer(ui);
-            self.egui_disconnect_notice(ui);
-            self.egui_frontend_quit_confirmation(ui);
             return;
         }
         // Render Studio is a full-height editor, not a frontend menu page.
@@ -55,7 +49,6 @@ impl App {
             self.release_neon_chrome();
             self.egui_frontend_header(ui);
             self.egui_frontend_body(ui);
-            self.egui_disconnect_notice(ui);
             self.egui_frontend_2d_fade(ui);
             return;
         }
@@ -69,9 +62,7 @@ impl App {
             self.egui_frontend_body(ui);
         }
         self.egui_frontend_neon_footer(ui);
-        self.egui_disconnect_notice(ui);
         self.egui_frontend_2d_fade(ui);
-        self.egui_frontend_quit_confirmation(ui);
     }
 
     /// Fade the 2D chrome in on the shared stage clock (see `FrontendStage`).
@@ -100,38 +91,6 @@ impl App {
             egui::Color32::from_black_alpha(alpha),
         );
         ctx.request_repaint();
-    }
-
-    /// jaPRO/stock JKA show a kick/ban/drop reason as a popup over the main menu
-    /// (`com_errorMessage` -> `error_popmenu`) instead of only printing it to a
-    /// console the player may not have open. This is the equivalent here.
-    pub(in crate::app::egui_menu) fn egui_disconnect_notice(&mut self, root: &mut egui::Ui) {
-        let Some(reason) = self.disconnect_notice.clone() else {
-            return;
-        };
-        let mut dismiss = false;
-        egui::Area::new(egui::Id::new("disconnect_notice"))
-            .order(egui::Order::Foreground)
-            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-            .show(root.ctx(), |ui| {
-                egui::Frame::new()
-                    .fill(theme::PANEL_FILL())
-                    .stroke(egui::Stroke::new(1.0_f32, theme::LINE()))
-                    .inner_margin(egui::Margin::same(24))
-                    .show(ui, |ui| {
-                        ui.set_width(480.0);
-                        theme::page_title(ui, "DISCONNECTED", "The server closed the connection.");
-                        ui.add_space(10.0);
-                        ui.label(egui::RichText::new(&reason).color(theme::TEXT()));
-                        ui.add_space(16.0);
-                        if theme::primary_button(ui, "OK").clicked() {
-                            dismiss = true;
-                        }
-                    });
-            });
-        if dismiss {
-            self.disconnect_notice = None;
-        }
     }
 
     /// Paint the menu's 3D stage under the chrome: the cached photograph (while
@@ -319,18 +278,19 @@ impl App {
         let mut activate_back=false;
         let mut activate_apply=false;
         if let Some((_,r))=footer.apply {
-            let response=ui.interact(rect(r),ui.make_persistent_id("neon_footer_apply"),egui::Sense::click())
-                .on_hover_ui(|ui| {
-                    ui.set_max_width(420.0);
-                    theme::glow_label(ui,&format!("{} pending video changes",pending_video_changes.len()),
-                        12.5,theme::WARNING());
-                    for change in &pending_video_changes {
-                        theme::glow_label(ui,&format!("{} - {}",change.label,change.detail),
-                            11.5,theme::TEXT_DIM());
-                    }
-                });
+            let response=ui.interact(rect(r),ui.make_persistent_id("neon_footer_apply"),egui::Sense::click());
             apply_hovered=response.hovered(); activate_apply=response.clicked();
         }
+        // Native, so the Settings card cannot cover it.
+        let tip=footer.apply.filter(|_| apply_hovered).map(|(_,r)| {
+            let anchor=rect(r).left_top().to_vec2()*ui.ctx().pixels_per_point();
+            crate::ui::dialog::TooltipView {
+                title: format!("{} pending video changes",pending_video_changes.len()),
+                lines: pending_video_changes.iter().map(|change| format!("{} - {}",change.label,change.detail)).collect(),
+                anchor: [anchor.x,anchor.y],
+            }
+        });
+        self.set_footer_tip(tip);
         let mut discard_hovered=false;
         let mut activate_discard=false;
         if let Some((_,r))=footer.discard {
@@ -381,33 +341,6 @@ impl App {
     pub(in crate::app::egui_menu) fn release_neon_chrome(&mut self) {
         if self.neon_chrome_sent.take().is_some() {
             self.render_command(RenderCommand::SetNeonChrome(None));
-        }
-    }
-
-    fn egui_frontend_quit_confirmation(&mut self, root: &mut egui::Ui) {
-        if !self.frontend_quit_confirmation { return; }
-        let mut decision=0;
-        let response=egui::Modal::new(egui::Id::new("frontend_quit_confirmation"))
-            .backdrop_color(egui::Color32::from_black_alpha(175))
-            .frame(egui::Frame::new().fill(theme::CHROME())
-                .stroke(egui::Stroke::new(1.0,theme::ACCENT_DEEP()))
-                .inner_margin(egui::Margin::same(22)))
-            .show(root.ctx(), |ui| {
-                ui.set_width(380.0);
-                theme::glow_label(ui,"QUIT DINURDOJK?",22.0,theme::TEXT());
-                ui.add_space(12.0);
-                ui.label(egui::RichText::new("Are you sure you want to exit to desktop?").color(theme::TEXT_DIM()));
-                ui.add_space(22.0);
-                ui.horizontal(|ui| {
-                    if theme::primary_button(ui,"QUIT GAME").clicked() { decision=1; }
-                    ui.add_space(12.0);
-                    if theme::ghost_button(ui,"CANCEL").clicked() { decision=2; }
-                });
-            });
-        if response.should_close() || decision==2 { self.frontend_quit_confirmation=false; }
-        if decision==1 {
-            self.frontend_quit_confirmation=false;
-            self.request_quit();
         }
     }
 

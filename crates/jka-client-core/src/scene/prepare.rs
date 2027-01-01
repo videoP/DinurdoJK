@@ -532,6 +532,9 @@ pub(in crate::scene) fn prepare_internal(
         (bsp, mesh, (collision, movement, library, library_debug))
     };
     let (collision, movement, library, library_debug) = collision;
+    let mut mesh = mesh;
+    let deep_snow = (options.deep_snow && !options.menu_look)
+        .then(|| super::deep_snow::raise(&bsp, Arc::get_mut(&mut mesh)?, &library)).flatten().unwrap_or_default();
     if jobs.is_some_and(MapJobPool::is_superseded) {
         return Err("superseded map preparation".into());
     }
@@ -561,12 +564,16 @@ pub(in crate::scene) fn prepare_internal(
     let mut river_plans = Vec::new();
     let mut river_debug = Vec::new();
     if options.river_promotion != 0 && !options.visual_only && !options.menu_look {
-        match super::river_promotion::detect(&bsp, &mesh, &inline_mesh, &inline_batch_models, &library) {
+        match super::river_promotion::detect(&bsp, &mesh, &inline_mesh, &inline_batch_models, &library, options.river_promotion) {
             Ok(bodies) => {
                 super::river_promotion::report(&bsp, &bodies);
                 river_debug = bodies.iter()
                     .map(|body| super::river_promotion::debug::BodyDebug::new(&bsp, body)).collect();
-                river_plans = super::river_promotion::plan::build(&bsp, &bodies, &mut river_debug);
+                river_plans = if options.river_source {
+                    super::river_promotion::flow::build(&bodies, &mut river_debug)
+                } else {
+                    super::river_promotion::plan::build(&bsp, &bodies, &mut river_debug, options.river_promotion)
+                };
             },
             Err(error) => eprintln!("[RIVER PROMOTION] skipped: {error}"),
         }
@@ -1024,6 +1031,8 @@ pub(in crate::scene) fn prepare_internal(
             material.thermal_lava |= shader.contents & 0x0000_0002 != 0;
             material.acid_slime |= shader.contents & 0x0002_0000 != 0;
             material.resolve_exclusive_liquid();
+            material.deep_snow = deep_snow.depths.get(index).is_some_and(|&depth| depth > 0.0);
+            if material.deep_snow && !deep_snow.weather[index] { material.surface_material = jka_assets::bsp::MATERIAL_SNOW as u8; }
             material
         })
         .collect();
@@ -1725,6 +1734,13 @@ pub(in crate::scene) fn prepare_internal(
             walk(item)
         }).collect::<Vec<_>>()
     };
+    for (&surface, &depth) in &deep_snow.raised {
+        if let Some(surface) = legacy_dlight_surfaces.get_mut(surface) {
+            if surface.cull_kind != 0 { surface.cull_kind = 2; }
+            surface.plane = [0.0; 4];
+            surface.bounds_max[1] += depth;
+        }
+    }
     if let Some(hmm) = hmm_prepared.as_ref() {
         // Any unit can become displaced while streaming. Relief invalidates the
         // flat plane rejection: preserve NODLIGHT (0), otherwise widen the
@@ -2598,9 +2614,13 @@ pub(in crate::scene) fn prepare_internal(
         println!("{name}: {relocated} of {inferred} flare shadow lamp(s) were inside solid brushes and moved to open space");
     }
 
-    if options.river_promotion == super::river_promotion::REPLACE {
+    if super::river_promotion::replaces(options.river_promotion) {
         super::river_promotion::ownership::admit(
             &mut river_plans, &mut river_debug, &mut batches, &mut pvs_batches, &legacy_dlight_triangle_surfaces,
+            &bsp, &inline_models, &inline_batches,
+        );
+        super::river_promotion::ownership::color(
+            &mut river_plans, [&batches, &pvs_batches], &vertices, &inline_batches, &inline_vertices, &textures.images,
         );
     }
     let (coastal_bathymetry, stock_fish_water) = if options.ocean {
@@ -2614,6 +2634,7 @@ pub(in crate::scene) fn prepare_internal(
     let static_glow_grid_gains = crate::scene::glow_estimate::lightgrid_gains(bsp.light_grid.as_ref(),
         &static_bake_lights, baked_sun_encoding, options.map_overbright_bits, options.overbright_bits);
     Ok(PreparedMap {
+        deep_snow: Arc::new(deep_snow),
         river_plans: Arc::new(river_plans),
         river_promotion_mode: options.river_promotion,
         river_debug: Arc::new(river_debug),
