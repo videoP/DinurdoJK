@@ -1,6 +1,6 @@
 //! The map water's caustics: light mirrored onto the world and the models above
 //! it (r_waterReflectedLight), and focused on the bed below it (r_waterCaustics).
-//! Tidewater and Hybrid water light their own beds.
+//! Tidewater lights its sea's bed itself (`set_sea_beds`).
 //!
 //! On the bed it is Tidewater's own lookup at the refracted entry point, without its
 //! absorption: lakes, rivers and stock water draw their own.
@@ -51,7 +51,9 @@ const FIELD_PAD: f32 = 60.0 * OCEAN_UNITS_PER_METER;
 const COVER_REACH: f32 = 2048.0;
 /// No roof over the water.
 const OPEN: f32 = 1.0e20;
-/// Share of the lightgrid's light the water mirrors at r_waterReflectedLight 1.
+/// Share of water's physical reflectance at r_waterReflectedLight 1: all of it looked too harsh.
+const REFLECTED_STRENGTH: f32 = 0.5;
+/// Share of the lightgrid's light the water mirrors at r_waterReflectedLight 1, before `REFLECTED_STRENGTH`.
 const LOCAL_REFLECTANCE: f32 = 0.3;
 /// Tidewater's caustic strength (lighting.rs CAUSTIC_STRENGTH) times the mean of its gust factor
 /// (causticsDetailK), whose gusts are hundreds of metres wide.
@@ -106,6 +108,39 @@ pub(in crate::renderer) struct WaterField {
     pub top: f32,
     /// Roofed water, and open water, that has light of its own in the second block.
     pub local: [bool; 2],
+    /// Per texel, whether its water is sea. Empty where the map's waters are all of one kind.
+    pub sea: Vec<bool>,
+}
+
+impl WaterField {
+    /// Tells the sea from the lakes, for `set_sea_beds`.
+    pub(in crate::renderer) fn mark_sea(&mut self, bodies: &crate::ocean::water_kind::WaterBodies) {
+        use crate::ocean::water_kind::WaterKind;
+        let of = |kind| bodies.iter().any(|body| body.kind == kind);
+        if !(of(WaterKind::Salt) && of(WaterKind::Fresh)) { return; }
+        // The smaller bounds last: a pond can lie inside those of a sea at its height.
+        let size = |s: &crate::ocean::OceanSurface| (s.maximum[0] - s.minimum[0]) * (s.maximum[1] - s.minimum[1]);
+        let mut order: Vec<_> = bodies.iter().collect();
+        order.sort_by(|a, b| size(&b.surface).total_cmp(&size(&a.surface)));
+        self.sea = vec![false; self.width * self.height];
+        for body in order {
+            let s = &body.surface;
+            for z in span(self.min[1], self.step, self.height, s.minimum[1], s.maximum[1]) {
+                for x in span(self.min[0], self.step, self.width, s.minimum[0], s.maximum[0]) {
+                    let at = z * self.width + x;
+                    if (self.texels[at][1] - s.plane_height).abs() <= 4.0 { self.sea[at] = body.kind == WaterKind::Salt; }
+                }
+            }
+        }
+    }
+}
+
+/// The field of a map with both kinds of water, on the CPU to take the sea's beds out of it.
+struct SeaBeds {
+    texture: wgpu::Texture,
+    /// The field's first block.
+    texels: Vec<[f32; 4]>,
+    sea: Vec<bool>,
 }
 
 /// The horizontal direction of the light over a water texel times its directional share, 11 bits each, from 1.
@@ -321,7 +356,7 @@ pub(in crate::renderer) fn build_field(water: &[WaterVolume], cover: Option<&Wea
     let local = [light.iter().any(|t| t[3] > 0.0), light.iter().any(|t| t[3] < 0.0)];
     let texels: Vec<_> = texels.chain(light.iter().copied()).collect();
     (local != [false; 2] || texels[..width * height].iter().any(|t| t[0] > NONE)).then_some(WaterField {
-        min: lo, step, width, height, texels, top: bodies.iter().fold(NONE, |top, v| top.max(v.maximum[1])), local,
+        min: lo, step, width, height, texels, top: bodies.iter().fold(NONE, |top, v| top.max(v.maximum[1])), local, sea: Vec::new(),
     })
 }
 
@@ -598,6 +633,8 @@ pub(in crate::renderer) struct WaterCausticsBinding {
     noise: bool,
     /// Toward the light while lit (overhead without a sun), for the generator.
     lit_sun: Option<[f32; 3]>,
+    sea_beds: Option<Arc<SeaBeds>>,
+    sea_beds_shown: bool,
     /// Changes whenever a view changes; models rebind on a new value.
     generation: u64,
     clock: Clock,
@@ -650,7 +687,7 @@ impl WaterCausticsBinding {
             field_view: field.create_view(&Default::default()),
             fine_view: map_view.clone(), broad_view: map_view,
             sampler, uniform, placement: None, source: Source::None,
-            generator: None, generator_failed: false, noise: false, lit_sun: None,
+            generator: None, generator_failed: false, noise: false, lit_sun: None, sea_beds: None, sea_beds_shown: true,
             generation: NEXT_GENERATION.fetch_add(1, Ordering::Relaxed),
             clock: Clock { sea: CausticSea::new(), last: None, pending: 0.0, seconds: 0.0, maps_due: false },
         }
@@ -700,6 +737,8 @@ impl WaterCausticsBinding {
     /// Installs a map's field (None on unload or a map without water). Returns
     /// whether the views changed (rebind the receiver group).
     pub(in crate::renderer) fn install(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, field: Option<WaterField>) -> bool {
+        self.sea_beds = None;
+        self.sea_beds_shown = true;
         let Some(field) = field else {
             if self.placement.take().is_none() {
                 return false;
@@ -719,8 +758,31 @@ impl WaterCausticsBinding {
         );
         self.field_view = texture_field.create_view(&Default::default());
         self.placement = Some(Placement { min: field.min, step: field.step, width: field.width, height: field.height, top: field.top, local: field.local });
+        if !field.sea.is_empty() {
+            let mut texels = field.texels;
+            texels.truncate(field.width * field.height);
+            texels.shrink_to_fit();
+            self.sea_beds = Some(Arc::new(SeaBeds { texture: texture_field, texels, sea: field.sea }));
+            self.sea_beds_shown = true;
+        }
         self.generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
         true
+    }
+
+    /// Whether the bed of the sea has these caustics, beside that of the lakes: not while Tidewater lights it.
+    pub(in crate::renderer) fn set_sea_beds(&mut self, queue: &wgpu::Queue, shown: bool) {
+        if self.sea_beds_shown == shown { return; }
+        self.sea_beds_shown = shown;
+        let (Some(beds), Some(placement)) = (&self.sea_beds, self.placement) else { return };
+        // A bottom above everything: no point lies in this water (water_caustic_light.slang waterCausticBed).
+        let texels: Vec<[f32; 4]> = beds.texels.iter().zip(&beds.sea)
+            .map(|(&[open, near, bottom, stop], &sea)| [open, near, if sea && !shown { -NONE } else { bottom }, stop]).collect();
+        let (width, height) = (placement.width as u32, placement.height as u32);
+        queue.write_texture(
+            beds.texture.as_image_copy(), bytemuck::cast_slice(&texels),
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(width * 16), rows_per_image: Some(height) },
+            wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        );
     }
 
     /// Per frame, while the effect is on: binds Tidewater's caustic maps when
@@ -809,6 +871,7 @@ impl WaterCausticsBinding {
     /// the map has no sun at all, so its open water takes the local light too.
     pub(in crate::renderer) fn write(&mut self, queue: &wgpu::Queue, light: Option<([f32; 3], [f32; 3])>, sunless: bool,
         strength: f32, reach: f32, bed: f32) {
+        let strength = strength * REFLECTED_STRENGTH;
         // Both effects off: nothing reads the maps, so `encode` must not draw them either.
         let placement = self.placement.filter(|_| self.source != Source::None && (strength > 0.0 || bed > 0.0));
         let sun = light.and_then(|(travel, radiance)| {

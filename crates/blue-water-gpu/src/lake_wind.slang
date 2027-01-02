@@ -75,7 +75,7 @@ DropOut jka_lake_spray_vertex(uint vertex : SV_VulkanVertexID, uint instance : S
     let alpha = smoothstep(0.0, 0.04, t) * (1.0 - smoothstep(0.6, 1.0, t / life))
         * (1.0 - smoothstep(0.75, 1.0, length(at - camera.position.xz) / (0.5 * float(JKA_SPRAY_SIDE) * JKA_SPRAY_CELL)));
     jka_lake_drop_frame();
-    if (dropQuad(o, world, velocity, radius, alpha, more.y, vertex % 6u)) { o.sun = jka_lake_sun() * jka_water_sun_admission(at, admission); }
+    if (dropQuad(o, world, velocity, radius, alpha, more.y, vertex % 6u)) { o.sun = jka_lake_sun() * jka_water_sun_admission(float3(at.x, jka_boundary.sky_plane.x / jka_boundary.scale.x, at.y), admission); }
     return o;
 }
 

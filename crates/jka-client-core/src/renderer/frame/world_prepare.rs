@@ -76,9 +76,9 @@ impl Renderer {
                 self.bsp_model_lod_scale, self.bsp_model_lod_bias, self.bsp_model_lod_debug,
                 self.bsp_model_lod_enabled,
             ); }
-            // Streamed HMM relief (r_hmm != 0): after AUTO 4 picked its plan,
+            // Streamed HMM relief (r_relief 2): after AUTO 4 picked its plan,
             // before dlight lists and culling read the draw ranges.
-            crate::renderer::world::hmm::update(&self.queue, world, camera.position, self.hmm_fade);
+            crate::renderer::world::hmm::update(&self.queue, world, camera.position, self.hmm_relief);
             if world.active_pipeline_variant.legacy_dlights
                 && probe_mask & probe::LEGACY_DLIGHT_LISTS == 0 {
                 crate::renderer::lighting::legacy_dlight_lists::prepare_legacy_dlight_draws(

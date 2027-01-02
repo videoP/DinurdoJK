@@ -33,12 +33,24 @@ float4 fs_material_map_debug(VertexOut input) : SV_Target0 {
 
     // Use pre-parallax UVs to show the height pattern without its own UV shift.
     var rgb = float3(1.0, 0.0, 1.0);
-    if (has_map) {
+    // Z comes from X and Y, as in cotangent_normal: BC5 normal maps store no Z.
+    var map_normal = float3(0.0, 0.0, 1.0);
+    if (has_map && MATERIAL_MAP_DEBUG != 2u) {
+        map_normal = companion_sample_normal(input.uv).xyz * 2.0 - float3(1.0);
+        if (MATERIAL_MAP_DEBUG == 3u) { map_normal.xy *= material.pbr_params0.xy; }
+        map_normal.z = sqrt(clamp(1.0 - dot(map_normal.xy, map_normal.xy), 0.0, 1.0));
+    }
+    if (MATERIAL_MAP_DEBUG == 3u) {
+        // The direction the surface faces, normal map included, on JKA axes (Z up).
+        let frame = cotangent_frame(input);
+        let n = normalize(frame[0] * map_normal.x + frame[1] * map_normal.y + frame[2] * map_normal.z);
+        rgb = float3(n.x, -n.z, n.y) * 0.5 + float3(0.5);
+    } else if (has_map) {
         if (MATERIAL_MAP_DEBUG == 2u) {
             let height = companion_sample_height(input.uv, ddx(input.uv), ddy(input.uv));
             rgb = float3(djk_select(height.r, height.a, (flags & MATERIAL_FLAG_HEIGHT_FROM_ALPHA) != 0u));
         } else {
-            rgb = companion_sample_normal(input.uv).rgb;
+            rgb = map_normal * 0.5 + float3(0.5);
         }
     }
     if (!LEGACY_WORLD_ENCODED_BLEND) {

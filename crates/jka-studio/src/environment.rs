@@ -79,7 +79,7 @@ properties! {
     Scatter Weather "Scattered puddles" 0.00 1.00,
     Snow Weather "Snowflake density" 0.00 50.00,
     WindVisuals Weather "Wind visuals" 0.00 1.00,
-    Fog Atmosphere "Fog strength" 0.0 10.0,
+    Fog Atmosphere "Fog strength" -1.0 10.0,
     EV Grade "Exposure (EV)" -4.0 4.0,
     Contrast Grade "Contrast" 0.0 2.0,
     Saturation Grade "Saturation" 0.0 2.0,

@@ -506,8 +506,9 @@ impl Renderer {
         let old_reef = self.ui_state.reef_progress.map(|p| (p.label, p.completed, p.total));
         let ocean = self.world.as_ref().and_then(|world| world.ocean_live.as_ref()).and_then(|live| live.hud_progress());
         let old_ocean = self.ui_state.ocean_progress.map(|p| (p.label, p.completed, p.total));
-        // With several rivers, the one furthest behind.
-        let river = self.live_rivers.iter().filter_map(|river| river.promotion_progress()).min()
+        // All rivers of the map together.
+        let river = self.live_rivers.iter().filter_map(|river| river.promotion_progress())
+            .reduce(|a, b| (a.0 + b.0, a.1 + b.1)).filter(|(completed, total)| completed < total)
             .map(|(completed, total)| ("Waiting for steady flow", completed, total));
         let old_river = self.ui_state.river_progress.map(|p| (p.label, p.completed, p.total));
         if self.ui_state.shader_compile_hud != status || old_sky != sky || old_fish != fish || old_reef != reef || old_ocean != ocean || old_river != river {

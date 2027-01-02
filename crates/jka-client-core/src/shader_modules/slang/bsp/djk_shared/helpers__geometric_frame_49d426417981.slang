@@ -71,8 +71,8 @@ if ((!ENABLE_POM || (material_flags() & MATERIAL_FLAG_HEIGHT_MAP) == 0u)) {
         return input.uv;
     }
 
-    let renderer_height_scale = max(float(pbr_settings.values.z) * 0.001, 0.001);
-    let height_scale = djk_select(renderer_height_scale, material.params.y, material.params.y > 0.0);
+    // values.z: r_parallaxScale * 1000, over the authored depth or the default 0.04.
+    let height_scale = djk_select(0.04, material.params.y, material.params.y > 0.0) * float(pbr_settings.values.z) * 0.001;
     let grazing = 1.0 - clamp(view_ts.z, 0.0, 1.0);
     var layer_count = uint(round(lerp(8.0, 24.0, grazing)));
     let uv_dx = ddx(input.uv);

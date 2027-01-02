@@ -8,7 +8,7 @@ use crate::cgame::player_presenter::source_player::{
     self, build_source_player_model, source_descriptor_qpath,
 };
 use crate::cgame::player_presenter::{
-    asset_jobs, build_lod_gpu_meshes, BodyBake, materials, openjk_default_gla, parse_gla,
+    asset_jobs, build_lod_gpu_meshes, BodyBake, BodyFolds, materials, openjk_default_gla, parse_gla,
     static_model_key, AlphaGen, Arc, AssetPriority, AssetRegistry, AssetSearchPath,
     AssetSource, AssetState,BTreeMap, DynamicModelAlphaMode, GlaAnimation, HashMap, JiggleProfile, JiggleRemeshTuning,
     Mutex, OnceLock, PlayerModelAsset, PlayerPresenter, PlayerSurfaceAsset, Requested,
@@ -1099,7 +1099,7 @@ fn surface_flags_with_overrides(name: &str, flags: u32, overrides: &[SurfOverrid
 }
 
 /// Every whole-body slider, before anything is fitted to the model. Returns the
-/// moved joints when height or age changed. A failure keeps the authored body.
+/// moved joints when a slider moves any. A failure keeps the authored body.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::cgame::player_presenter) fn shape_body(
     glm: &mut jka_assets::ghoul2::GlmModel,
@@ -1109,19 +1109,20 @@ pub(in crate::cgame::player_presenter) fn shape_body(
     native_pivots: Option<&[[f32; 3]]>,
     face: jka_assets::body_shape::procedural::FaceSource,
     visible: &dyn Fn(usize) -> bool,
+    added: &mut [jka_assets::source1_rig::SourceJiggleBinding],
     label: &str,
 ) -> Option<Vec<[f32; 3]>> {
     if tuning.body_shape.is_neutral() {
         return None;
     }
-    jka_assets::body_shape::procedural::apply(glm, gla, female, tuning.body_shape, native_pivots, face, visible)
+    jka_assets::body_shape::procedural::apply(glm, gla, female, tuning.body_shape, native_pivots, face, visible, added)
         .unwrap_or_else(|error| {
             println!("PLAYER BODY SHAPE WARNING: {label}: {error}");
             None
         })
 }
 
-/// Breast size and shape and glute size, after the jiggle regions were fitted. Returns the size
+/// Breast and glute shapes, after the jiggle regions were fitted. Returns the size
 /// shape and the model without it, which the denser jiggle mesh starts from.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::cgame::player_presenter) fn size_body(
@@ -1136,13 +1137,15 @@ pub(in crate::cgame::player_presenter) fn size_body(
 ) -> Option<(jka_assets::body_shape::shapes::SizeField, Arc<jka_assets::ghoul2::GlmModel>)> {
     use jka_assets::body_shape::shapes::{apply_size, SizeField};
     let tuning = tuning.clamped();
-    if tuning.breast_size == 0.0 && tuning.glute_size == 0.0 && tuning.breast_shape == 0.5 {
+    if tuning.breast_size == 0.0 && tuning.glute_size == 0.0 && tuning.glute_crease == 0.0 && tuning.breast_shape == 0.5 {
         return None;
     }
     let jiggle = jiggle?;
     let landmarks = jiggle.size_landmarks(glm, gla, native_pivots, visible);
     let mut sized = glm.as_ref().clone();
-    let field = SizeField::new(female, landmarks, tuning.breast_size, tuning.breast_shape, tuning.glute_size).and_then(|field| {
+    let field = SizeField::new(
+        female, landmarks, tuning.breast_size, tuning.breast_shape, tuning.glute_size, tuning.glute_crease,
+    ).and_then(|field| {
         let Some(field) = field else { return Ok(None) };
         apply_size(&mut sized, &field, |surface, vertex| jiggle.glm_size_shares(surface, vertex))?;
         Ok(Some(field))
@@ -1219,18 +1222,21 @@ fn build_character_model(
     // Belly refinement appends vertices. Preserve the authored sample density
     // for the chest and hip fit, while still using the shaped positions.
     let mut authored_counts = Vec::new();
+    // The same mesh before the whole-body sliders, for the shade of new folds.
+    let mut authored_body = None;
     let body_shape_pivots = if body_shape_available {
         if jiggle_remesh.body_shape.clamped().belly > 0.0 {
             authored_counts = glm.lods[0].surfaces.iter().map(|s| s.vertices.len()).collect();
             jka_assets::body_shape::procedural::refine_belly(Arc::make_mut(&mut glm), &gla, None, jiggle_remesh.body_shape);
         }
+        authored_body = (!jiggle_remesh.body_shape.is_neutral()).then(|| Arc::clone(&glm));
         shape_body(
             Arc::make_mut(&mut glm), &gla, female, jiggle_remesh, None,
-            jka_assets::body_shape::procedural::FaceSource::Skeleton, &visible, &model_qpath,
+            jka_assets::body_shape::procedural::FaceSource::Skeleton, &visible, &mut [], &model_qpath,
         ).map(Arc::new)
     } else { None };
     let body_shape_binding = body_shape_pivots.as_deref().map(|p| {
-        jka_assets::body_shape::BodyShapeBinding::new(&gla, None, p).map(Arc::new)
+        jka_assets::body_shape::BodyShapeBinding::new(&gla, None, p, jiggle_remesh.body_shape.head_scale()).map(Arc::new)
     }).transpose()?;
     if glm.num_bones > gla.skeleton.len() {
         return Err(format!(
@@ -1330,9 +1336,11 @@ fn build_character_model(
         &mut glm, &gla, jiggle.as_deref(), female, jiggle_remesh,
         body_shape_pivots.as_deref().map(Vec::as_slice), &visible, &model_qpath,
     );
+    let folds = BodyFolds::new(authored_body.as_deref(), size.as_ref().map(|(_, before)| before.as_ref()), &glm, &visible);
     let body = BodyBake {
         key: jiggle_remesh.fingerprint(),
         size: size.as_ref().map(|(field, before)| (field, before.as_ref())),
+        folds: folds.as_ref(),
     };
     let lod = glm
         .lods

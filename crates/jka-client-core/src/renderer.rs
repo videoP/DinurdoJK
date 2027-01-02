@@ -386,6 +386,7 @@ pub mod ninja_snow_volume;
 mod snow_clouds;
 pub mod ninja_snow_berm;
 pub mod deep_snow;
+mod snow_crystals;
 pub mod ninja_lava;
 pub mod ninja_lava_steam;
 pub mod frame;
@@ -1160,6 +1161,8 @@ struct Renderer {
     sky_portal_camera_bind_group: wgpu::BindGroup,
     surface_layout: wgpu::BindGroupLayout,
     fast_surface_layout: wgpu::BindGroupLayout,
+    /// Which parts of the ocean, rivers and wind drifts run in a frame.
+    frame_scheduler: jka_render_core::frame_scheduler::FrameScheduler,
     surface_deformation: SurfaceDeformationGpu,
     planar_reflection_layout: wgpu::BindGroupLayout,
     planar_reflection: PlanarReflectionResources,
@@ -1292,6 +1295,8 @@ struct Renderer {
     /// period below keeps a glance away from a pond from stuttering the waves.
     ocean_hidden_time: f32,
     ocean_settings: crate::ocean::OceanSettings,
+    /// `OceanSettings::backend` as last asked for; `ocean_settings` holds what this map's waters make of it.
+    ocean_backend_asked: u8,
     /// The map ocean's physics waves for the shared FFT (`SetSailingSea`);
     /// re-applied whenever the shared ocean is recreated.
     sailing_sea: Option<std::sync::Arc<jka_movement::SailingSea>>,
@@ -1678,6 +1683,7 @@ struct Renderer {
     scene_sky: environment::scene_sky::SceneSky,
     model_sky_light: environment::model_sky_light::Slot,
     ponlai_shadow_pipelines: Option<environment::ponlai::bsp_shadow::Pipelines>,
+    water_sun: lighting::water_sun::WaterSun,
     ponlai_shadow_pending: Option<environment::ponlai_host::ShadowPending>,
     ponlai_clouds_enabled: bool,
     weather_wind: crate::ocean::AtmosphericWind,
@@ -1890,13 +1896,16 @@ struct Renderer {
     pbr_enabled: bool,
     material_map_debug: u8,
     pbr_cubemaps: bool,
-    /// Parallax occlusion on top of PBR (`r_pom`). Only meaningful while PBR is on.
+    /// Parallax relief (`r_relief 1`), with or without PBR shading.
     pom_enabled: bool,
     /// r_mergeTest, see `build_merge_test_groups`.
     merge_test: bool,
-    /// Live `r_hmmDistance` / `r_hmmFadeDistance` (upstream `hmmdistance`,
-    /// `hmmfadedistance`), consumed by the HMM fade compute pass.
-    hmm_fade: [f32; 2],
+    /// `r_parallaxScale`.
+    parallax_scale: f32,
+    /// Live mesh relief: `r_hmmDistance` (0 while `r_relief` is not Mesh),
+    /// `r_hmmFadeDistance` and `r_hmmGlobalScale` (upstream `hmmdistance`,
+    /// `hmmfadedistance`, `hmmglobalscale`).
+    hmm_relief: [f32; 3],
     deluxe_mapping_enabled: bool,
     deluxe_specular: f32,
     micro_shadows: f32,
@@ -1938,6 +1947,7 @@ struct Renderer {
     world_gi_status: Option<&'static str>,
     // Bounded outstanding GI submissions, retained across map changes.
     world_gi_background_in_flight: std::collections::VecDeque<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    river_background: live_river::Background,
     world_gi_bake_budget: u32,
     world_gi_timing: frame::world_gi_timing::WorldGiTiming,
     world_gi_receiver_controls: [u32; 2],
@@ -2001,6 +2011,8 @@ struct Renderer {
     /// Deferred cloud-shadow multiplier for opaque light only. No work when disabled.
     /// BSP global fog from the scene's own depth (the ordinary path).
     scene_depth_fog: post::scene_depth_fog::SceneDepthFog,
+    /// The same pass for `r_fogStrength`'s added fog.
+    added_depth_fog: post::scene_depth_fog::SceneDepthFog,
     /// In-scene OpenJK global fog before entity FX, keyed by (attachment
     /// format, samples). Only compiled while `legacy_fog_needs_prepass`.
     legacy_global_fog_pipeline: Option<((wgpu::TextureFormat, u32), wgpu::RenderPipeline)>,

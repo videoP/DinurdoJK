@@ -458,7 +458,7 @@ pub(in crate::renderer) fn instantiate_portal_draw_plans(
     inline_full_start: usize,
     cull_records: &mut Vec<GpuCullRecord>,
     initial_indirect: &mut Vec<DrawIndexedIndirectArgs>,
-    // HMM relief margin (0 without r_hmm): recipe bounds come from authored
+    // HMM relief margin (0 without mesh relief): recipe bounds come from authored
     // positions, like the FULL pieces' bounds that upload widened.
     bounds_margin: f32,
 ) -> Option<Auto4Instance> {

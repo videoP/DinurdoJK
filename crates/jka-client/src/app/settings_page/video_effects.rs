@@ -10,17 +10,12 @@ use crate::app::egui_theme::Reset as R;
 use crate::app::App;
 use crate::ui as u;
 use crate::ui::kit::Tone;
-use crate::ui::{Ghoul2SkinningMode, ReflectionQuality, SaberMarkMode};
+use crate::ui::{Ghoul2SkinningMode, SaberMarkMode};
 
 const FX_LEGACY_SLIDER: f32 = crate::fx::FX_FPS_MAX as f32 + 1.0;
 const FX_PHYSICS: [u32; 3] = [crate::fx::FX_PHYSICS_OFF, crate::fx::FX_PHYSICS_AUTHORED, crate::fx::FX_PHYSICS_ALL];
 const FX_LOD: [u32; 3] = [crate::fx::FX_LOD_OFF, crate::fx::FX_LOD_AUTHORED, crate::fx::FX_LOD_ADAPTIVE];
 const SABER_MARKS: [SaberMarkMode; 3] = [SaberMarkMode::Off, SaberMarkMode::Legacy, SaberMarkMode::Enhanced];
-const REFLECTIONS: [ReflectionQuality; 6] = [
-    ReflectionQuality::Off, ReflectionQuality::Legacy, ReflectionQuality::Low,
-    ReflectionQuality::Medium, ReflectionQuality::High, ReflectionQuality::Ultra,
-];
-const REFLECTION_LABELS: [&str; 6] = ["Off", "Legacy", "Low", "Medium", "High", "Ultra"];
 
 const NINJA_CVARS: &[&str] = &[
     "r_ninjaFireReactions", "r_ninjaFirePromote", "r_ninjaSmokePromote", "r_ninjaFireFlicker", "r_ninjaFireAirflow",
@@ -174,60 +169,17 @@ impl App {
         rows.reset_by(on_off(d.saber_flares), vreset(u::VIDEO_ROW_SABER_FLARES));
         rows.switch(step(u::VIDEO_ROW_SABER_IMPACT_FX, usize::from(v.saber_impact_fx)), "Saber impact effects",
             "Authored saber hit/block EFX. Sparks, smoke and EFX-owned lights; off hides the whole tagged impact-effect tree while leaving blades, flares, sounds and saber marks alone. Live impact primitives are kept, so toggling while a demo is paused A/Bs the same frozen FX population.",
-            "", v.saber_impact_fx);
+            "r_saberImpactFx", v.saber_impact_fx);
         rows.reset_by(on_off(d.saber_impact_fx), vreset(u::VIDEO_ROW_SABER_IMPACT_FX));
         let current = position(&SABER_MARKS, &v.saber_marks, 1);
         rows.choice(step(u::VIDEO_ROW_SABER_MARKS, current), "Saber marks",
             "Saber/world contact presentation. Legacy follows OpenJK: contact once per presentation frame, a 10-second burn/glow mark and 100 ms saberhitwall audio debounce. Enhanced is a smooth molten-surface effect: movement lays a curved melt path, holding the blade still accumulates heat, widens and raises the molten lips, sags under gravity and grows sludge/drips before cooling to a dark scar. FX FPS does not control saber/world marks. Presentation only.",
-            "", &["Off", "Legacy", "Enhanced"], current);
+            "r_saberMarks", &["Off", "Legacy", "Enhanced"], current);
         rows.reset_by(["Off", "Legacy", "Enhanced"][position(&SABER_MARKS, &d.saber_marks, 1)], vreset(u::VIDEO_ROW_SABER_MARKS));
 
-        self.water_wake_rows(rows);
         self.gore_rows(rows, &d);
         self.ninja_effect_rows(rows);
-        self.reflection_rows(rows, &d);
-        ("Effects".to_owned(), "Particles, saber effects, water wake, flares and reflections.".to_owned())
-    }
-
-    fn water_wake_rows(&self, rows: &mut Rows) {
-        let v = &self.video;
-        let ocean = &v.ocean_settings;
-        rows.section("Water wake");
-        rows.cvar_choice("Water wake",
-            "Player wakes on every water type. Off disables all player wakes, including the Fluid Ninja river and ocean wake. Legacy uses the animated JKA wake on unpromoted water and the shared Fluid Ninja wake on lakes, Tidewater, Ninja rivers and Ninja ocean. Enhanced applies lake ripple normals to vanilla water instead of the wake shader and enables promoted-water deformation (lakes). Enhanced also enables full-resolution lava and slime wakes. Ambient wave foam is unchanged.",
-            "cg_waterwake", &[("0", "Off"), ("1", "Legacy"), ("2", "Enhanced")], &v.water_wake.to_string());
-        if v.water_wake == 0 {
-            return;
-        }
-        rows.cvar_slider("Bullet / explosion ripples",
-            "Ripples from shots and explosions. Bullets and explosions disturb water and lava through the player wake (japro sailing route). 1 = japro's strengths, 0 off. Needs Water wake on; lava and slime require Enhanced.",
-            "cg_waterImpactStrength", v.water_impact_strength, 0.0, 4.0, 0.05);
-        rows.display_last(&format!("{:.2}x", v.water_impact_strength));
-        if jka_ninja::INCLUDED {
-            rows.slider(act(|app, value| if let Value::Number(n) = value { app.edit_shared_ocean(|o| o.tidewater.ninja_wake_height = n) }),
-                "Wake height", "How far the Fluid Ninja wake raises the Tidewater ocean's surface. 1 is Fluid Ninja's own strength; 0 keeps the surface flat, with ripples and foam only. Lakes and rivers draw ripples and foam without it.",
-                "r_tidewaterNinjaWakeHeight", ocean.tidewater.ninja_wake_height, 0.0, 10.0, 0.25);
-            rows.set_default(Some(Value::Number(crate::ocean::OceanSettings::default().tidewater.ninja_wake_height)));
-        }
-        if v.water_wake != 2 {
-            return;
-        }
-        rows.switch(act(|app, value| if let Value::Bool(on) = value {
-                app.video.ocean_settings.interaction = on;
-                app.commit_ocean_settings();
-            }),
-            "Player water deformation",
-            "Players push the water surface. Lake surfaces. Requires Enhanced wake.",
-            "", ocean.interaction);
-        if ocean.interaction {
-            rows.slider(act(|app, value| if let Value::Number(n) = value {
-                    app.video.ocean_settings.interaction_strength = n.max(0.0);
-                    app.commit_ocean_settings();
-                }),
-                "Deformation strength",
-                "How far players push the water. Applies to all water renderers.",
-                "", ocean.interaction_strength, 0.0, 20.0, 0.1);
-        }
+        ("Effects".to_owned(), "Particles, saber effects, blood, fire and flares.".to_owned())
     }
 
     fn gore_rows(&self, rows: &mut Rows, d: &u::VideoSettings) {
@@ -345,11 +297,6 @@ impl App {
             "r_ninjaFireHeatHaze", crate::ninja_fire_debug::heat_haze());
         rows.disable_last(!ninja);
 
-        rows.section("Snow");
-        rows.cvar_choice("Snow footprints",
-            "Footprints in snow and other media. Same choice as the Surface page; Ninja composite selects the Fluid Ninja painter and composite presentation when available.",
-            "r_footprints", &[("off", "Off"), ("2d", "2D"), ("3d", "3D"), ("ninja", "Ninja"), ("ninja_composite", "Ninja composite")],
-            self.video.footprints.config_value());
         rows.buttons("Restore the registered session defaults for Ninja fire.", &[
             (command(act(|app, _| {
                 for name in NINJA_CVARS {
@@ -360,17 +307,6 @@ impl App {
                 }
             })), "Reset Ninja diagnostics", false),
         ]);
-    }
-
-    fn reflection_rows(&self, rows: &mut Rows, d: &u::VideoSettings) {
-        let v = &self.video;
-        rows.section("Reflections");
-        let current = position(&REFLECTIONS, &v.reflection_quality, 4);
-        rows.dropdown(step(u::VIDEO_ROW_SSR, current), "Reflection quality",
-            "Master reflection policy. Off removes optional tcGen environment stages but keeps genuinely translucent authored effects (such as custom glass), and strips opaque environment bases that have a diffuse replacement. Legacy keeps authored environment maps with no enhanced reflections; Low enables probes, Medium adds screen-space reflections, High adds one dynamically selected planar reflector, and Ultra raises SSR quality with up to four planar reflectors. Changes apply live, except raising to High/Ultra or crossing Off needs the map prepared again; until the pending renderer update the renderer runs the nearest quality the loaded map supports. Expensive techniques fall back automatically.",
-            "r_reflectionQuality", &REFLECTION_LABELS, current);
-        rows.reset_by(REFLECTION_LABELS[position(&REFLECTIONS, &d.reflection_quality, 4)], vreset(u::VIDEO_ROW_SSR));
-        rows.pending_key("reflections");
     }
 }
 

@@ -319,12 +319,13 @@ pub(in crate::renderer) fn encode_screenshot_job(
             std::fs::create_dir_all(&screenshot_dir).map_err(|error| {
                 format!("could not create {}: {error}", screenshot_dir.display())
             })?;
-            let path = screenshot_dir.join(format!(
-                "shot{}{}.{}",
-                screenshot_timestamp(),
-                suffix.as_deref().unwrap_or(""),
-                extension
-            ));
+            let name = format!("shot{}{}", screenshot_timestamp(), suffix.as_deref().unwrap_or(""));
+            let mut path = screenshot_dir.join(format!("{name}.{extension}"));
+            // Several in one second keep a name of their own.
+            for copy in 2..1000 {
+                if !path.exists() { break; }
+                path = screenshot_dir.join(format!("{name}_{copy:03}.{extension}"));
+            }
             std::fs::write(&path, &bytes)
                 .map_err(|error| format!("could not write {}: {error}", path.display()))?;
             let file_io_ms = file_io_started.elapsed().as_secs_f64() * 1000.0;

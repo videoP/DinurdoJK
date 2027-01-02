@@ -203,21 +203,35 @@ pub struct Ghoul2GpuVertex {
     /// Strongest post-skin soft-tissue region for this vertex; u32::MAX = none.
     pub jiggle_region: u32,
     pub jiggle_weight: f32,
-    /// How fast `jiggle_weight` changes along the bind-pose surface, packed by
-    /// `pack_jiggle_slope`. Skinning tilts the normal with it.
+    /// How fast `jiggle_weight` changes along the bind-pose surface
+    /// (`set_jiggle_slope`; skinning tilts the normal with it), and in the top
+    /// 5 bits how much a body fold darkens this vertex (`set_fold`).
     pub jiggle_slope: u32,
 }
 
 impl Ghoul2GpuVertex {
-    /// Three signed 10-bit lanes, each -1..1 weight per unit.
-    pub fn pack_jiggle_slope(slope: [f32; 3]) -> u32 {
-        slope.iter().enumerate().fold(0, |packed, (lane, value)| {
-            packed | ((((value.clamp(-1.0, 1.0) * 511.0).round() as i32 as u32) & 0x3ff) << (10 * lane))
-        })
+    const FOLD_SHIFT: u32 = 27;
+
+    /// Three signed 9-bit lanes, each -1..1 weight per unit. Keeps the fold.
+    pub fn set_jiggle_slope(&mut self, slope: [f32; 3]) {
+        let fold = self.jiggle_slope >> Self::FOLD_SHIFT << Self::FOLD_SHIFT;
+        self.jiggle_slope = slope.iter().enumerate().fold(fold, |packed, (lane, value)| {
+            packed | ((((value.clamp(-1.0, 1.0) * 255.0).round() as i32 as u32) & 0x1ff) << (9 * lane))
+        });
     }
 
     pub fn unpacked_jiggle_slope(&self) -> [f32; 3] {
-        std::array::from_fn(|lane| ((self.jiggle_slope << (22 - 10 * lane)) as i32 >> 22) as f32 / 511.0)
+        std::array::from_fn(|lane| ((self.jiggle_slope << (23 - 9 * lane)) as i32 >> 23) as f32 / 255.0)
+    }
+
+    /// How much of its surroundings a body fold hides from this vertex, 0..1. Keeps the slope.
+    pub fn set_fold(&mut self, fold: f32) {
+        let fold = (fold.clamp(0.0, 1.0) * 31.0).round() as u32;
+        self.jiggle_slope = (self.jiggle_slope & ((1 << Self::FOLD_SHIFT) - 1)) | (fold << Self::FOLD_SHIFT);
+    }
+
+    pub fn fold(&self) -> f32 {
+        (self.jiggle_slope >> Self::FOLD_SHIFT) as f32 / 31.0
     }
 
     /// Normal of a surface displaced by `offset` times a weight with this slope;
@@ -460,5 +474,9 @@ pub mod wireframe {
     /// Procedural coral and sponge meshes, using their visible instance LODs.
     pub const REEF: u32 = 1 << 9;
     pub const FISH: u32 = 1 << 10;
-    pub const ALL: u32 = MAP | PLAYERS | ENTITIES | EFFECTS | GRASS | OCEAN | DEFORMATION | RIVER | LAVA | REEF | FISH;
+    /// The grid that stands for deep snow around the player.
+    pub const SNOW: u32 = 1 << 11;
+    /// Mesh relief (r_relief 2) only, without the rest of the map.
+    pub const RELIEF: u32 = 1 << 12;
+    pub const ALL: u32 = MAP | PLAYERS | ENTITIES | EFFECTS | GRASS | OCEAN | DEFORMATION | RIVER | LAVA | REEF | FISH | SNOW | RELIEF;
 }

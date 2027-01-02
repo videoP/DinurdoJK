@@ -748,7 +748,8 @@ impl App {
         if name.as_deref() == Some("setup") && tab.as_deref() == Some("video") {
             if let Some(section_name) = args.get(2) {
                 if let Some(&(section, _)) = VideoSection::RENDERING.iter()
-                    .chain(VideoSection::ENVIRONMENT.iter()).chain(VideoSection::OPTIMIZATIONS.iter())
+                    .chain(VideoSection::ENVIRONMENT.iter()).chain(VideoSection::WATER.iter())
+                    .chain(VideoSection::OPTIMIZATIONS.iter())
                     .chain(VideoSection::DEBUG.iter())
                     .find(|(section, label)| label.eq_ignore_ascii_case(section_name)
                         || format!("{section:?}").eq_ignore_ascii_case(section_name)) {

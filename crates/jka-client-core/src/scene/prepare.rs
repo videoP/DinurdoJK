@@ -534,7 +534,7 @@ pub(in crate::scene) fn prepare_internal(
     let (collision, movement, library, library_debug) = collision;
     let mut mesh = mesh;
     let deep_snow = (options.deep_snow && !options.menu_look)
-        .then(|| super::deep_snow::raise(&bsp, Arc::get_mut(&mut mesh)?, &library)).flatten().unwrap_or_default();
+        .then(|| super::deep_snow::raise(&bsp, Arc::get_mut(&mut mesh)?, &library, f32::from_bits(options.deep_snow_drifts))).flatten().unwrap_or_default();
     if jobs.is_some_and(MapJobPool::is_superseded) {
         return Err("superseded map preparation".into());
     }
@@ -579,6 +579,11 @@ pub(in crate::scene) fn prepare_internal(
         }
     }
 
+    // What counts as a river for `water_bodies`, whatever r_rivers and r_riverDetection ask for.
+    let river_surfaces = if options.visual_only { Default::default() } else {
+        super::river_promotion::surfaces(&bsp, &mesh, &inline_mesh, &inline_batch_models, &library)
+    };
+
     // Which shaders (and so which textures) the map uses needs only the meshes and
     // the shader library. Queue texture reads and decodes on the workers right now
     // so they overlap everything the loader does until `preload_finish`.
@@ -601,6 +606,7 @@ pub(in crate::scene) fn prepare_internal(
         .collect();
     let mut textures = Textures::new();
     textures.set_pbr_companions(options.pbr_materials);
+    textures.set_relief_heights(options.relief_heights);
     if let Some(seed) = seed {
         textures.set_seed(materials::TextureSeed::new(seed));
     }
@@ -674,6 +680,10 @@ pub(in crate::scene) fn prepare_internal(
     let mut mark_surfaces = (!options.visual_only).then(||
         jka_assets::bsp::MarkSurfaces::from_bsp(&bsp, &mesh, &mark_shader_flags)
     );
+    if let Some(marks) = mark_surfaces.as_mut().filter(|_| !deep_snow.ground.is_empty()) {
+        marks.split_snow(|shader, p| deep_snow.depths.get(shader).filter(|&&depth| depth > 0.0)
+            .and_then(|_| deep_snow.ground.get(&super::render_position(p).map(f32::to_bits))).map(|under| under.0));
+    }
 
     let bsp_stats = BspMapStats {
         inline_model_midpoints: bsp
@@ -1032,7 +1042,11 @@ pub(in crate::scene) fn prepare_internal(
             material.acid_slime |= shader.contents & 0x0002_0000 != 0;
             material.resolve_exclusive_liquid();
             material.deep_snow = deep_snow.depths.get(index).is_some_and(|&depth| depth > 0.0);
-            if material.deep_snow && !deep_snow.weather[index] { material.surface_material = jka_assets::bsp::MATERIAL_SNOW as u8; }
+            if material.deep_snow && !deep_snow.weather[index] {
+                material.surface_material = jka_assets::bsp::MATERIAL_SNOW as u8;
+                // Ground that is snow only while it snows keeps its parallax for clear weather.
+                material.drop_parallax();
+            }
             material
         })
         .collect();
@@ -1324,14 +1338,14 @@ pub(in crate::scene) fn prepare_internal(
         jobs.mark_started(Task::MapGeometry);
     }
     // Tesseract HMM: classify the streamable surfaces before the geometry
-    // walk; the renderer projects them on demand near the camera. r_hmm 0 does
+    // walk; the renderer projects them on demand near the camera. Without mesh relief it does
     // no HMM work at all. Inline models (movers) never use it.
     let hmm_prepared = if options.hmm.mode != 0 && !options.shitter_world && !options.menu_look {
         let settings = options.hmm;
         println!(
-            "[HMM] prepare {name}: r_hmm {} algorithm {:?} quality {} maxtris {} maxtexsize {} threshold {} globalscale {} seamfade {}",
+            "[HMM] prepare {name}: source {} algorithm {:?} quality {} maxtris {} maxtexsize {} threshold {} seamfade {}",
             settings.mode, settings.algorithm, settings.quality, settings.max_tris, settings.max_tex_size,
-            settings.threshold(), settings.global_scale(), settings.seam_fade(),
+            settings.threshold(), settings.seam_fade(),
         );
         let sources = super::hmm::material_sources(root, &surface_materials, &textures, &mut assets, settings);
         let mut candidates = Vec::new();
@@ -2614,6 +2628,15 @@ pub(in crate::scene) fn prepare_internal(
         println!("{name}: {relocated} of {inferred} flare shadow lamp(s) were inside solid brushes and moved to open space");
     }
 
+    // Before promotion takes the rivers' faces out of the map's water.
+    let water_bodies = Arc::new(crate::ocean::water_kind::WaterBodies::classify(
+        &vertices, &batches, &pvs_batches, &authored_oceans,
+        |source| legacy_dlight_triangle_surfaces.get(source.vertices.start as usize / 3)
+            .is_some_and(|&surface| river_surfaces.contains(&(surface as usize))),
+        |shader| bsp.shaders.get(shader as usize)
+            .and_then(|shader| jka_assets::shader::find_shader(&library, &String::from_utf8_lossy(&shader.name).to_ascii_lowercase()))
+            .and_then(|shader| shader.water_kind),
+    ));
     if super::river_promotion::replaces(options.river_promotion) {
         super::river_promotion::ownership::admit(
             &mut river_plans, &mut river_debug, &mut batches, &mut pvs_batches, &legacy_dlight_triangle_surfaces,
@@ -2623,12 +2646,9 @@ pub(in crate::scene) fn prepare_internal(
             &mut river_plans, [&batches, &pvs_batches], &vertices, &inline_batches, &inline_vertices, &textures.images,
         );
     }
-    let (coastal_bathymetry, stock_fish_water) = if options.ocean {
-        (crate::ocean::bathymetry::start(Arc::clone(&bsp), &vertices, &batches, &pvs_batches,
-            map_hash, root, game), None)
-    } else {
-        (None, crate::ocean::bathymetry::stock_fish_water(&bsp, &vertices, &batches, &pvs_batches))
-    };
+    let fish_water = crate::ocean::bathymetry::FishWater::new(&bsp, &water_bodies);
+    let coastal_bathymetry = options.ocean.then(|| crate::ocean::bathymetry::start(Arc::clone(&bsp), &vertices, &batches,
+        &pvs_batches, map_hash, root, fish_water.as_deref())).flatten();
 
     let baked_sun_encoding = crate::scene::source::baked_sun_encoding(&bsp, &used_shader_names, &library);
     let static_glow_grid_gains = crate::scene::glow_estimate::lightgrid_gains(bsp.light_grid.as_ref(),
@@ -2636,12 +2656,13 @@ pub(in crate::scene) fn prepare_internal(
     Ok(PreparedMap {
         deep_snow: Arc::new(deep_snow),
         river_plans: Arc::new(river_plans),
+        water_bodies,
         river_promotion_mode: options.river_promotion,
         river_debug: Arc::new(river_debug),
         patch_draws,
         inline_patch_draws,
         coastal_bathymetry,
-        stock_fish_water,
+        fish_water,
         world_flares,
         shader_library: library,
         shader_vfs: Some((assets.index_token(), assets.jk2_version())),

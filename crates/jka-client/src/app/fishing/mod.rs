@@ -965,6 +965,14 @@ impl App{
             let water_map=water::WaterMap{ sheets:self.map_mark_surfaces.as_deref(),oceans:&self.authored_oceans,
                 footprints,promoted:&self.promoted_oceans };
             let hour=self.relight_clock_effective.unwrap_or(self.video.relight_time).rem_euclid(24.0);
+            // Which fish can bite. Every client asks the map, not its own water settings.
+            if let (Some(water),Some(bite))=(f.water,f.bite.as_mut()) {
+                if bite.phase==Phase::Wait {
+                    let at=f.bobber*U;
+                    bite.fresh=self.map_water_bodies.at([at.x,at.z],water.height*U)==crate::ocean::water_kind::WaterKind::Fresh
+                        && !self.authored_oceans.iter().any(|ocean|ocean.contains_render_point([at.x,water.height*U,at.z]));
+                }
+            }
             while f.acc>=STEP {
                 f.previous_motion=Some(f.motion());
                 f.update(world,&water_map,aim,hand,hour,STEP);

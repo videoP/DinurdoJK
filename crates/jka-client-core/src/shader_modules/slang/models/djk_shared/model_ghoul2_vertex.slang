@@ -84,7 +84,7 @@ VertexOut vs_main(VertexIn input, uint draw_index : SV_VulkanInstanceID) {
     }
 
     var base_uv = input.uv;
-    if (draw.params.w != 0u) {
+    if ((draw.params.w & 1u) != 0u) {
         let viewer = normalize(camera.camera_pos_time.xyz - render_position);
         let d = 2.0 * dot(render_normal, viewer);
         let reflected = render_normal * d - viewer;
@@ -110,7 +110,9 @@ VertexOut vs_main(VertexIn input, uint draw_index : SV_VulkanInstanceID) {
     output.tw_classic_ambient = float3(0.0);
 #endif
 
-    if (!ENABLE_SOURCE_MATERIAL && draw.params.y != 0u && draw.color.a > -3.0) {
+    let open = fold_open(input.jiggle_slope);
+    let classic = draw.params.y != 0u && draw.color.a > -3.0;
+    if (classic && (!ENABLE_SOURCE_MATERIAL || open < 1.0)) {
         var incoming = 0.0;
         let light_dir = draw.classic_direction.xyz;
         let light_len_sq = dot(light_dir, light_dir);
@@ -124,20 +126,24 @@ VertexOut vs_main(VertexIn input, uint draw_index : SV_VulkanInstanceID) {
         if (sun_len_sq > 1.0e-8) {
             sun_incoming = max(dot(render_normal, sun_dir * rsqrt(sun_len_sq)), 0.0);
         }
-        let lighting = clamp(
-            (draw.classic_ambient.xyz
-                + incoming * draw.classic_directed.xyz
-                + sun_incoming * draw.classic_sun_directed.xyz) / 255.0,
-            float3(0.0),
-            float3(1.0)
-        );
+        let ambient = draw.classic_ambient.xyz * open;
+        let direct = incoming * fold_direct(open, incoming) * draw.classic_directed.xyz
+            + sun_incoming * fold_direct(open, sun_incoming) * draw.classic_sun_directed.xyz;
+        let lighting = clamp((ambient + direct) / 255.0, float3(0.0), float3(1.0));
         // Negative: byte-product light, see model_light_color.slang.
-        let applied = lighting * select((draw.params.y & 2u) != 0u, -1.0, 1.0);
+        var applied = lighting * select((draw.params.y & 2u) != 0u, -1.0, 1.0);
+        if (ENABLE_SOURCE_MATERIAL) {
+            // Lit per pixel: only the part of this light that the fold leaves.
+            applied = (ambient + direct) / max(draw.classic_ambient.xyz + incoming * draw.classic_directed.xyz
+                + sun_incoming * draw.classic_sun_directed.xyz, float3(1.0e-3));
+        }
 #if DJK_ENABLE_TIDEWATER_LIGHTING
-        output.tw_classic_ambient = draw.classic_ambient.xyz / 255.0;
-        output.tw_classic_direct = (incoming * draw.classic_directed.xyz + sun_incoming * draw.classic_sun_directed.xyz) / 255.0;
+        output.tw_classic_ambient = ambient / 255.0;
+        output.tw_classic_direct = direct / 255.0;
 #endif
         draw_color = float4(draw.color.rgb * applied, draw.color.a);
+    } else if ((draw.params.w & 2u) != 0u && draw.color.a > -3.0) {
+        draw_color = float4(draw.color.rgb * open, draw.color.a); // Light from the irradiance volume, per pixel.
     }
     if (!is_disintegration(draw.color.a)) {
         draw_color.a = draw_color.a * specular_alpha(draw, world, world_normal);

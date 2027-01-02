@@ -112,7 +112,10 @@ pub(super) enum VideoSection {
     Weather,
     Surface,
     Water,
-    River,
+    Underwater,
+    SeaLife,
+    LavaSlime,
+    FluidEditor,
     Glass,
     Optimizations,
 }
@@ -128,16 +131,21 @@ impl VideoSection {
         (Self::PostProcessing, "Post processing"),
         (Self::Physics, "Physics"),
     ];
-    pub(in crate::app) const ENVIRONMENT: [(Self, &'static str); 9] = [
+    pub(in crate::app) const ENVIRONMENT: [(Self, &'static str); 7] = [
         (Self::Sun, "Sky"),
         (Self::Relighting, "Relighting"),
         (Self::EnvironmentLooks, "Looks & profiles"),
         (Self::Weather, "Weather"),
         (Self::EnvironmentQuality, "Environment quality"),
         (Self::Surface, "Surface"),
-        (Self::Water, "Ocean"),
-        (Self::River, "Fluids"),
         (Self::Glass, "Glass"),
+    ];
+    pub(in crate::app) const WATER: [(Self, &'static str); 5] = [
+        (Self::Water, "Water"),
+        (Self::Underwater, "Underwater"),
+        (Self::SeaLife, "Sea life"),
+        (Self::LavaSlime, "Lava & slime"),
+        (Self::FluidEditor, "Fluid editor"),
     ];
     pub(in crate::app) const OPTIMIZATIONS: [(Self, &'static str); 1] = [(Self::Optimizations, "Optimizations")];
     pub(in crate::app) const DEBUG: [(Self, &'static str); 1] = [(Self::DebugTools, "Debug & tools")];

@@ -1117,7 +1117,7 @@ fn phase_lap(timings: &mut MapLoadTimings, phase: usize, clock: &mut Instant) {
 
 pub use hmm::algorithm::HmmAlgorithm;
 
-/// HMM settings applied when the map is prepared. The distance fade is live
+/// HMM settings applied when the map is prepared. Strength and distance fade are live
 /// in the renderer. Float bits make map preparation cache equality exact.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HmmSettings {
@@ -1128,7 +1128,6 @@ pub struct HmmSettings {
     pub max_tris: u32,
     pub max_tex_size: u32,
     pub threshold_bits: u32,
-    pub global_scale_bits: u32,
     pub seam_fade_bits: u32,
     /// Generation workers; 0 uses every CPU (upstream hmmthreads).
     pub threads: u8,
@@ -1148,7 +1147,6 @@ impl Default for HmmSettings {
             max_tris: 4096,
             max_tex_size: 512,
             threshold_bits: 1.0_f32.to_bits(),
-            global_scale_bits: 1.0_f32.to_bits(),
             seam_fade_bits: 4.0_f32.to_bits(),
             threads: 0,
             material_scale_bits: 1.0_f32.to_bits(),
@@ -1159,7 +1157,6 @@ impl Default for HmmSettings {
 impl HmmSettings {
     pub fn material_scale(self) -> f32 { f32::from_bits(self.material_scale_bits) }
     pub fn threshold(self) -> f32 { f32::from_bits(self.threshold_bits) }
-    pub fn global_scale(self) -> f32 { f32::from_bits(self.global_scale_bits) }
     pub fn seam_fade(self) -> f32 { f32::from_bits(self.seam_fade_bits) }
 }
 
@@ -1189,10 +1186,16 @@ pub struct MapPrepareOptions {
     pub river_source: bool,
     /// Raise the snow of `q3map_dinurdoSnowDepth` shaders (`r_deepSnow`).
     pub deep_snow: bool,
+    /// `r_deepSnowDrifts` (f32 bits).
+    pub deep_snow_drifts: u32,
     /// Build Rapier's static visual-physics world on the map-prep worker.
     pub client_physics: bool,
-    pub gen_normal_maps: bool,
+    /// `r_genNormalMaps`: 0 off, 1 Rend2, 2 VisionJK.
+    pub gen_normal_maps: u8,
     pub hmm: HmmSettings,
+    /// Heights loaded for parallax relief (`r_relief 1`): 0 none beyond what r_pbr loads,
+    /// 1 authored height maps, 2 also heights generated from base images.
+    pub relief_heights: u8,
     pub float_lightmap: bool,
     /// Resolved output/map overbright at map load (JK2 auto range tracks
     /// output bits so JK2MV preserves raw BSP lighting bytes at 0 and 1).
@@ -1274,9 +1277,11 @@ impl Default for MapPrepareOptions {
             river_promotion: 0,
             river_source: false,
             deep_snow: false,
+            deep_snow_drifts: 0,
             client_physics: false,
-            gen_normal_maps: false,
+            gen_normal_maps: 0,
             hmm: HmmSettings::default(),
+            relief_heights: 0,
             float_lightmap: false,
             overbright_bits: 0,
             map_overbright_bits: 0,
@@ -2338,6 +2343,8 @@ pub struct PreparedMap {
     /// The raised snow's triangles, render space: position, then its height over the ground.
     pub deep_snow: Arc<deep_snow::DeepSnow>,
     pub river_plans: Arc<Vec<jka_river::river_promotion::Plan>>,
+    /// Which of the map's waters are sea and which are fresh.
+    pub water_bodies: Arc<crate::ocean::water_kind::WaterBodies>,
     pub river_promotion_mode: u8,
     /// What river promotion decided, for `r_riverPromotionDebug`.
     pub river_debug: Arc<Vec<river_promotion::debug::BodyDebug>>,
@@ -2345,7 +2352,7 @@ pub struct PreparedMap {
     pub inline_patch_draws: Vec<PreparedPatchDraw>,
     /// Background static coastal geometry; never waited on by map loading or rendering.
     pub coastal_bathymetry: Option<Arc<crate::ocean::bathymetry::Job>>,
-    pub stock_fish_water: Option<Arc<crate::ocean::bathymetry::StockFishWater>>,
+    pub fish_water: Option<Arc<crate::ocean::bathymetry::FishWater>>,
     /// Parsed renderer shader table retained on the CPU so runtime
     /// R_RemapShader-style redirects can resolve a replacement material
     /// without reparsing every .shader/.mtr file or taxing the render loop.

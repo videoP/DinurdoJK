@@ -1823,13 +1823,13 @@ pub(super) struct RoomSendSource {
 }
 
 impl RoomSendSource {
-    pub(super) fn new(sound: Arc<super::RegisteredSound>, gains: Arc<Gains>, link: Arc<RoomLink>, output_rate: u32, loop_start: Option<usize>) -> Self {
+    pub(super) fn new(sound: Arc<super::RegisteredSound>, gains: Arc<Gains>, link: Arc<RoomLink>, output_rate: u32, loop_start: Option<usize>, start: usize) -> Self {
         let frame = STEAM_AUDIO_HRTF_FRAME_SIZE as usize;
         let step = f64::from(sound.sample_rate.get()) / f64::from(output_rate.max(1));
         Self {
             sound, gains, link,
             rate: source::SampleRate::new(output_rate.max(1)).expect("non-zero rate"),
-            position: 0.0, step, loop_start,
+            position: start as f64, step, loop_start,
             block: vec![0.0; frame], cursor: frame * 2, bus_pos: None, done: false,
         }
     }

@@ -49,7 +49,7 @@ impl Renderer {
     fn assign_source_water_normal(&mut self) {
         if self.ocean.is_none() { return; }
         let view = if self.ocean_settings.backend == 3
-            || (self.ocean_settings.backend == 4 && self.ocean_settings.tidewater.shimmer > 0.0) {
+            || (self.ocean_settings.backend == 4 && (self.ocean_settings.tidewater.shimmer > 0.0 || self.ocean_settings.lake_pools != 0)) {
             self.source_water_normal_view()
         } else {
             self.source_water_normal.clone().flatten()
@@ -219,7 +219,9 @@ impl Renderer {
         &mut self,
         settings: crate::ocean::OceanSettings,
     ) {
-        let sanitized = settings.sanitize();
+        let mut sanitized = settings.sanitize();
+        self.ocean_backend_asked = sanitized.backend;
+        (sanitized.backend, sanitized.lake_pools) = self.water_for_map();
         self.river_interaction = (sanitized.interaction, sanitized.interaction_strength);
         let mut settings = sanitized.resolved_for_gpu();
         let had_water_planar = self.water_planar().map(|on| on.then_some(self.ocean_settings.reflections.resolution));
@@ -257,6 +259,33 @@ impl Renderer {
             self.rebuild_planar_reflection_resources();
             self.rebuild_frame_plan();
             self.activate_world_pipeline_variant();
+        }
+    }
+
+    /// The renderer of this map's waters for the one asked for, and the pools that lakes draw beside Tidewater's sea.
+    /// Tidewater draws only the sea: a map without one gets the lakes alone, and never runs the FFT.
+    fn water_for_map(&self) -> (u8, crate::ocean::OceanSlotMask) {
+        use crate::ocean::water_kind::WaterKind;
+        let asked = self.ocean_backend_asked;
+        let pools = self.world.as_ref().map_or(&[][..], |world| world.promoted_oceans.as_slice());
+        if asked != 4 || pools.is_empty() { return (asked, 0); }
+        let lakes = pools.iter().filter(|pool| pool.kind == WaterKind::Fresh && pool.index < crate::ocean::OCEAN_MAX_SURFACES)
+            .fold(0, |mask, pool| mask | 1 << pool.index);
+        if pools.iter().any(|pool| pool.kind == WaterKind::Salt) { (4, lakes) } else { (3, 0) }
+    }
+
+    /// The water settings as they were asked for, before this map's waters chose among the renderers.
+    pub(in crate::renderer) fn asked_ocean_settings(&self) -> crate::ocean::OceanSettings {
+        let mut settings = crate::ocean::OceanSettings { backend: self.ocean_backend_asked, ..self.ocean_settings };
+        // `resolved_for_gpu` halves it for the lakes alone.
+        settings.optics.transparency = crate::ocean::optics::Settings::default().transparency;
+        settings
+    }
+
+    /// Call when the promoted pools change, before `ensure_ocean`.
+    pub(in crate::renderer) fn sync_water_kinds(&mut self) {
+        if self.water_for_map() != (self.ocean_settings.backend, self.ocean_settings.lake_pools) {
+            self.set_ocean_settings(self.asked_ocean_settings());
         }
     }
 
@@ -322,14 +351,8 @@ impl Renderer {
         }
     }
 
-    /// The loaded map's shore bed, for the coast effects and wildlife.
+    /// The loaded map's shore bed, for the coast effects.
     pub(in crate::renderer) fn set_shore_source(&mut self, source: Option<std::sync::Arc<crate::ocean::coast_bed::Source>>) {
-        let same = match (&self.upstream_shore_source, &source) {
-            (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
-            (None, None) => true,
-            _ => false,
-        };
-        if !same { self.marine_fish.clear(); }
         self.upstream_shore_source = source;
     }
 

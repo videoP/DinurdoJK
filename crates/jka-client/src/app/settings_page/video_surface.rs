@@ -1,10 +1,8 @@
-//! Setup > Video > Surface interaction, natively: footprints,
-//! grass, slime and (from `video_lava.rs`) lava.
+//! Setup > Video > Surface interaction, natively: grass. Footprints are on Environment quality.
 use super::video::{act, VideoId};
 use super::{Rows, Value};
 use crate::app::egui_theme::Reset as R;
 use crate::app::App;
-use crate::renderer as r;
 use crate::ui as u;
 use crate::ui::kit::Tone;
 use crate::ui::VideoSettings;
@@ -20,7 +18,6 @@ impl App {
         let v = &self.video;
         let d = VideoSettings::default();
         rows.section("Surface interaction");
-        self.footprint_row(rows, &d);
         rows.choice(act(|app, value| if let Value::Index(k) = value {
                 let sprites = k != 0;
                 if sprites != app.video.surface_sprites {
@@ -50,29 +47,6 @@ impl App {
             rows.note("Grass needs Apply: this map was prepared without grass resources.", Tone::Warning);
         }
 
-        rows.section("Slime");
-        rows.cvar_switch("Fluid Ninja slime",
-            "Bubbling acid on slime sheets. Independent of lava promotion; requires the local lava textures.",
-            "r_slimePromotion", r::slime_enabled());
-
-        let hints = r::slime_source_hints();
-        rows.cvar_switch("Source shader hints",
-            "Each pool keeps its shader's hue. The most saturated colour stage, with the picked colour's brightness; off uses the picked colour everywhere.",
-            "r_slimeSourceHints", hints);
-        let color = r::slime_color();
-        const DEFAULT: [f32; 3] = [0.34, 0.66, 0.03];
-        rows.color(act(|app, value| if let Value::Color(c) = value {
-                app.set_cv("r_slimeColor", &format!("{} {} {}", c[0], c[1], c[2]));
-            }),
-            "Acid color", "Bright acid colour. While Source shader hints is on, only its brightness is used. The original brighter green is 0.48 0.92 0.035.",
-            "r_slimeColor", color, &[DEFAULT, [0.48, 0.92, 0.035]]);
-        rows.set_default(Some(Value::Color(DEFAULT)));
-        rows.disable_last(hints);
-
-        rows.cvar_slider("Acid emission", "Green surface glow gain. Not a scene light; 0 is lit only.", "r_slimeEmission", r::slime_emission(), 0.0, 1.0, 0.01);
-
-        self.lava_rows(rows);
-
-        ("Surface interaction".to_owned(), "Footprints, procedural ground detail, slime and lava.".to_owned())
+        ("Surface interaction".to_owned(), "Footprints and procedural ground detail.".to_owned())
     }
 }

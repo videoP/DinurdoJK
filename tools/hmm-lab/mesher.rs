@@ -143,6 +143,16 @@ mod scene {
             bytes: &[u8],
             mut output: impl std::io::Write,
         ) -> Result<(), Box<dyn std::error::Error>> {
+            if let [op, method, format, shader] = args {
+                if op == "map" {
+                    return maps::generate(bytes, method, format, shader, output);
+                }
+            }
+            if let [op, channel, limit] = args {
+                if op == "field" {
+                    return maps::prepare(bytes, channel, limit.parse()?, output);
+                }
+            }
             let [
                 algorithm,
                 channel,
@@ -175,26 +185,20 @@ mod scene {
                 return Err("meshing setting out of range".into());
             }
             let timer = std::time::Instant::now();
-            let cursor = std::io::Cursor::new(bytes);
-            let mut reader = if format == "tga" {
-                image::ImageReader::with_format(cursor, image::ImageFormat::Tga)
+            let (mut samples, width, height) = if format == "field" {
+                let (width, height, samples) = maps::unpack(bytes, 8, 1, 1024)?;
+                (samples.to_vec(), width, height)
             } else {
-                image::ImageReader::new(cursor).with_guessed_format()?
+                let image = maps::decode(bytes, format)?;
+                let (width, height) = image.dimensions();
+                let samples = match channel.as_str() {
+                    "rend2" => generated_height::generated_height_samples(image.as_raw()),
+                    "red" => image.pixels().map(|pixel| pixel[0]).collect(),
+                    "alpha" => image.pixels().map(|pixel| pixel[3]).collect(),
+                    _ => return Err("unknown height channel".into()),
+                };
+                source::prepare_heightmap(samples, width, height, max_size)
             };
-            let mut limits = image::Limits::default();
-            limits.max_image_width = Some(8192);
-            limits.max_image_height = Some(8192);
-            reader.limits(limits);
-            let image = reader.decode()?.into_rgba8();
-            let (width, height) = image.dimensions();
-            let samples = match channel.as_str() {
-                "rend2" => generated_height::generated_height_samples(image.as_raw()),
-                "red" => image.pixels().map(|pixel| pixel[0]).collect(),
-                "alpha" => image.pixels().map(|pixel| pixel[3]).collect(),
-                _ => return Err("unknown height channel".into()),
-            };
-            let (mut samples, width, height) =
-                source::prepare_heightmap(samples, width, height, max_size);
             if width < 2 || height < 2 {
                 return Err(
                     "the prepared heightmap needs at least two samples on each axis".into(),

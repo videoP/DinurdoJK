@@ -43,6 +43,7 @@ fn row_for_preset_cvar(name: &str) -> Option<theme::Reset> {
         "r_deluxeMapping" => Reset::Video(ui::VIDEO_ROW_DELUXE_MAPPING),
         "r_deluxeSpecular" => Reset::Video(ui::VIDEO_ROW_DELUXE_SPECULAR),
         "r_subdivisions" => Reset::Video(ui::VIDEO_ROW_PATCH_SUBDIVISIONS),
+        "r_relief" => Reset::Cvar("r_relief"),
         "r_lodCurveError" => Reset::Video(ui::VIDEO_ROW_PATCH_LOD_ERROR),
         "r_lodScale" => Reset::Video(ui::VIDEO_ROW_MODEL_LOD_SCALE),
         "r_lodbias" => Reset::Video(ui::VIDEO_ROW_GHOUL2_LOD_BIAS),
@@ -80,21 +81,20 @@ pub(in crate::app) fn preset_cvar_section(name: &str) -> Option<VideoSection> {
         "r_maxFrameLatency" | "r_dlss" | "r_ext_multisample" | "r_fxaa" | "r_smaa" | "r_taa"
         | "r_texturemode" | "r_ext_texture_filter_anisotropic" | "r_autoDetailTextures" => S::Display,
         "r_distanceCullScale" | "r_subdivisions" | "r_lodCurveError"
-        | "r_lodScale" | "r_lodbias" => S::Geometry,
+        | "r_lodScale" | "r_lodbias" | "r_relief" => S::Geometry,
         "r_ambientOcclusion" | "r_staticBspAoSamples" | "r_staticBspAoTexel"
         | "r_entityAmbientLighting" | "r_dynamicLights" | "r_promoteFxLights"
         | "r_contactShadows" | "r_localLightShadows" | "cg_shadows" => S::Lighting,
-        "r_pbr" | "r_cubeMapping" | "r_genNormalMaps" | "r_deluxeMapping" | "r_deluxeSpecular" => S::Materials,
-        "fx_physics" | "r_reflectionQuality" | "r_saberMarks" | "r_vehicleVortices" | "r_vehicleVortexSmoke" => S::Effects,
+        "r_pbr" | "r_genNormalMaps" | "r_deluxeMapping" | "r_deluxeSpecular" => S::Materials,
+        "fx_physics" | "r_saberMarks" | "r_vehicleVortices" | "r_vehicleVortexSmoke" => S::Effects,
         "r_hdr" | "r_floatLightmap" | "r_tonemap" | "r_autoExposure"
         | "r_colorLut" | "r_colorLutStrength" => S::Color,
         "r_glow" | "r_halation" | "r_motionBlur" | "r_dofMode" | "r_depthOfField"
         | "r_dofQuality" | "r_chromaticAberration" | "r_vignette" | "r_filmGrain" => S::PostProcessing,
         "r_sunVisibility" => S::Lighting,
         "r_clouds" => S::Weather,
-        "r_drawfog" => S::EnvironmentQuality,
-        "r_grass" | "r_footprints" => S::Surface,
-        "r_ocean" => S::Water,
+        "r_drawfog" | "r_ocean" | "r_reflectionQuality" | "r_cubeMapping" | "r_footprints" => S::EnvironmentQuality,
+        "r_grass" => S::Surface,
         _ => return None,
     })
 }
@@ -333,8 +333,8 @@ mod tests {
         assert_eq!(preset_cvar_section("r_dlss"), Some(VideoSection::Display));
         assert_eq!(preset_cvar_section("r_drawfog"), Some(VideoSection::EnvironmentQuality));
         assert_eq!(preset_cvar_section("r_clouds"), Some(VideoSection::Weather));
-        assert_eq!(preset_cvar_section("r_ocean"), Some(VideoSection::Water));
-        assert_eq!(preset_cvar_section("r_reflectionQuality"), Some(VideoSection::Effects));
+        assert_eq!(preset_cvar_section("r_ocean"), Some(VideoSection::EnvironmentQuality));
+        assert_eq!(preset_cvar_section("r_reflectionQuality"), Some(VideoSection::EnvironmentQuality));
     }
 
     #[test]

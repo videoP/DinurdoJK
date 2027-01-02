@@ -161,7 +161,7 @@ impl App {
                 s.ponlai_tune.top[w] = (s.ponlai_tune.base[w] + n).clamp(1500.0, 10000.0);
             });
         }), "Cloud thickness (m)", "Vertical space available for clouds. Changes Cloud top while keeping the base fixed.",
-            "", depth, min_depth, max_depth, 10.0);
+            "r_ponlaiCloudTop", depth, min_depth, max_depth, 10.0);
         rows.set_default(Some(Value::Number((base.top[w] - base.base[w]).clamp(min_depth, max_depth))));
         rows.slider(act(|app, value| if let Value::Number(n) = value {
             app.edit_sky_environment(|s| {

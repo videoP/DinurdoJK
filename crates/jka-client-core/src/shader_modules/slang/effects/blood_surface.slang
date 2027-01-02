@@ -141,10 +141,13 @@ if (blood.liquid.y > 0.0) {
         let illumination = clamp(blood.ambient.rgb + 0.65 * (blood.directed.rgb + blood.sun_directed.rgb), float3(0.05), float3(1.2));
         return float4(blood.pigment.rgb * illumination, opacity);
     }
+    // Most of a field is bare floor. Its opacity below is min(5 d, 1): leave before the rest of the material.
+    let d = textureSampleLevel(blood_velocity_density, blood_clamp, input.uv, 0.0).b;
+    if (d * 5.0 * blood.pigment.w < 0.0099) { discard; }
     let vertex_normal = normalize(cross(blood.bitangent.xyz, blood.tangent.xyz));
     let normal_ue = float3(vertex_normal.x, -vertex_normal.z, vertex_normal.y);
     let face_sign = djk_select(-1.0, 1.0, front);
-    let surface = ninja_blood_surface(input.uv, normal_ue, face_sign);
+    let surface = ninja_blood_surface(input.uv, d, normal_ue, face_sign);
     let opacity = clamp(surface.opacity, 0.0, 1.0) * blood.pigment.w;
     if (opacity < 0.01) { discard; }
     let tangent = blood.tangent.xyz;

@@ -1,5 +1,5 @@
 //! The promoted water's surface: one renderer per `r_oceanType` (Ninja ocean, Source lakes, Tidewater)
-//! behind the same calls, and the JKA camera in ocean metres they share.
+//! behind the same calls, with the lakes beside Tidewater on a map that has both (`OceanSettings::lake_pools`), and the JKA camera in ocean metres they share.
 use super::{OceanGpu, OceanPvsTileMask, OceanSlotMask, OCEAN_MAX_SURFACES, OCEAN_UNITS_PER_METER};
 use blue_water_gpu::surface_inputs::SurfaceCamera;
 use glam::{Mat4, Vec3};
@@ -103,9 +103,14 @@ impl OceanGpu {
             self.tidewater_failed = None;
         }
         if self.settings.backend != 2 { self.cancel_ninja(jobs); }
+        let lakes_beside = self.settings.lake_pools != 0;
+        if self.settings.backend == 4 && !lakes_beside { self.lakes = None; }
         match self.settings.backend {
             2 => self.ensure_ninja(jobs, device, queue, target),
-            4 => self.ensure_tidewater(jobs, device, queue, target),
+            4 => {
+                let lakes = !lakes_beside || self.ensure_lakes(jobs, device, queue, target);
+                self.ensure_tidewater(jobs, device, queue, target) && lakes
+            }
             _ => self.ensure_lakes(jobs, device, queue, target),
         }
     }
@@ -119,7 +124,8 @@ impl OceanGpu {
     pub fn native_surface_ready(&self, target: (u32, u32, u32, wgpu::TextureFormat)) -> bool {
         match self.settings.backend {
             2 => self.ninja_ready(target),
-            4 => self.tidewater_ready((target.2, target.3)),
+            4 => self.tidewater_ready((target.2, target.3))
+                && (self.settings.lake_pools == 0 || self.lakes_ready((target.2, target.3))),
             _ => self.lakes_ready((target.2, target.3)),
         }
     }
@@ -151,13 +157,15 @@ impl OceanGpu {
         sky_pvs_mask: OceanSlotMask,
         camera_water_surface: f32,
         sky: super::SkyInput<'_>,
+        // What the lakes reflect, where Tidewater's sea has a sky of its own.
+        lake_sky: super::SkyInput<'_>,
         volumes: &super::optics::Uniform,
         fog: Option<([f32; 4], [f32; 4])>,
         seconds: f32,
         planar: Option<super::PlanarCaptures<'_>>,
         rain: Option<blue_water_gpu::lake_rain::Rain<'_>>,
         ninja_actors: &[jka_river::river_ninja::ActorSample],
-        ninja_load: impl FnOnce(bool) -> Result<super::NinjaOceanAssets, String>,
+        ninja_load: impl Fn(bool) -> Result<super::NinjaOceanAssets, String>,
         vortices: &[jka_movement::SailingVortex],
         vortex_load: impl FnOnce() -> Result<super::NinjaVortexAssets, String>,
         shore_timer: &mut dyn super::ShoreTimer,
@@ -167,8 +175,21 @@ impl OceanGpu {
                 camera, jitter, dt, index: frame, wireframe, pvs, sky_pvs: sky_pvs_mask, camera_water_surface, sky,
                 volumes, fog, actors: ninja_actors, vortices,
             }, ninja_load, vortex_load),
-            4 => self.prepare_tidewater(device, queue, encoder, camera, key, jitter, dt, frame, pvs, sky_pvs_mask,
-                sky, seconds, planar, camera_water_surface, rain, ninja_actors, ninja_load, shore_timer),
+            4 => {
+                // Each renderer sees the other's pools as out of view.
+                let lakes = self.settings.lake_pools;
+                let hide = |pools: OceanSlotMask| -> [Option<OceanPvsTileMask>; OCEAN_MAX_SURFACES] {
+                    std::array::from_fn(|slot| if pools >> slot & 1 != 0 { Some([0; super::OCEAN_PRUNE_TILE_AXIS]) } else { pvs[slot] })
+                };
+                let under = |here: bool| if here { camera_water_surface } else { crate::renderer::NO_WATER_SURFACE };
+                if lakes != 0 {
+                    self.prepare_lakes(device, queue, encoder, camera, key, jitter, dt, frame, &hide(!lakes), sky_pvs_mask & lakes,
+                        lake_sky, seconds, planar, under(self.lake_over_eye), rain, ninja_actors, &ninja_load);
+                }
+                self.prepare_tidewater(device, queue, encoder, camera, key, jitter, dt, frame, &hide(lakes), sky_pvs_mask & !lakes,
+                    sky, seconds, planar, under(!self.lake_over_eye), rain, ninja_actors, &ninja_load, shore_timer);
+                self.sea_in_view = self.tidewater.as_ref().is_none_or(|sea| sea.in_view());
+            }
             _ => self.prepare_lakes(device, queue, encoder, camera, key, jitter, dt, frame, pvs, sky_pvs_mask,
                 sky, seconds, planar, camera_water_surface, rain, ninja_actors, ninja_load),
         }
@@ -193,7 +214,7 @@ impl OceanGpu {
     pub fn native_surface_triangles(&self, index: usize) -> Option<u64> {
         match self.settings.backend {
             2 => self.ninja.as_ref()?.triangles(index),
-            4 => self.tidewater.as_ref()?.triangles(index),
+            4 if !self.settings.lake_pool(index) => self.tidewater.as_ref()?.triangles(index),
             _ => self.lakes.as_ref()?.triangles(index),
         }
     }
@@ -214,8 +235,8 @@ impl OceanGpu {
     /// The opaque depth copy `capture_native_scene` writes (single-sample Depth32Float, reversed Z, taken before
     /// the water surface), from the same backend it picks.
     pub fn opaque_scene_depth(&self) -> Option<&wgpu::TextureView> {
-        if let Some(lakes) = &self.lakes { return Some(&lakes.scene.depth); }
         if let Some(tidewater) = &self.tidewater { return Some(&tidewater.scene.depth); }
+        if let Some(lakes) = &self.lakes { return Some(&lakes.scene.depth); }
         self.ninja.as_ref().map(|ninja| &ninja.scene.depth)
     }
 
@@ -224,6 +245,7 @@ impl OceanGpu {
         match self.settings.backend {
             2 => self.ninja.as_ref().map(|ninja| &ninja.scene),
             3 => self.lakes.as_ref().map(|lakes| &lakes.scene),
+            4 if self.lake_over_eye => self.lakes.as_ref().map(|lakes| &lakes.scene),
             _ => None,
         }
     }
@@ -231,29 +253,33 @@ impl OceanGpu {
     /// Copy the lit opaque scene the water refracts and reflects.
     pub fn capture_native_scene(&self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder,
         color: &wgpu::TextureView, depth: &wgpu::TextureView) {
-        let scene = if let Some(lakes) = &self.lakes { &lakes.scene }
-            else if let Some(tidewater) = &self.tidewater { &tidewater.scene }
-            else {
-                if let Some(ninja) = &self.ninja { ninja.capture_scene(device, encoder, color, depth); }
-                return;
-            };
-        scene.capture(device, encoder, color, depth);
-        if let Some(mirror) = &scene.mirror { mirror.encode(encoder); }
+        // Beside a sea the lakes take their own copy only while one is in view. Tidewater's is always there, as others
+        // read its depth (`opaque_scene_depth`).
+        let lakes = self.lakes.as_ref().filter(|lakes| self.tidewater.is_none() || self.lake_over_eye || lakes.in_view());
+        let scenes = [self.tidewater.as_ref().map(|sea| &sea.scene), lakes.map(|lakes| &lakes.scene)];
+        for scene in scenes.into_iter().flatten() {
+            scene.capture(device, encoder, color, depth);
+            if let Some(mirror) = &scene.mirror { mirror.encode(encoder); }
+        }
+        if let Some(ninja) = &self.ninja { ninja.capture_scene(device, encoder, color, depth); }
     }
 
     /// r_showtris OCEAN: the same admitted pools and mesh the surface draws.
     pub fn draw_native_wireframe<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, admitted: OceanSlotMask) {
         if let Some(lakes) = &self.lakes { lakes.draw_wireframe(pass, admitted); }
-        else if let Some(tidewater) = &self.tidewater { tidewater.draw_wireframe(pass, admitted); }
-        else if let Some(ninja) = &self.ninja { ninja.draw_wireframe(pass, admitted); }
+        if let Some(tidewater) = &self.tidewater { tidewater.draw_wireframe(pass, admitted); }
+        if let Some(ninja) = &self.ninja { ninja.draw_wireframe(pass, admitted); }
     }
 
     /// Returns the pools drawn, those drawn only for their horizon, and the latter's triangles.
     pub fn draw_native_surfaces<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, admitted: OceanSlotMask) -> (u32, u32, u64) {
-        if let Some(lakes) = &self.lakes { lakes.draw(pass, admitted) }
-        else if let Some(tidewater) = &self.tidewater { tidewater.draw(pass, admitted) }
-        else if let Some(ninja) = &self.ninja { ninja.draw(pass, admitted) }
-        else { (0, 0, 0) }
+        // Each draws only the pools it was prepared for. The sea last: its surf follows in this pass.
+        let mut sum = (0, 0, 0);
+        let mut add = |drawn: (u32, u32, u64)| sum = (sum.0 + drawn.0, sum.1 + drawn.1, sum.2 + drawn.2);
+        if let Some(lakes) = &self.lakes { add(lakes.draw(pass, admitted)); }
+        if let Some(tidewater) = &self.tidewater { add(tidewater.draw(pass, admitted)); }
+        if let Some(ninja) = &self.ninja { add(ninja.draw(pass, admitted)); }
+        sum
     }
 }
 

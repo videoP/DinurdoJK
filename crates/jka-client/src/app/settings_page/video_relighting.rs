@@ -55,7 +55,7 @@ impl App {
             } else {
                 "Automatic: the atmosphere's light at this hour, the same under every skybox. Authored: map compiler sky hue, or automatic if absent. Custom affects illumination only."
             },
-                "", sources, source);
+                "r_relightSkyColorMode", sources, source);
             rows.set_default(Some(Value::Index(0)));
             let sky_preview = match v.relight_sky_color_mode {
                 2 => Some(v.relight_sky_color),
@@ -67,7 +67,7 @@ impl App {
                 rows.color(act(|app, value| if let Value::Color(rgb) = value {
                     app.set_baked_field(|v| { v.relight_sky_color = rgb; v.relight_sky_color_mode = 2; });
                     app.enable_sky_relighting();
-                }), "Sky light color", "Editing switches to Custom; sky intensity and visibility are preserved.", "", rgb, &[]);
+                }), "Sky light color", "Editing switches to Custom; sky intensity and visibility are preserved.", "r_relightSkyColor", rgb, &[]);
                 let default = if unlit { authored_sky.map_or_else(|| "Authored".to_owned(), crate::ui::color_picker::hex) }
                     else { "Automatic".to_owned() };
                 rows.reset_by(&default, act(|app, _| {
@@ -200,21 +200,21 @@ impl App {
         let d = VideoSettings::default();
         let mode = v.active_relighting_mode();
         macro_rules! baked {
-            ($label:literal, $help:literal, $field:ident, $lo:expr, $hi:expr) => {
+            ($label:literal, $help:literal, $cvar:literal, $field:ident, $lo:expr, $hi:expr) => {
                 rows.slider(act(|app, value| if let Value::Number(n) = value { app.set_baked_field(|v| v.$field = n) }),
-                    $label, $help, "", v.$field, $lo, $hi, 0.01);
+                    $label, $help, $cvar, v.$field, $lo, $hi, 0.01);
                 rows.set_default(Some(Value::Number(d.$field)));
             };
         }
         if mode == 1 {
-            baked!("Original lightmap contribution", "Residual authored lightmap brightness: 0 removes it; 1 preserves it. Generated direct and indirect lighting are independent.", baked_indirect_scale, 0.0, 2.0);
+            baked!("Original lightmap contribution", "Residual authored lightmap brightness: 0 removes it; 1 preserves it. Generated direct and indirect lighting are independent.", "r_bakedIndirectScale", baked_indirect_scale, 0.0, 2.0);
             if v.baked_indirect_scale > 0.0 {
                 rows.subsettings(|rows| self.baked_sun_removal_rows(rows, developer));
             }
             if developer {
-                baked!("Baked indirect saturation", "Saturation of residual baked light. Not textures or dynamic sunlight. Default 1.0.", baked_indirect_saturation, 0.0, 2.0);
-                baked!("Baked indirect power", "Night-mode darkening curve. 1.0 unchanged, 2.0 squared, 3.0 cubed; preserves RGB hue by shaping linear luminance. Try 2.5 with brightness 1.0.", baked_indirect_power, 1.0, 4.0);
-                baked!("Baked highlight preservation", "Keeps bright baked pools. 0 darkens all baked light with the power curve; 1 preserves high-intensity pools (including likely lamps). Luminance-based, not actual spotlight separation.", baked_indirect_highlight_preserve, 0.0, 1.0);
+                baked!("Baked indirect saturation", "Saturation of residual baked light. Not textures or dynamic sunlight. Default 1.0.", "r_bakedIndirectSaturation", baked_indirect_saturation, 0.0, 2.0);
+                baked!("Baked indirect power", "Night-mode darkening curve. 1.0 unchanged, 2.0 squared, 3.0 cubed; preserves RGB hue by shaping linear luminance. Try 2.5 with brightness 1.0.", "r_bakedIndirectPower", baked_indirect_power, 1.0, 4.0);
+                baked!("Baked highlight preservation", "Keeps bright baked pools. 0 darkens all baked light with the power curve; 1 preserves high-intensity pools (including likely lamps). Luminance-based, not actual spotlight separation.", "r_bakedIndirectHighlightPreserve", baked_indirect_highlight_preserve, 0.0, 1.0);
             }
         }
         if mode == 1 || mode == 2 {
@@ -231,12 +231,12 @@ impl App {
         if v.active_relighting_mode() != 1 { return; }
         let relit = true;
         macro_rules! baked {
-            ($label:literal, $help:literal, $field:ident, $lo:expr, $hi:expr) => {
+            ($label:literal, $help:literal, $cvar:literal, $field:ident, $lo:expr, $hi:expr) => {
                 rows.slider(act(|app, value| if let Value::Number(n) = value {
                         app.set_baked_field(|v| v.$field = n);
                         app.touch_baked_sun_debug();
                     }),
-                    $label, $help, "", v.$field, $lo, $hi, 0.01);
+                    $label, $help, $cvar, v.$field, $lo, $hi, 0.01);
                 rows.set_default(Some(Value::Number(d.$field)));
             };
         }
@@ -292,7 +292,7 @@ impl App {
             }),
             "Automatic sunlight removal",
             "How the removal strength is fitted. Auto uses one map-wide strength: the median of local shadow-edge fits, one vote per 128-unit world zone. Contour Guided keeps each zone's own strength and fades between zones, so bounce differences around the map are respected. Both are background-baked and cached; Off uses the manual strength below.",
-            "", &["Off", "Auto", "Auto (Contour Guided)"], removal);
+            "r_bakedSunRemovalAuto r_bakedSunRemovalContour", &["Off", "Auto", "Auto (Contour Guided)"], removal);
         rows.disable_last(!relit || !ready);
         if removal != 0 {
             let status = match self.baked_sun_auto_status {
@@ -312,7 +312,7 @@ impl App {
                 }),
                 "Subtract baked sunlight",
                 "Manual removal strength. 0 leaves authored lighting unchanged; 1 removes the predicted direct sun. Relighting with clouds may raise the effective minimum.",
-                "", v.baked_sun_removal, 0.0, 1.0, 0.01);
+                "r_bakedSunRemoval", v.baked_sun_removal, 0.0, 1.0, 0.01);
             rows.reset_by(&format!("{:.2}", d.baked_sun_removal), VideoId::Reset(R::Environment(u::ENV_ROW_BAKED_SUN_REMOVAL)));
             rows.disable_last(!relit || !ready);
         }
@@ -334,14 +334,14 @@ impl App {
             }),
             "Old sun visibility",
             "Fallback visibility without a measured fit. Legacy uses surface facing only. Shadow map uses a cached BSP shadow map and sky-admission map from the authored q3map_sun direction; paired fits follow the original lightmap edges. Does not require CSM.",
-            "", &["Legacy", "Shadow map"], usize::from(v.baked_sun_shadow_map));
+            "r_bakedSunShadowMap", &["Legacy", "Shadow map"], usize::from(v.baked_sun_shadow_map));
         rows.set_default(Some(Value::Index(usize::from(d.baked_sun_shadow_map))));
         rows.disable_last(!relit);
         if v.baked_sun_shadow_map {
-        baked!("Old shadow edge softness", "Fallback shadow-map filter radius in texels. Larger softens fallback visibility but may blur detail; paired fits keep the original edges. Default 2.5.", baked_sun_edge_softness, 0.0, 24.0);
+        baked!("Old shadow edge softness", "Fallback shadow-map filter radius in texels. Larger softens fallback visibility but may blur detail; paired fits keep the original edges. Default 2.5.", "r_bakedSunEdgeSoftness", baked_sun_edge_softness, 0.0, 24.0);
         rows.disable_last(!relit);
         }
-        baked!("Fallback baked-light fraction", "Safety cap without a reliable fit. 0.48 limits the estimate to 48% of a lightmap sample; paired surfaces use their measured shadow baseline and direct-light bound. Default 0.48.", baked_sun_direct_limit, 0.0, 0.9);
+        baked!("Fallback baked-light fraction", "Safety cap without a reliable fit. 0.48 limits the estimate to 48% of a lightmap sample; paired surfaces use their measured shadow baseline and direct-light bound. Default 0.48.", "r_bakedSunDirectLimit", baked_sun_direct_limit, 0.0, 0.9);
         rows.disable_last(!relit);
 
         }
@@ -354,7 +354,7 @@ impl App {
         rows.slider(act(|app, value| if let Value::Number(n) = value { app.set_baked_field(|v| v.sky_world_lighting_strength = n) }),
             "Sky world lighting",
             "World brightness from the sky, including the sky light World GI bounces. 0% off, 100% full. Baked updates cached lighting; Realtime uses live lighting with live CSM, or cached sky gain with room protection.",
-            "", v.sky_world_lighting_strength, 0.0, 1.0, 0.01);
+            "r_blueSkyWorldLighting", v.sky_world_lighting_strength, 0.0, 1.0, 0.01);
         rows.set_default(Some(Value::Number(d.sky_world_lighting_strength)));
         rows.display_last(&format!("{:.0}%", v.sky_world_lighting_strength * 100.0));
         if developer {
@@ -495,7 +495,7 @@ impl App {
         let d = VideoSettings::default();
         rows.switch(step(u::VIDEO_ROW_DYNAMIC_LIGHT_DEBUG, usize::from(v.dynamic_light_debug)), "Dynamic light debug view",
             "Shows direct local-light footprints. World surfaces become neutral dark gray and normal BSP textures, baked lightmaps/static vertex light, sun, reflections, GI, emissive shading and in-surface weather/fog are bypassed so RGB/intensity footprints are easy to inspect. Runtime FX, enabled map point lights, authored surfacelight emitters and shader-promoted emitters follow their normal source toggles. Session-only; does not alter light data.",
-            "", v.dynamic_light_debug);
+            "r_dynamicLightDebug", v.dynamic_light_debug);
         rows.reset_by(on_off(d.dynamic_light_debug), vreset(u::VIDEO_ROW_DYNAMIC_LIGHT_DEBUG));
 
     }

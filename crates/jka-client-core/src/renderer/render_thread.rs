@@ -607,7 +607,8 @@ fn menu_trace_command_name(command: &RenderCommand) -> &'static str {
         RenderCommand::SetLavaPromotion(..) => "SetLavaPromotion",
         RenderCommand::SetPom(..) => "SetPom",
         RenderCommand::SetMergeTest(..) => "SetMergeTest",
-        RenderCommand::SetHmmFade { .. } => "SetHmmFade",
+        RenderCommand::SetParallaxScale(..) => "SetParallaxScale",
+        RenderCommand::SetHmmRelief(..) => "SetHmmRelief",
         RenderCommand::SetPlanarReflectionDebug(..) => "SetPlanarReflectionDebug",
         RenderCommand::SetPuddleDebug(..) => "SetPuddleDebug",
         RenderCommand::SetPuddleSkyBlend { .. } => "SetPuddleSkyBlend",
@@ -1162,6 +1163,7 @@ pub(in crate::renderer) fn apply_scene_settings(renderer: &mut Renderer, video: 
         snow_drift: video.snow_drift,
         snow_fog: video.snow_fog,
         snow_ground: video.snow_ground,
+        deep_snow_material: video.deep_snow_material,
         snow_weather_light: video.snow_weather_light,
         snow_sky_contribution: video.snow_sky_contribution,
         snow_ground_color: video.snow_ground_color,
@@ -1286,10 +1288,11 @@ pub(in crate::renderer) fn apply_scene_settings(renderer: &mut Renderer, video: 
     renderer.set_cull_debug(video.cull_debug);
     renderer.foliage_wind_enabled = video.foliage_wind;
     renderer.set_lava_promotion(video.lava_promotion);
-    renderer.set_pom_enabled(video.pom);
+    renderer.set_pom_enabled(video.parallax_relief());
+    renderer.set_parallax_scale(video.parallax_scale);
     renderer.merge_test = video.merge_test;
     renderer.set_material_map_debug(video.material_map_debug);
-    renderer.hmm_fade = [video.hmm_distance, video.hmm_fade_distance];
+    renderer.hmm_relief = video.hmm_relief();
     renderer.set_planar_reflection_debug(video.planar_reflection_debug);
     if studio {
         // Fog, bloom or Ponlai grading can require FP16 even with HDR disabled.
@@ -2511,8 +2514,11 @@ pub(in crate::renderer) fn render_thread_main(
                     Ok(RenderCommand::SetMergeTest(enabled)) => {
                         renderer.merge_test = enabled;
                     }
-                    Ok(RenderCommand::SetHmmFade { distance, fade }) => {
-                        renderer.hmm_fade = [distance, fade];
+                    Ok(RenderCommand::SetParallaxScale(scale)) => {
+                        renderer.set_parallax_scale(scale);
+                    }
+                    Ok(RenderCommand::SetHmmRelief(relief)) => {
+                        renderer.hmm_relief = relief;
                     }
                     Ok(RenderCommand::SetPlanarReflectionDebug(mode)) => {
                         renderer.set_planar_reflection_debug(mode);
@@ -2833,10 +2839,11 @@ pub(in crate::renderer) fn render_thread_main(
                     Ok(RenderCommand::PollGameplayMediaPipelines { modes, models, skins, cancel, reply }) => {
                         if cancel.load(std::sync::atomic::Ordering::Relaxed) { break; }
                         let counts = renderer.dynamic_model_renderer.poll_gameplay_media_pipelines(
-                            &mut renderer.pipeline_jobs, &renderer.device, &modes, &models, &skins);
+                            &mut renderer.pipeline_jobs, &renderer.device, &renderer.queue, &modes, &models, &skins);
                         let glass = renderer.poll_glass_media([&modes, &models, &skins].iter()
                             .any(|modes| modes.contains(&crate::renderer::DynamicModelAlphaMode::Glass)));
-                        let _ = reply.send((counts.0 + glass.0, counts.1 + glass.1, counts.2 + glass.2));
+                        let rage = renderer.poll_rage_media();
+                        let _ = reply.send((counts.0 + glass.0 + rage.0, counts.1 + glass.1 + rage.1, counts.2 + glass.2 + rage.2));
                         // Draw the retained loading screen between polls.
                         break;
                     }
@@ -4446,7 +4453,7 @@ pub(in crate::renderer) fn render_thread_main(
                 u8::from(renderer.vignette_enabled),
                 u8::from(renderer.local_light_shadows_enabled),
                 u8::from(renderer.pbr_enabled && PBR_PROFILE_MATERIALS),
-                u8::from(renderer.pbr_enabled && PBR_PROFILE_PARALLAX_OCCLUSION),
+                u8::from(renderer.pom_enabled && PBR_PROFILE_PARALLAX_OCCLUSION),
                 u8::from(renderer.cascaded_shadows_enabled),
             );
             let encoded_draws = renderer.dynamic_model_renderer.draws.iter()
@@ -4576,7 +4583,7 @@ pub(in crate::renderer) fn render_thread_main(
             // This is a compute-service cadence, not a rendering FPS cap.
             // Poll bounded compute batches promptly; the hidden path sleeps
             // rather than busy-spinning and returns to 10 Hz when resident.
-            if renderer.background_world_gi_pending() { 500 } else { 10 }
+            if renderer.background_world_gi_pending() { 500 } else if renderer.background_rivers_running() { 30 } else { 10 }
         } else if background_pace {
             match crate::renderer::unfocused_fps_cap() { 0 => fps_cap, cap => cap }
         } else { fps_cap };

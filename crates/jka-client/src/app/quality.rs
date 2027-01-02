@@ -107,6 +107,7 @@ impl QualityPreset {
                     "r_promoteFxLights" => *value = "1",
                     "r_autoDetailTextures" => *value = "1",
                     "r_pbr" => *value = "1",
+                    "r_relief" => *value = "1",
                     // rend2 r_ext_compress_textures: BC5 normals + BC1/BC3
                     // companions keep PBR packs inside VRAM.
                     "r_ext_compress_textures" => *value = "1",
@@ -210,6 +211,7 @@ impl QualityPreset {
                 ("r_entityAmbientLighting", "bsp_lightgrid"),
                 ("r_dynamicLights", "off"),
                 ("r_pbr", "0"),
+                ("r_relief", "0"),
                 ("r_genNormalMaps", "0"),
                 ("r_deluxeMapping", "0"),
                 ("r_deluxeSpecular", "1"),
@@ -262,6 +264,7 @@ impl QualityPreset {
                 ("r_entityAmbientLighting", "bevy_irradiance_volume"),
                 ("r_dynamicLights", "legacy"),
                 ("r_pbr", "0"),
+                ("r_relief", "0"),
                 ("r_genNormalMaps", "0"),
                 ("r_deluxeMapping", "0"),
                 ("r_deluxeSpecular", "1"),

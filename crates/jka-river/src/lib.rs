@@ -36,4 +36,5 @@ pub mod river_surface;
 pub mod river_tiles;
 pub mod river_water_info;
 pub mod river_water_info_capture;
+pub mod river_movers;
 pub mod river_promotion;

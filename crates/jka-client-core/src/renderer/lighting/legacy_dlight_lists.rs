@@ -299,6 +299,12 @@ impl LegacyDlightLists {
         }
     }
 
+    /// The surfaces' bounds moved: index them again and recompute the masks.
+    pub(in crate::renderer) fn surfaces_changed(&mut self) {
+        self.index = OnceLock::new();
+        self.state.get_mut().unwrap_or_else(PoisonError::into_inner).last_mask_light_count = usize::MAX;
+    }
+
     pub(in crate::renderer) fn is_empty(&self) -> bool {
         self.draws.is_empty() && self.inline_batches.is_empty()
     }

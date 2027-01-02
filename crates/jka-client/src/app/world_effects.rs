@@ -123,9 +123,10 @@ impl App {
         self.video.ocean_settings.tidewater.frozen_under(self.world_effects.snow_override().is_some())
     }
 
-    /// The Tidewater sea on screen, for its audio (`TidewaterSettings::open_sea_winds`).
+    /// The Tidewater sea of this map, for its audio (`TidewaterSettings::open_sea_winds`).
     pub(in crate::app) fn open_sea_winds(&self) -> Option<[f32; 2]> {
-        (self.video.ocean && self.applied_ocean && self.video.ocean_settings.backend == 4)
+        (self.video.ocean && self.applied_ocean && self.video.ocean_settings.backend == 4
+            && self.map_has_water(crate::ocean::water_kind::WaterKind::Salt))
             .then(|| {
                 let mut ocean = self.video.ocean_settings;
                 ocean.tidewater.frozen = self.effective_frozen();

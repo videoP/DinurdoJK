@@ -38,8 +38,11 @@ fn category(item: SearchItem) -> &'static str {
             VideoSection::DebugTools => "Debug & tools",
             VideoSection::Physics => "Physics",
             VideoSection::Sun => "Sky",
-            VideoSection::Water => "Ocean",
-            VideoSection::River => "Fluids",
+            VideoSection::Water => "Water",
+            VideoSection::Underwater => "Underwater",
+            VideoSection::SeaLife => "Sea life",
+            VideoSection::LavaSlime => "Lava & slime",
+            VideoSection::FluidEditor => "Fluid editor",
             VideoSection::EnvironmentQuality => "Environment quality",
             VideoSection::Weather => "Weather",
             VideoSection::Surface => "Surface interaction",
@@ -131,11 +134,7 @@ fn nearby(item: SearchItem) -> Vec<&'static str> {
             && other.subsection == item.subsection && other.order < item.order)
         .collect();
     before.sort_by_key(|other| std::cmp::Reverse((other.group == item.group, other.order)));
-    let own = before.iter().take_while(|other| other.group == item.group).count();
-    let mut labels: Vec<&'static str> = before.iter().map(|other| other.label).collect();
-    // Each water renderer has its own group of rows; this picks the group.
-    if item.section == Some(VideoSection::Water) { labels.insert(own, "Water renderer"); }
-    labels
+    before.iter().map(|other| other.label).collect()
 }
 
 impl App {

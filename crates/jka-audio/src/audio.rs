@@ -2,6 +2,8 @@
 pub mod variometer;
 mod underwater;
 pub mod latency;
+#[cfg(windows)]
+mod low_latency;
 mod bench_capture;
 pub mod audiobench;
 pub use bench_capture::BenchCapture;
@@ -49,7 +51,15 @@ pub(crate) mod steam_eal;
 use steam_room::{ListenerAtomics, ReverbBus, RoomFrame, RoomLink, RoomLinkCell, RoomPathSource, SteamReverbSource, SteamRoomRuntime, VoicePath};
 pub use steam_room::{RoomDebug, RoomSegment};
 pub use native_mixer::OfflineOutput;
-pub use native_mixer::{take_callback_timing, CallbackTiming};
+pub use native_mixer::{low_latency, set_low_latency, take_callback_timing, CallbackTiming};
+
+/// `s_trimSilence`, in ms: stock one-shots with at most this much silence at
+/// the head start at their first audible sample. Longer heads are taken as
+/// intended and play whole. 0 is off.
+static TRIM_SILENCE: AtomicU32 = AtomicU32::new(250);
+pub const TRIM_SILENCE_MAX: u32 = 1000;
+pub fn trim_silence() -> u32 { TRIM_SILENCE.load(Ordering::Relaxed) }
+pub fn set_trim_silence(ms: u32) { TRIM_SILENCE.store(ms.min(TRIM_SILENCE_MAX), Ordering::Relaxed); }
 
 /// `s_captureMix`: the final game mix as the device gets it, stereo.
 // Session-only controlled repeat capture. 0 normal, 1 direct/path only,
@@ -283,6 +293,20 @@ impl LoopRequest {
     fn is_river(&self) -> bool {
         self.emitter & (1u64 << 63) != 0 && is_river_loop_qpath(&self.qpath)
     }
+
+    /// Where the water-filter test looks. A river sounds from its solved
+    /// surface, which can lie a little under the map's water plane; that is no
+    /// submerged source. It is heard in whichever medium the listener is in.
+    fn water_origin(&self) -> SoundOrigin {
+        if self.is_river() { SoundOrigin::Local } else { self.origin }
+    }
+}
+
+impl SoundRequest {
+    /// As `LoopRequest::water_origin`, for the river's drips.
+    fn water_origin(&self) -> SoundOrigin {
+        if is_river_drip(self) { SoundOrigin::Local } else { self.origin }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -309,6 +333,8 @@ pub struct RegisteredSound {
 struct LegacyPcm {
     rate: u32,
     step: u64,
+    /// Frames of silence at the head, as `s_trimSilence` skips them.
+    lead: usize,
     samples: Box<[i16]>,
 }
 impl LegacyPcm {
@@ -337,7 +363,11 @@ impl RegisteredSound {
             let index = (((frame as u64 * step) >> 8) as usize).min(self.samples.len() - 1);
             (self.samples[index] * 32768.0).round().clamp(-32768.0, 32767.0) as i16
         }).collect::<Vec<_>>().into_boxed_slice();
-        let pcm = Arc::new(LegacyPcm { rate, step, samples });
+        // Silent: more than 40 dB below the sound's peak. Keep the last
+        // millisecond, so an attack is never cut into.
+        let quiet = samples.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0) / 100;
+        let lead = samples.iter().position(|s| s.unsigned_abs() > quiet).unwrap_or(0).saturating_sub(rate as usize / 1000);
+        let pcm = Arc::new(LegacyPcm { rate, step, lead, samples });
         *cache = Some(Arc::clone(&pcm));
         pcm
     }
@@ -3061,7 +3091,6 @@ impl AudioBackend {
         // The gameplay mix is independent of the OS format; only the final
         // already-mixed stereo stream is adapted to the device's native rate.
         let output_sample_format = format!("CPAL {} @ {} Hz device", device.format(), device.rate());
-        let output_buffer_size = device.buffer_size();
         let (master_mixer, mixed) = native_mixer::live_mixer(output_sample_rate);
         let (mixer, mut game_output) = native_mixer::live_mixer(output_sample_rate);
         game_output.enable_acoustic_stems();
@@ -3084,6 +3113,7 @@ impl AudioBackend {
             float_output: false,
         };
         let device = device.start(tap)?;
+        let output_buffer_size = device.buffer().to_owned();
 
         Ok(Self::with_mixers(
             mixer, music_mixer, underwater_control, submerged_source_control,
@@ -4095,6 +4125,10 @@ impl AudioBackend {
         self.refresh_water_routes();
         self.log_mix_frame();
         latency::report();
+        #[cfg(windows)]
+        if let Some((times, queued)) = low_latency::take_dry() {
+            println!("s_lowLatency: output ran dry {times}x, now keeping {queued:.0} ms queued");
+        }
         let mut ambience = std::mem::take(&mut self.ambience);
         ambience.frame(self);
         self.ambience = ambience;
@@ -4220,7 +4254,7 @@ impl AudioBackend {
         let query = &mut self.source_water_query;
         for voice in &self.voices {
             if matches!(voice.request.channel, 8 | 11 | 14) { continue; }
-            let wet = !native && !is_open_sea_loop(&voice.request.qpath) && match voice.request.origin {
+            let wet = !native && !is_open_sea_loop(&voice.request.qpath) && match voice.request.water_origin() {
                 SoundOrigin::Local => local_wet,
                 SoundOrigin::Entity(p) | SoundOrigin::Fixed(p) => query.as_mut().is_some_and(|q| q(p)),
             };
@@ -4463,7 +4497,7 @@ impl AudioBackend {
             let total = totals.entry(key).or_default();
             total.pitch = request.pitch;
             total.emitter_count += 1;
-            total.water_origin = (total.emitter_count == 1).then_some(request.origin);
+            total.water_origin = (total.emitter_count == 1).then_some(request.water_origin());
             total.source_origin = Some(match request.origin { SoundOrigin::Local => self.listener.origin, SoundOrigin::Entity(p) | SoundOrigin::Fixed(p) => p });
             total.stereo[0] += spatial.stereo[0] * request.volume;
             total.stereo[1] += spatial.stereo[1] * request.volume;
@@ -4737,7 +4771,7 @@ impl AudioBackend {
             };
             if self.rate == 0.0 { player.pause(); }
             let origin = {
-                let mut origins = self.loops.iter().filter(|r| self.loop_key(r) == key).map(|r| r.origin);
+                let mut origins = self.loops.iter().filter(|r| self.loop_key(r) == key).map(LoopRequest::water_origin);
                 origins.next().filter(|_| origins.next().is_none())
             };
             if let Some(origin) = origin { player.set_source_water(self.source_is_submerged(origin)); }
@@ -4822,7 +4856,16 @@ impl AudioBackend {
     }
     fn play_with_loop(&mut self, mut request: SoundRequest, sound: Arc<RegisteredSound>, volume: f32, loop_start: Option<usize>) {
         self.reap_finished_voices();
-        if latency::enabled() { latency::begin_play(&request.qpath, request.entity, &sound.samples, sound.sample_rate.get()); }
+        let legacy = sound.legacy_asset && loop_start.is_none() && request.channel != 14
+            && !request.qpath.starts_with("emotes/");
+        // Silence to skip: in mixer frames, and in the sound's own.
+        let cutoff = trim_silence();
+        let (trim, trim_source) = if legacy && cutoff > 0 {
+            let pcm = sound.prepare_legacy_pcm(self.output_sample_rate);
+            if pcm.lead == 0 || pcm.lead as u64 * 1000 > u64::from(cutoff) * u64::from(pcm.rate) { (0, 0) }
+            else { (pcm.lead, pcm.source_index(pcm.lead, sound.samples.len())) }
+        } else { (0, 0) };
+        if latency::enabled() { latency::begin_play(&request.qpath, request.entity, &sound.samples, sound.sample_rate.get(), trim_source); }
         // JK2MV's default software path replaces only the same channel.
         // TaystJK additionally merges the three voice variants and exempts
         // CHAN_LESS_ATTEN from replacement; preserve that JKA distinction.
@@ -4901,7 +4944,7 @@ impl AudioBackend {
         };
         // A delayed one-shot's EAL stream starts where the dry source is,
         // once that has waited out its travel.
-        let eal_phase = (travel <= 0.0).then_some(0);
+        let eal_phase = (travel <= 0.0).then_some(trim_source);
         // A local UI/chat notification (8), legacy menu sound (11), or emote
         // music (14) must stay intelligible even when the camera is submerged.
         // Preserve Steam Audio's spatial treatment of positional emote music;
@@ -4922,13 +4965,12 @@ impl AudioBackend {
         } else { None };
         if let Some(send) = &wet_player { send.set_speed(self.rate.max(0.0)); }
         let retained_sound = Arc::clone(&sound);
-        let legacy = sound.legacy_asset && loop_start.is_none() && request.channel != 14
-            && !request.qpath.starts_with("emotes/");
         if legacy {
             set_legacy_oneshot_gain(&gains, &request, self.listener, self.effects_volume, self.voice_volume, self.separation, self.jk2_mode, volume);
         }
         let fallback = || if legacy {
             let mut source = LegacySource::new(Arc::clone(&sound), Arc::clone(&gains), voice_mixer, self.output_sample_rate, false);
+            source.cursor = trim;
             source.delay = (travel * self.output_sample_rate as f32) as usize;
             voice_mixer.connect(source, true)
         } else {
@@ -4950,6 +4992,8 @@ impl AudioBackend {
                         if let Some(start) = loop_start { source.looping = true; source.loop_start = start; source.seam_frames = (source.sound.sample_rate.get() as usize / 200).min((source.sound.samples.len() - start) / 8); }
                         // OpenJK's integer paint cannot follow a doppler.
                         if legacy && !steam_room::doppler() { source.use_legacy_pcm(voice_mixer); }
+                        source.legacy_cursor = trim;
+                        source.source_position = trim_source as f64;
                         source.delay = (travel * self.output_sample_rate as f32) as usize;
                         // The room bus runs on the gameplay mixer's clock.
                         // Emote music, like a speaker playing a song, rings with the
@@ -4974,12 +5018,12 @@ impl AudioBackend {
         // dry: the HUD (local sound), the announcer, the menus, music.
         if own_send && self.rate != 0.0 {
             if let Some(link) = &self.steam_audio_room_link {
-                let send = steam_room::RoomSendSource::new(Arc::clone(&sound), Arc::clone(&gains), Arc::clone(link), self.output_sample_rate, loop_start);
+                let send = steam_room::RoomSendSource::new(Arc::clone(&sound), Arc::clone(&gains), Arc::clone(link), self.output_sample_rate, loop_start, trim_source);
                 // Detached: it ends with its sound or its fade (gains.stopping).
                 self.mixer.connect(send, false).detach();
             }
         }
-        if !is_dry_voice { player.set_source_water(!is_open_sea_loop(&request.qpath) && self.source_is_submerged(request.origin)); }
+        if !is_dry_voice { player.set_source_water(!is_open_sea_loop(&request.qpath) && self.source_is_submerged(request.water_origin())); }
         self.voices.push(Voice { loop_start, player, wet_player, sound: retained_sound, gains, request, steam_audio_capable, volume, doppler: 1.0 });
     }
 

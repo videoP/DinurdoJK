@@ -6,6 +6,9 @@ use crate::app::{
     FALLBACK_RESOLUTIONS, VIDEO_CONFIRM_TIMEOUT_SECS,
 };
 
+/// `r_genNormalMaps` 0 to 2.
+pub(in crate::app) const GEN_NORMAL_MAPS_LABELS: [&str; 3] = ["Off", "Rend2", "VisionJK"];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::app) struct AppliedVideoMode {
     pub(in crate::app) fullscreen: FullscreenMode,
@@ -781,9 +784,10 @@ impl App {
             || requested.patch_stitching != prepared.patch_stitching
             || (requested.river_promotion, requested.river_source) != (prepared.river_promotion, prepared.river_source)
             || requested.deep_snow != prepared.deep_snow
+            || requested.deep_snow_drifts != prepared.deep_snow_drifts
             || requested.picmip != prepared.picmip
             || requested.gen_normal_maps != prepared.gen_normal_maps
-            || requested.hmm != prepared.hmm
+            || !Self::relief_prep_serves(prepared, requested)
             || requested.float_lightmap != prepared.float_lightmap
             || !Self::reflection_prep_serves(
                 prepared,
@@ -800,6 +804,22 @@ impl App {
             || requested.allow_asset_overrides != prepared.allow_asset_overrides
             || requested.asset_overrides_pbr_only != prepared.asset_overrides_pbr_only
             || requested.shitter_world != prepared.shitter_world
+    }
+
+    /// Turning mesh relief off is live, and so is parallax while its height maps are
+    /// loaded: PBR loads the authored ones too.
+    fn relief_prep_serves(prepared: scene::MapPrepareOptions, requested: scene::MapPrepareOptions) -> bool {
+        let heights = requested.relief_heights;
+        (requested.hmm.mode == 0 || requested.hmm == prepared.hmm)
+            && (heights == 0
+                || heights == prepared.relief_heights
+                || (heights == 1 && prepared.relief_heights == 0
+                    && prepared.pbr_materials && requested.pbr_materials))
+    }
+
+    pub(in crate::app) fn relief_restart_required(&self) -> bool {
+        self.loaded_map_prepare_options()
+            .is_some_and(|prepared| !Self::relief_prep_serves(prepared, self.active_map_prepare_options()))
     }
 
     /// Turning promoted water on is live: `sync_ocean` has the pools built for a
@@ -938,8 +958,8 @@ impl App {
             add("grass", "Procedural grass", "Off -> On".to_owned());
         }
         if self.ocean_restart_required() {
-            add("ocean", "Water renderer", format!("Off -> {}", match self.ocean_type() {
-                3 => "Ninja", 4 => "Lakes / ponds", 5 => "Tidewater", _ => "On",
+            add("ocean", "Water quality", format!("Off -> {}", match self.ocean_type() {
+                3 => "Fluid Ninja", 4 => "Standard", 5 => "High", _ => "On",
             }));
         }
         if self.gpu_driven_restart_required() {
@@ -981,8 +1001,8 @@ impl App {
                     format!("r_picmip {} -> {}", prepared.picmip, requested.picmip),
                 );
             }
-            if requested.hmm != prepared.hmm {
-                add("hmm", "Heightmap meshing", "Rebuild world geometry".to_owned());
+            if !Self::relief_prep_serves(prepared, requested) {
+                add("hmm", "Texture relief", "Reload the map's relief".to_owned());
             }
             if requested.gen_normal_maps != prepared.gen_normal_maps {
                 add(
@@ -990,8 +1010,8 @@ impl App {
                     "Generated normal maps",
                     format!(
                         "{} -> {}",
-                        on_off(prepared.gen_normal_maps),
-                        on_off(requested.gen_normal_maps)
+                        GEN_NORMAL_MAPS_LABELS[usize::from(prepared.gen_normal_maps.min(2))],
+                        GEN_NORMAL_MAPS_LABELS[usize::from(requested.gen_normal_maps.min(2))]
                     ),
                 );
             }
@@ -1026,12 +1046,15 @@ impl App {
                 let label = |options: &scene::MapPrepareOptions| {
                     let detection = ["", " (conservative)", " (aggressive)", " (preview)"][usize::from(options.river_promotion.min(3))];
                     let (rivers, _) = scene::river_promotion::cvars(options.river_promotion, options.river_source);
-                    format!("{}{detection}", ["Vanilla", "Source", "Fluid Ninja"][usize::from(rivers)])
+                    format!("{}{detection}", ["Vanilla", "Standard", "Fluid Ninja"][usize::from(rivers)])
                 };
                 add("cvar:r_rivers", "Rivers", format!("{} -> {}", label(&prepared), label(&requested)));
             }
             if requested.deep_snow != prepared.deep_snow {
                 add("cvar:r_deepsnow", "Deep snow", "Rebuild world geometry".to_owned());
+            }
+            if requested.deep_snow_drifts != prepared.deep_snow_drifts {
+                add("cvar:r_deepsnowdrifts", "Snow drifts", "Rebuild world geometry".to_owned());
             }
             if requested.shitter_world != prepared.shitter_world {
                 add("cvar:r_collisionworld", "Collision world", "Rebuild world geometry".to_owned());
@@ -1131,7 +1154,7 @@ impl App {
                     "r_gennormalmaps" => add(
                         "gen_normal_maps",
                         "Generated normal maps",
-                        format!("pending console value: {}", on_off(target.gen_normal_maps)),
+                        format!("pending console value: {}", GEN_NORMAL_MAPS_LABELS[usize::from(target.gen_normal_maps.min(2))]),
                     ),
                     "r_floatlightmap" => add(
                         "float_lightmap",
@@ -1221,6 +1244,9 @@ impl App {
             if requested.deep_snow != prepared.deep_snow {
                 scene::deep_snow::set_enabled(prepared.deep_snow);
             }
+            if requested.deep_snow_drifts != prepared.deep_snow_drifts {
+                scene::deep_snow::DRIFTS.set(f32::from_bits(prepared.deep_snow_drifts));
+            }
             if requested.patch_subdivisions_bits != prepared.patch_subdivisions_bits {
                 self.video.patch_subdivisions = f32::from_bits(prepared.patch_subdivisions_bits);
             }
@@ -1231,7 +1257,18 @@ impl App {
                 self.video.picmip = prepared.picmip;
                 self.render_command(RenderCommand::SetPicmip(prepared.picmip));
             }
-            if requested.hmm != prepared.hmm { self.video.hmm = prepared.hmm; }
+            // PBR goes back to the prepared state below, and with it its height maps.
+            if !Self::relief_prep_serves(prepared,
+                scene::MapPrepareOptions { pbr_materials: prepared.pbr_materials, ..requested })
+            {
+                (self.video.relief, self.video.relief_source) = match (prepared.hmm.mode, prepared.relief_heights) {
+                    (0, 0) => (0, self.video.relief_source),
+                    (0, heights) => (1, heights - 1),
+                    (mode, _) => (2, mode - 1),
+                };
+                self.video.hmm = prepared.hmm;
+                self.sync_relief();
+            }
             if requested.gen_normal_maps != prepared.gen_normal_maps {
                 self.video.gen_normal_maps = prepared.gen_normal_maps;
             }

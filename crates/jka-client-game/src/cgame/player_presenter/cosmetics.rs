@@ -174,6 +174,11 @@ pub fn apply_profile_studio_light(draws: &mut [DynamicModelSurface], cinematic: 
     }
 }
 
+/// Hats and glasses grow with the head size slider.
+fn hat_scale(model: &PlayerModelAsset) -> f32 {
+    model.body_shape_binding.as_ref().map_or(1.0, |binding| binding.head_scale)
+}
+
 /// `CG_DrawCosmeticOnPlayer` for every cosmetic in `mask`: bolt the hat MD3s to
 /// `*head_top` and the capes/carried items to `*back`.
 ///
@@ -210,7 +215,11 @@ pub(in crate::cgame::player_presenter) fn cosmetic_draws_for_mask(
                 axis,
             )
         };
-        let columns = [column(1, -1.0), column(0, 1.0), column(2, 1.0)];
+        let size = match cosmetic.slot {
+            CosmeticSlot::Hat => hat_scale(model),
+            CosmeticSlot::Back => 1.0,
+        };
+        let columns = [column(1, -size), column(0, size), column(2, size)];
         let mut position = transform_jka_model_point([m[0][3], m[1][3], m[2][3]], axis, origin);
         // VectorMA(boltOrg, -2, re.axis[2], boltOrg)
         for (value, up) in position.iter_mut().zip(columns[2]) {
@@ -259,7 +268,11 @@ pub(in crate::cgame::player_presenter) fn global_cosmetic_draw(
             axis,
         )
     };
-    let columns = [column(1, -1.0), column(0, 1.0), column(2, 1.0)];
+    let size = match slot {
+        crate::global_cosmetics::Slot::Hat => hat_scale(model),
+        crate::global_cosmetics::Slot::Cape => 1.0,
+    };
+    let columns = [column(1, -size), column(0, size), column(2, size)];
     let mut position = transform_jka_model_point([m[0][3], m[1][3], m[2][3]], axis, origin);
     for i in 0..3 { position[i] = position[i] - 2.0 * columns[2][i] + offset[i]; }
     Some(CosmeticDraw {

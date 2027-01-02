@@ -253,7 +253,7 @@ impl App {
         rows.section("Source .map preview");
         rows.switch(step(u::VIDEO_ROW_MAP_LIGHT_SIMULATION, usize::from(v.map_light_simulation)), ".map light simulation",
             "Light entities of an editable .map file. When viewing a source .map, approximate authored light and lightJunior entities with clustered lighting. Never adds lamps to compiled BSP maps; independent of Relight map.",
-            "", v.map_light_simulation);
+            "r_mapLightSimulation", v.map_light_simulation);
         rows.reset_by(on_off(d.map_light_simulation), vreset(u::VIDEO_ROW_MAP_LIGHT_SIMULATION));
 
         }
@@ -271,13 +271,13 @@ impl App {
         let current = position(&AO_RANGES, &v.static_bsp_ao_range, 1);
         rows.choice(step(u::VIDEO_ROW_BAKED_AO_RANGE, current), "Baked AO range",
             "World distance the occlusion rays reach. Longer range darkens whole rooms; shorter keeps it to creases and corners.",
-            "", &["0.5×", "1×", "1.5×", "2×"], current);
+            "r_staticBspAoRange", &["0.5×", "1×", "1.5×", "2×"], current);
         rows.reset_by(["0.5×", "1×", "1.5×", "2×"][position(&AO_RANGES, &d.static_bsp_ao_range, 1)],
             vreset(u::VIDEO_ROW_BAKED_AO_RANGE));
         rows.switch(step(u::VIDEO_ROW_BAKED_AO_CURRENT_CELL, usize::from(v.static_bsp_ao_current_cell)),
             "Bake current cell only",
             "Bakes just the camera's PVS cell. Fast to iterate on while tuning the settings above.",
-            "", v.static_bsp_ao_current_cell);
+            "r_staticBspAoCurrentCell", v.static_bsp_ao_current_cell);
         rows.reset_by(on_off(d.static_bsp_ao_current_cell), vreset(u::VIDEO_ROW_BAKED_AO_CURRENT_CELL));
     }
 
@@ -353,22 +353,22 @@ impl App {
             rows.reset_by(on_off(u32::from(d.baked_local_sources) & bit != 0), vreset(row));
         };
         rows.switch(step(u::VIDEO_ROW_BAKED_LOCAL_GLOW, usize::from(on(1))), "Source: glow stages",
-            "Use static shader glow emitters as shadow sources.", "", on(1));
+            "Use static shader glow emitters as shadow sources.", "r_bakedLocalGlow", on(1));
         lamp(rows, u::VIDEO_ROW_BAKED_LOCAL_GLOW, 1);
         rows.switch(step(u::VIDEO_ROW_BAKED_LOCAL_ADDITIVE, usize::from(on(2))), "Source: additive stages",
-            "Infer lamps from additive stages. Broad inference, disabled by default.", "", on(2));
+            "Infer lamps from additive stages. Broad inference, disabled by default.", "r_bakedLocalAdditive", on(2));
         lamp(rows, u::VIDEO_ROW_BAKED_LOCAL_ADDITIVE, 2);
         rows.switch(step(u::VIDEO_ROW_BAKED_LOCAL_EMISSIVE, usize::from(on(4))), "Source: emissive maps",
-            "Use emissive companion textures as shadow sources.", "", on(4));
+            "Use emissive companion textures as shadow sources.", "r_bakedLocalEmissive", on(4));
         lamp(rows, u::VIDEO_ROW_BAKED_LOCAL_EMISSIVE, 4);
         rows.switch(step(u::VIDEO_ROW_BAKED_LOCAL_SURFACELIGHT, usize::from(on(8))), "Source: authored surfacelight",
-            "Use authored surfacelight lamps as shadow sources. This switch alone adds no light.", "", on(8));
+            "Use authored surfacelight lamps as shadow sources. This switch alone adds no light.", "r_bakedLocalSurfacelight", on(8));
         lamp(rows, u::VIDEO_ROW_BAKED_LOCAL_SURFACELIGHT, 8);
         rows.switch(step(u::VIDEO_ROW_BAKED_LOCAL_FX, usize::from(on(16))), "Source: fixed continuous EFX",
-            "Use fixed, continuously active EFX lamps. Moving, triggered and intermittent effects are excluded.", "", on(16));
+            "Use fixed, continuously active EFX lamps. Moving, triggered and intermittent effects are excluded.", "r_bakedLocalFx", on(16));
         lamp(rows, u::VIDEO_ROW_BAKED_LOCAL_FX, 16);
         rows.switch(step(u::VIDEO_ROW_BAKED_LOCAL_FLARES, usize::from(on(32))), "Source: world flares",
-            "Use compiled BSP flares as shadow-only lamps. Nearby compatible authored, shader and EFX lamps share one shadow cubemap (32-unit radius). This adds no direct map lighting and does not affect flare sprites.", "", on(32));
+            "Use compiled BSP flares as shadow-only lamps. Nearby compatible authored, shader and EFX lamps share one shadow cubemap (32-unit radius). This adds no direct map lighting and does not affect flare sprites.", "r_bakedLocalFlares", on(32));
         lamp(rows, u::VIDEO_ROW_BAKED_LOCAL_FLARES, 32);
         });
 

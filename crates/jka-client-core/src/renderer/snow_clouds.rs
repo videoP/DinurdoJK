@@ -13,7 +13,7 @@ mod ground_fog;
 mod lava_fog;
 mod rolling_fog;
 mod smoke;
-pub(in crate::renderer) use ground_fog::GroundFog;
+pub(in crate::renderer) use ground_fog::{FogFloor, GroundFog};
 pub(in crate::renderer) use lava_fog::LavaFog;
 pub(in crate::renderer) use rolling_fog::RollingFog;
 pub(in crate::renderer) use smoke::{Smoke, SmokeSprite, SmokeSprites};

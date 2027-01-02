@@ -827,7 +827,9 @@ pub(in crate::renderer) struct WorldGpu {
     pub(in crate::renderer) sky_covers_background: bool,
     /// Any sky surface, movers included.
     pub(in crate::renderer) has_sky: bool,
-    pub(in crate::renderer) stock_fish_water: Option<std::sync::Arc<crate::ocean::bathymetry::StockFishWater>>,
+    /// Which of the map's waters are sea and which are fresh.
+    pub(in crate::renderer) water_bodies: std::sync::Arc<crate::ocean::water_kind::WaterBodies>,
+    pub(in crate::renderer) fish_water: Option<std::sync::Arc<crate::ocean::bathymetry::FishWater>>,
     /// The cubemaps the promoted pools reflect (r_waterReflections 5).
     pub(in crate::renderer) water_cubemaps: crate::renderer::reflections::water_cubemaps::WaterCubemaps,
     /// Distinct promoted water planes/footprints; also drives Godot-style spray placement.
@@ -853,7 +855,7 @@ pub(in crate::renderer) struct WorldGpu {
     /// Bumped by every inline-model pose or presence change.
     pub(in crate::renderer) inline_pose_revision: u64,
     pub(in crate::renderer) vertex_buffer: wgpu::Buffer,
-    /// Streamed Tesseract HMM relief (r_hmm); None with r_hmm 0.
+    /// Streamed Tesseract HMM relief (r_relief 2); None on a map loaded without it.
     pub(in crate::renderer) hmm: Option<super::hmm::HmmStream>,
     /// Separate, immutable lighting normals. Authored material/caster normals
     /// and CPU/GPU mover transforms never overwrite this static-world stream.
@@ -949,6 +951,8 @@ pub(in crate::renderer) struct WorldGpu {
     pub(in crate::renderer) reflection_probes: ReflectionProbeGpuSet,
     pub(in crate::renderer) froxel_bind_group: Option<wgpu::BindGroup>,
     pub(in crate::renderer) light_count: u32,
+    /// Some stage has a height map, so parallax has work to do.
+    pub(in crate::renderer) has_height_maps: bool,
     pub(in crate::renderer) local_shadows: LocalShadowResources,
     pub(in crate::renderer) glass_texture_names: Vec<String>,
     pub(in crate::renderer) raster_glass_static: Vec<crate::renderer::lighting::glass_transmission::RasterGlassTriangle>,

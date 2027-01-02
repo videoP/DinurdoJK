@@ -95,3 +95,22 @@ pub struct SnowContact {
     /// Distance from the middle at which the mark is half as strong.
     pub radius_cm: f32,
 }
+
+/// The parts of a spread step, `done` of them recorded. They come due evenly over the `period` until the next step,
+/// `elapsed` seconds of which have passed. The host answers how many more to record now.
+#[derive(Clone, Copy, Debug)]
+pub struct SnowParts {
+    pub count: u32,
+    pub done: u32,
+    pub elapsed: f64,
+    pub period: f64,
+}
+
+/// What a call of `SnowField::step` did. A step of a composite profile is spread over several frames, and its output and
+/// window are the last step's until it is finished. A call may finish one and start the next.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SnowStep {
+    /// The contacts and the window of this call were taken.
+    pub started: bool,
+    pub finished: bool,
+}

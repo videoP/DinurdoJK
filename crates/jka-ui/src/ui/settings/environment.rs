@@ -39,6 +39,8 @@ impl SaberMarkMode {
 }
 
 pub const MAX_FOG_STRENGTH: f32 = 10.0;
+/// `r_fogStrength` with the map's fog thinned to nothing.
+pub const MIN_FOG_STRENGTH: f32 = -1.0;
 
 pub const VIDEO_ROW_FILM_GRAIN: usize = 32;
 

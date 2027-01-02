@@ -16,7 +16,7 @@ impl Renderer {
             .unwrap_or([Mat4::IDENTITY; SHADOW_CASCADES]);
         let sun = self.ground_sun();
         let sun_direction = Vec3::from_array(sun.direction).normalize_or_zero();
-        let (fog_density, fog_color, fog_height_falloff, map_fog_depth) =
+        let (fog_density, fog_color, fog_height_falloff, map_fog_depth, added_density) =
             self.weather.fog.volumetric_density_color();
         // Snow fog is as bright as the sky above it, so night maps stay dark.
         let snow_fog = self.weather.fog.snow_fog.is_some();
@@ -32,16 +32,13 @@ impl Renderer {
             camera_pos_time,
             sun_direction_enabled: [sun_direction.x, sun_direction.y, sun_direction.z, 1.0],
             sun_color_intensity: [sun.color[0], sun.color[1], sun.color[2], sun.intensity],
-            // w is zero for manual fog and depthForOpaque for authored MAP
-            // fog. With authored fog, x is a multiplier of the OpenJK EXP2
-            // profile (MAP/0 and explicit 1.0x are identical). With manual fog
-            // x remains the Beer-Lambert base density.
+            // See `FogSystem::volumetric_density_color`.
             fog_params: [fog_density, fog_height_falloff, 768.0, map_fog_depth],
             fog_color_anisotropy: [fog_color[0], fog_color[1], fog_color[2], 0.35],
             weather_wind: [
                 weather_wind_angle.cos() * weather_wind.speed,
                 weather_wind_angle.sin() * weather_wind.speed,
-                0.0,
+                added_density,
                 if snow_fog { 1.0 } else { 0.0 },
             ],
             shadow_view_proj: std::array::from_fn(|index| matrices[index].to_cols_array_2d()),

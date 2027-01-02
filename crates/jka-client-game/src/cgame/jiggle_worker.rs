@@ -1,6 +1,6 @@
 //! Dedicated presentation-only jiggle solver. All spring integration runs off
 //! the game/render thread. The renderer consumes immutable completed offsets.
-use super::jiggle::{JiggleProfile, JiggleSystem, JiggleTuning};
+use super::jiggle::{Footfall, Gait, JiggleProfile, JiggleSystem, JiggleTuning};
 use jka_assets::ghoul2::Matrix3x4;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -21,6 +21,7 @@ struct Request {
     axis: [[f32; 3]; 3],
     origin: [f32; 3],
     now_ms: i32,
+    gait: Gait,
     enabled: bool,
     hz: u32,
     max_substeps: u32,
@@ -52,6 +53,8 @@ pub struct AsyncJiggleSystem {
     generation: Arc<AtomicU64>,
     pending: HashSet<u16>,
     frames: HashMap<u16, FramePair>,
+    /// Latest landing of each foot, by entity.
+    gaits: HashMap<u16, Gait>,
     /// By `JiggleProfile::id`: a rebuilt body keeps its model name.
     profiles: HashMap<u64, Arc<JiggleProfile>>,
     /// Stage time of the latest frame and the smoothed time between frames.
@@ -71,6 +74,7 @@ impl Default for AsyncJiggleSystem {
             generation: Arc::new(AtomicU64::new(0)),
             pending: HashSet::new(),
             frames: HashMap::new(),
+            gaits: HashMap::new(),
             profiles: HashMap::new(),
             frame_now_ms: 0,
             frame_ms: 0.0,
@@ -136,6 +140,7 @@ impl AsyncJiggleSystem {
                 job.axis,
                 job.origin,
                 job.now_ms,
+                job.gait,
             );
             if job.epoch != generation.load(Ordering::Acquire) {
                 continue;
@@ -160,6 +165,7 @@ impl AsyncJiggleSystem {
         self.invalidate();
         self.settings.clear();
         self.profiles.clear();
+        self.gaits.clear();
     }
 
     pub fn set_config(
@@ -187,7 +193,18 @@ impl AsyncJiggleSystem {
 
     pub fn retain_entities(&mut self, live: &HashSet<u16>) {
         self.frames.retain(|entity, _| live.contains(entity));
+        self.gaits.retain(|entity, _| live.contains(entity));
         // Worker state is also pruned after five seconds without work.
+    }
+
+    /// A foot of this entity came down.
+    pub fn footfall(&mut self, entity: u16, right: bool, heavy: bool, time_ms: i32) {
+        if !self.enabled() {
+            return;
+        }
+        let gait = self.gaits.entry(entity).or_default();
+        let foot = if right { &mut gait.right } else { &mut gait.left };
+        *foot = Some(Footfall { time_ms, heavy });
     }
 
     fn poll(&mut self) {
@@ -277,6 +294,7 @@ impl AsyncJiggleSystem {
                 axis,
                 origin,
                 now_ms,
+                gait: self.gaits.get(&entity).copied().unwrap_or_default(),
                 enabled: self.enabled(),
                 hz: self.hz,
                 max_substeps: self.max_substeps,
@@ -422,6 +440,7 @@ mod tests {
             axis: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
             origin: [0.0; 3],
             now_ms: 0,
+            gait: Gait::default(),
             enabled: true,
             hz: 60,
             max_substeps: 4,

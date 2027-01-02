@@ -221,13 +221,13 @@ impl Renderer {
         }
     }
 
-    /// r_waterCaustics for the beds of every water but Tidewater's, whose receivers have it in their own
-    /// caustics.
+    /// r_waterCaustics for the beds of every water but Tidewater's sea, whose receivers have it in their own
+    /// caustics (`WaterCaustics::set_sea_beds`).
     pub(in crate::renderer) fn shared_bed_caustics(&self) -> f32 {
         let ocean = &self.ocean_settings;
-        if self.ocean_enabled && ocean.backend == 4 { return 0.0; }
+        if self.ocean_enabled && ocean.backend == 4 && ocean.lake_pools == 0 { return 0.0; }
         // Frozen lakes (r_waterFrozen) focus less light, as the frozen sea does.
-        ocean.caustics * if self.ocean_enabled && ocean.backend == 3 { ocean.tidewater.ice_caustics() } else { 1.0 }
+        ocean.caustics * if self.ocean_enabled && matches!(ocean.backend, 3 | 4) { ocean.tidewater.ice_caustics() } else { 1.0 }
     }
 
     /// The map water's light compiled into the world shaders (water_caustics.slang):
@@ -265,6 +265,7 @@ impl Renderer {
             });
         let (strength, reach) = (self.ocean_settings.reflected_light, self.ocean_settings.reflected_light_reach);
         let bed = self.shared_bed_caustics();
+        self.shadow_resources.water_caustics.set_sea_beds(&self.queue, !(self.ocean_enabled && self.ocean_settings.backend == 4));
         self.shadow_resources.water_caustics.write(&self.queue, light, sunless, strength, reach, bed);
         let binding = &self.shadow_resources.water_caustics;
         self.dynamic_model_renderer.install_water_caustics(&self.device, binding);
@@ -333,7 +334,7 @@ impl Renderer {
             values: [
                 u32::from(self.pbr_enabled && PBR_PROFILE_MATERIALS),
                 (self.micro_shadows * 1000.0).round() as u32,
-                40,
+                (self.parallax_scale * 1000.0).round() as u32,
                 self.world.as_ref().map_or(0, |world| world.pbr_baked_color_flags),
             ],
             deluxe: [
@@ -367,6 +368,12 @@ impl Renderer {
         rverbose!(1, "POM: {}", if enabled { "ON" } else { "OFF" });
     }
 
+    /// `r_parallaxScale`. A uniform only, no pipeline change.
+    pub(in crate::renderer) fn set_parallax_scale(&mut self, scale: f32) {
+        self.parallax_scale = if scale.is_finite() { scale.clamp(0.0, 4.0) } else { 1.0 };
+        self.write_material_enhancement_settings();
+    }
+
     pub(in crate::renderer) fn set_pbr_settings(
         &mut self,
         enabled: bool,
@@ -388,7 +395,7 @@ impl Renderer {
             "PBR profile: {} (companions={} POM={} deluxe={} deluxe_spec={:.2})",
             if enabled { "ON" } else { "OFF" },
             u8::from(enabled && PBR_PROFILE_MATERIALS),
-            u8::from(enabled && self.pom_enabled && PBR_PROFILE_PARALLAX_OCCLUSION),
+            u8::from(self.pom_enabled && PBR_PROFILE_PARALLAX_OCCLUSION),
             u8::from(enabled && deluxe_mapping),
             self.deluxe_specular,
         );
@@ -418,6 +425,7 @@ impl Renderer {
             .world
             .as_ref()
             .and_then(|world| world.mark_surfaces.clone());
+        let mut on_snow = Vec::new();
         if let Some(surfaces) = surfaces {
             for surface in dynamic_models {
                 let Some(sprites) = surface
@@ -443,6 +451,8 @@ impl Renderer {
                             shade *= self.capsule_shadows.contact_scale(capsule_frame, world, request.left[3] as u16, center, left, up);
                         }
                     }
+                    let snow = self.deep_snow.as_ref().filter(|_| !sprites.ground_marker);
+                    if snow.is_some() { on_snow.push((center, left.length(), request.color[3] * shade)); }
                     project_blob_shadow_mark(
                         &surfaces,
                         &mut self.blob_mark_buffer,
@@ -450,12 +460,14 @@ impl Renderer {
                         request.color,
                         shade,
                         request.up[3] > 0.5,
+                        snow,
                         batch_vertices,
                         batch_indices,
                     );
                 }
             }
         }
+        self.write_snow_blobs(&on_snow);
         self.dynamic_model_renderer.blob_mesh_vertices = vertices;
         self.dynamic_model_renderer.blob_mesh_indices = indices;
         self.dynamic_model_renderer.ground_marker_mesh_vertices = marker_vertices;

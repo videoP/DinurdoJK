@@ -23,6 +23,7 @@ use blue_water_gpu::{
 };
 use bytemuck::{Pod, Zeroable};
 use glam::{DVec3, Mat4, Vec3};
+use jka_render_core::frame_scheduler::{FrameScheduler, System, Work};
 use jka_render_core::source_water::SourceWater;
 use wgpu::util::DeviceExt;
 
@@ -80,7 +81,17 @@ fn optical_coefficients(clarity: f32, water_color: [f32; 3], scattering_color: [
 
 /// `source_medium` of one promoted pool (r_tidewaterSourceHints).
 pub fn pool_medium(ocean: &super::OceanSettings, source: &super::appearance::PromotedOcean, submerged: bool) -> ([f32; 3], [f32; 3]) {
-    source_medium(ocean, source.water.filter(|_| ocean.tidewater.source_hints), submerged)
+    let medium = source_medium(ocean, source.water.filter(|_| ocean.tidewater.source_hints), submerged);
+    if source.kind == super::water_kind::WaterKind::Fresh { fresh_medium(ocean, medium) } else { medium }
+}
+
+/// What a lake or a river has in it over the sea, per metre: peat and algae take the blue, silt scatters green. Little
+/// enough that the map's own colour still leads; a custom water color stays as the player set it.
+pub fn fresh_medium(ocean: &super::OceanSettings, (absorption, scattering): ([f32; 3], [f32; 3])) -> ([f32; 3], [f32; 3]) {
+    const STAIN: [f32; 3] = [0.01, 0.01, 0.06];
+    const SILT: [f32; 3] = [1.2, 1.3, 0.9];
+    if ocean.tidewater.water_color != DEFAULT_WATER_COLOR { return (absorption, scattering); }
+    (std::array::from_fn(|i| absorption[i] + STAIN[i]), std::array::from_fn(|i| scattering[i] * SILT[i]))
 }
 
 /// The most that water with a map's clarity takes per metre from an eye inside it: swimmers keep some sight in
@@ -2037,8 +2048,8 @@ pub(super) struct TidewaterRenderer {
     fft_pending: f32,
     /// how far the last field's time is ahead of real time (its expected publish delay),
     fft_lead: f32,
-    /// and an update whose columns and mips are still due: (start time, dispatches).
-    fft_phase: Option<(f32, [spectrum::Dispatch; 6], usize)>,
+    /// and an update whose columns and mips are still due: its dispatches and `fft_frames` slot.
+    fft_phase: Option<([spectrum::Dispatch; 6], usize)>,
     fft_primed: bool,
     /// The `fft_frames` slot of the latest update.
     fft_parity: usize,
@@ -2195,13 +2206,13 @@ impl TidewaterRenderer {
     /// drift; the foam pattern is baked once.
     /// The FFT runs at r_tidewaterFftRate. Spread: an update begins every
     /// period with the init (when due) and the row transforms, and its columns
-    /// and mips, which write the sampled textures, follow half a period later
-    /// (`ocean_phases_due`), so each frame carries part of the work. The field
+    /// and mips, which write the sampled textures, are due half a period later
+    /// (`FrameScheduler`), so each frame carries part of the work. The field
     /// is computed for its expected publish time, and foam decays over the
     /// time between fields (its own frame dt).
     /// `clock`: the server's seconds, which a sailing map's waves follow.
     fn simulate(&mut self, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, dt: f32, controls: ResolvedTidewaterSettings,
-        tw: &TidewaterSettings, clock: f64) {
+        tw: &TidewaterSettings, clock: f64, scheduler: &mut FrameScheduler) {
         self.apply_controls(queue, controls);
         self.wind_foam = wind_foam(tw, self.wind_speed, self.wind_dir);
         let rate = tw.fft_rate;
@@ -2224,11 +2235,14 @@ impl TidewaterRenderer {
         // Each update is split over the frames of its period, for an even frame cost.
         let spread = period > 0.0;
         self.fft_pending += dt;
-        let finish = self.fft_phase.as_ref().is_some_and(|&(start, _, _)|
-            !spread || ocean_phases_due(self.time, start, period, 2) >= 2);
-        let finishing = if finish { self.fft_phase.take().map(|(_, d, parity)| (d, parity)) } else { None };
+        let parts = |done: u32, elapsed: f32| Work::evenly(2, done, f64::from(elapsed), f64::from(period), f64::from(dt));
+        let done = if self.fft_phase.is_some() { 1 } else { 2 };
+        let finish = scheduler.parts_now(System::OceanFft, parts(done, self.fft_pending)) > 0;
+        let finishing = if finish { self.fft_phase.take() } else { None };
         let begin = self.fft_phase.is_none() && (!self.fft_primed || self.fft_pending >= period);
         let started = if begin {
+            // The first part always runs with its begin; with period 0 both do.
+            scheduler.parts_now(System::OceanFft, parts(0, 0.0));
             let lead = if spread { 0.5 * period } else { 0.0 };
             let advance = (self.fft_pending + lead - self.fft_lead).max(0.0);
             self.fft_pending = 0.0;
@@ -2314,7 +2328,7 @@ impl TidewaterRenderer {
                 }
                 run(&mut pass, &ocean.dispatches[0]);
                 if spread {
-                    self.fft_phase = Some((self.time, ocean.dispatches, parity));
+                    self.fft_phase = Some((ocean.dispatches, parity));
                 } else {
                     for d in &ocean.dispatches[1..] { run(&mut pass, d); }
                 }
@@ -2359,6 +2373,9 @@ impl TidewaterRenderer {
             vehicle.map_or(&self.ninja_off, |v| v.2).as_entire_binding(), // zeroed: no foam
         ])
     }
+
+    /// A pool was in view when the sea was last prepared.
+    pub(super) fn in_view(&self) -> bool { self.slots.iter().flatten().any(|slot| slot.ready) }
 
     pub(super) fn triangles(&self, index: usize) -> Option<u64> {
         let slot = self.slots.get(index)?.as_ref().filter(|slot| slot.ready)?;
@@ -2568,7 +2585,9 @@ impl OceanGpu {
         match self.settings.backend {
             2 => self.request_ninja(jobs, device, queue, target),
             3 => self.request_lakes(jobs, device, queue, config),
-            4 if !self.tidewater_ready(config) && self.tidewater_failed != Some(config) => {
+            4 => {
+                if self.settings.lake_pools != 0 { self.request_lakes(jobs, device, queue, config); }
+                if self.tidewater_ready(config) || self.tidewater_failed == Some(config) { return; }
                 let key = crate::pipeline_jobs::PipelineJobKey::new(JOB_FAMILY, 0, crate::pipeline_jobs::hash_config(&config));
                 let device = device.clone();
                 jobs.request(key, "Tidewater ocean", move || Pipelines::build(&device, format, samples));
@@ -2664,13 +2683,13 @@ impl OceanGpu {
         }
     }
 
-    pub(super) fn simulate_tidewater(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, dt: f32) {
+    pub(super) fn simulate_tidewater(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, dt: f32, scheduler: &mut FrameScheduler) {
         if let Some(r) = self.tidewater.as_mut() {
             if let Some(lighting) = r.res.lighting.as_mut() { lighting.invalidate(queue); }
             let controls = self.settings.tidewater.resolved(&self.settings);
             r.effects.trim(self.settings.tidewater.ab);
             r.set_sailing_sea(device, self.sailing_sea.as_ref());
-            r.simulate(queue, encoder, dt, controls, &self.settings.tidewater, f64::from(self.elapsed));
+            r.simulate(queue, encoder, dt, controls, &self.settings.tidewater, f64::from(self.elapsed), scheduler);
         }
     }
 
@@ -3252,7 +3271,9 @@ impl OceanGpu {
         // caustic and light-map producers stop until the camera goes under (receivers take
         // identity: the hook block stays zeroed).
         let lighting_on = r.lighting_wanted && ab & AB_NO_LIGHTING == 0
-            && (self.settings.tidewater.frozen <= 0.0 || submerged);
+            && (self.settings.tidewater.frozen <= 0.0 || submerged)
+            // Its light reaches all that lies under the sea's plane, which a lake at the eye can too.
+            && !self.lake_over_eye;
         if let (true, Some(p), Some(lighting), Some((f, bounds, bounded))) = (lighting_on,
             r.pipelines.lighting.as_ref(), r.res.lighting.as_mut(), lighting_frames[index],
         ) {
@@ -3371,7 +3392,7 @@ impl OceanGpu {
     /// Tidewater's underwater composite will run after the water this frame
     /// (the same gate as `tidewater_underwater`): the frame needs its scene copy.
     pub fn tidewater_post_ready(&self) -> bool {
-        self.tidewater_medium_ready()
+        self.tidewater_medium_ready() && !self.lake_over_eye
             && self.settings.tidewater.ab & AB_NO_WATERLINE == 0
             && self.tidewater.as_ref().is_some_and(|r| {
                 r.post.as_ref().is_some_and(|post| {
@@ -3504,7 +3525,7 @@ impl OceanGpu {
         let shafts_strength = self.settings.tidewater.shafts_strength * (1.0 - self.settings.tidewater.ice_cover());
         let Some(r) = self.tidewater.as_mut() else { return false };
         r.effects.trim(ab);
-        let Some(post) = r.post.as_ref() else { return false };
+        let Some(post) = r.post.as_ref().filter(|_| !self.lake_over_eye) else { return false };
         if format != r.pipelines.format || !r.slots[post.slot].as_ref().is_some_and(|s| s.ready) { return false; }
         // Bit 8, or the lens is all air, or there is no waterline: haze alone (WP14).
         if ab & AB_NO_WATERLINE != 0 || r.pipelines.underwater.is_none() || !r.pipelines.effects.medium_available()
@@ -3629,13 +3650,4 @@ impl OceanGpu {
         }
         true
     }
-}
-
-/// Number of phases that should have been issued by `now`. The first phase
-/// starts immediately; the rest are paced across one simulation tick.
-/// Slower render FPS can require multiple passes in one frame to keep up.
-fn ocean_phases_due(now: f32, start: f32, period: f32, count: usize) -> usize {
-    if period <= 0.0 { return count; } // 0 UPS means unthrottled simulation
-    let fraction = ((now - start).max(0.0) / period).min(1.0);
-    (1 + (fraction * count as f32).floor() as usize).min(count)
 }

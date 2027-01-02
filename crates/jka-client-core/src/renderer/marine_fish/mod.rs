@@ -1,7 +1,7 @@
 //! Authored reef fish and marine wildlife, with persistent BSP water habitats.
 use glam::{Mat4, Quat, Vec3};
 use std::sync::{Arc, mpsc};
-use crate::ocean::{OCEAN_UNITS_PER_METER as U, OceanSurface, coast_bed::{BedProgress, Source}};
+use crate::ocean::{OCEAN_UNITS_PER_METER as U, coast_bed::{BedProgress, Source}, water_kind::WaterKind};
 use super::ninja_blood::submerged_ink::InkClouds;
 use population::{DRIFT, Habitat, HabitatKey, MAX_FISH, Population};
 
@@ -78,8 +78,10 @@ pub(super) struct Life<'a> {
     pub seed: Option<u32>,
     /// Presented server time in seconds.
     pub time: f64,
-    /// Significant wave height of the drawn water (m); 0 for flat water.
-    pub wave_height: f32,
+    /// Which waters are sea and which are fresh.
+    pub bodies: &'a crate::ocean::water_kind::WaterBodies,
+    /// Significant wave heights (m) of the sea and of fresh water as drawn; 0 for flat water.
+    pub wave_heights: [f32; 2],
     /// `r_picmip` of the loaded world; the packs outlive maps, so a change reads them again.
     pub picmip: u32,
     /// Players the fish flee from, and how many times further than usual they keep away.
@@ -112,7 +114,7 @@ impl Gpu {
 type Bed=Arc<Vec<f32>>;
 /// The one habitat being built on a worker, and what it is built for.
 struct Pending {
-    source:Arc<Source>, key:HabitatKey, swell:f32, seed:u32,
+    source:Arc<Source>, key:HabitatKey, swell:[f32;2], seed:u32,
     progress:Arc<BedProgress>, started:std::time::Instant,
     result:mpsc::Receiver<Result<(Bed,Vec<Population>),String>>,
 }
@@ -129,8 +131,8 @@ pub(super) struct MarineFish {
     populations:Vec<Population>, failed:Vec<usize>,
     gpu:Option<Gpu>, draws:Vec<(usize,u32,u32)>, casters:Vec<(usize,Instance)>, shadow_draws:Vec<(usize,u32,u32)>, upload:Vec<Instance>,
     wire_enabled:bool, packs:[Reef;3], picmip:u32, seed:u32, frame:u32,
-    /// Surf depth (m) the populations were seeded for.
-    swell:f32,
+    /// Surf depths (m) the populations were seeded for: sea, fresh water.
+    swell:[f32;2],
     sounds: acoustics::Sounds,
     ink: Option<Box<InkClouds>>,
     /// Water plane of the nearest caster, and its distance.
@@ -264,15 +266,15 @@ impl MarineFish {
         best.map(|b|b.1)
     }
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn prepare(&mut self, device:&wgpu::Device, queue:&wgpu::Queue, source:Option<&Arc<Source>>, surfaces:&[OceanSurface], eye:Vec3, vp:Mat4, height:u32, dt:f32, sun:crate::scene::DirectionalSun, format:wgpu::TextureFormat,samples:u32,wire:bool,density:f32,life:Life<'_>,assets:(&std::path::Path,Option<&std::path::Path>),receiver:&crate::renderer::lighting::shadow_resources::TidewaterReceiverBinding) {
+    pub(super) fn prepare(&mut self, device:&wgpu::Device, queue:&wgpu::Queue, water:Option<&crate::ocean::bathymetry::FishWater>, eye:Vec3, vp:Mat4, height:u32, dt:f32, sun:crate::scene::DirectionalSun, format:wgpu::TextureFormat,samples:u32,wire:bool,density:f32,life:Life<'_>,assets:(&std::path::Path,Option<&std::path::Path>),receiver:&crate::renderer::lighting::shadow_resources::TidewaterReceiverBinding) {
         self.draws.clear();self.shadow_draws.clear();self.casters.clear();self.caster_plane=None;self.wire_enabled=wire;
-        let Some(source)=source else{self.clear();return};
+        let Some(crate::ocean::bathymetry::FishWater{source,surfaces})=water else{self.clear();return};
         if life.seed.is_some_and(|seed|seed!=self.seed) {self.reseed();self.seed=life.seed.unwrap_or(0);}
         let same=self.source.as_ref().is_some_and(|s|Arc::ptr_eq(s,source));
         if !same {self.clear();self.source=Some(Arc::clone(source));}
         self.active=true;
         // Where fish may spawn depends on the sea state: seed again when it changes. Quarter-metre steps.
-        let swell=(crate::ocean::reef::Settings::surf_depth(life.wave_height)*4.0).ceil()/4.0;
+        let swell=life.wave_heights.map(|height|(crate::ocean::reef::Settings::surf_depth(height)*4.0).ceil()/4.0);
         if swell!=self.swell {self.swell=swell;self.populations.clear();self.failed.clear();self.taken.clear();}
         if life.picmip!=self.picmip {self.picmip=life.picmip;self.packs=Default::default();}
         // Stagger uploads to bound staging memory. Existing schools become
@@ -326,12 +328,12 @@ impl MarineFish {
             }).min_by(|a,b|a.2.total_cmp(&b.2));
             if let Some((slot,s,_))=nearest {
                 if let Some(key)=HabitatKey::new(slot,s) {
-                    let src=Arc::clone(source);let (tx,rx)=mpsc::channel();let seed=self.seed;let swell=self.swell;
+                    let src=Arc::clone(source);let (tx,rx)=mpsc::channel();let seed=self.seed;let swell=self.swell;let kind=life.bodies.of(s);
                     let known=self.beds.iter().find(|b|b.0==key).map(|b|Arc::clone(&b.1));
                     let progress=Arc::new(BedProgress::default());let report=Arc::clone(&progress);
                     match std::thread::Builder::new().name("marine-fish-habitat".into()).spawn(move||{
                         let bed=match known {Some(bed)=>Ok(bed),None=>src.marine_fish_bed(slot,key.plane,key.origin,key.size,key.cell,&report).map(Arc::new)};
-                        let _=tx.send(bed.map(|bed|{let tiles=Population::tiles(Habitat{key,bed:Arc::clone(&bed),swell},seed);(bed,tiles)}));
+                        let _=tx.send(bed.map(|bed|{let tiles=Population::tiles(Habitat{key,bed:Arc::clone(&bed),swell:swell[usize::from(kind==WaterKind::Fresh)],kind},seed);(bed,tiles)}));
                     }) {
                         Ok(_)=>self.pending=Some(Pending{source:Arc::clone(source),key,swell,seed,progress,started:std::time::Instant::now(),result:rx}),
                         Err(e)=>{self.failed.push(slot);eprintln!("Marine fish habitat worker: {e}");}

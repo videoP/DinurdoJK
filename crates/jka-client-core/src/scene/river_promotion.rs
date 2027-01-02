@@ -549,6 +549,18 @@ pub(super) fn detect(
     Ok(bodies)
 }
 
+/// The world's surfaces that are a river's, by conservative detection.
+pub(super) fn surfaces(
+    bsp: &Bsp, mesh: &Mesh, inline: &Mesh, inline_models: &[u32], library: &BTreeMap<String, Shader>,
+) -> BTreeSet<usize> {
+    detect(bsp, mesh, inline, inline_models, library, CONSERVATIVE).unwrap_or_default().into_iter()
+        .filter(|body| body.candidate)
+        .flat_map(|body| body.faces)
+        .filter(|face| face.model == 0)
+        .map(|face| face.surface)
+        .collect()
+}
+
 pub(super) fn report(bsp: &Bsp, bodies: &[Body]) {
     for (i, b) in bodies.iter().enumerate() {
         let ids: Vec<_> = b

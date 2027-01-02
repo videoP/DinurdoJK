@@ -201,6 +201,9 @@ pub struct Simulation {
     base_boxes: u32,
     /// Moving bodies and the state views they test, once something touched the water.
     bodies: Option<(crate::river_tiles::BodyCollisions, [wgpu::TextureView; 2])>,
+    water_info: wgpu::Buffer,
+    /// Moving brush models, once one moved in the water (promoted rivers).
+    movers: Option<crate::river_movers::Stamp>,
     #[cfg(any(test, feature = "test-support"))]
     trace: Option<(wgpu::Device, Vec<(Kernel, wgpu::Texture)>)>,
     bytes: u64,
@@ -772,6 +775,8 @@ impl Simulation {
             boxes,
             base_boxes,
             bodies: None,
+            water_info,
+            movers: None,
             #[cfg(any(test, feature = "test-support"))]
             trace: None,
             bytes: count * 100 + 128 + box_bytes,
@@ -882,6 +887,7 @@ impl Simulation {
         if frame.parameters().dx != self.parameters.dx {
             return Err("river frame cell size differs from the captured simulation grid");
         }
+        self.parameters.dt = frame.parameters().dt;
         let stage = self.stage_template.with_parameters(frame.parameters());
         let mut boundary = self.boundary_template;
         boundary.times[0] = frame.engine_delta();
@@ -900,6 +906,7 @@ impl Simulation {
             let water = views.each_ref().map(wgpu::BindingResource::TextureView);
             bodies.encode(device, encoder, 0, self.current, None, &self.geometry, water);
         }
+        if let Some(movers) = &mut self.movers { movers.encode(device, encoder, self.current); }
         self.encode_kernel(encoder, Kernel::SourceAndSink);
         if let Some(discharge)=self.discharge.as_ref().filter(|_| self.discharge_active) {
             discharge.encode(device,encoder,self.current,frame.hydraulic_duration());
@@ -947,13 +954,24 @@ impl Simulation {
             self.bodies = Some((crate::river_tiles::BodyCollisions::new(device, self.parameters.dx, true), views));
         }
         let (collisions, _) = self.bodies.as_mut().expect("created above");
-        collisions.set(queue, bodies, velocity_scale, self.parameters.dx, [0; 4], self.dimensions);
+        collisions.set(queue, bodies, velocity_scale, self.parameters.dt, self.parameters.dx, [0; 4], self.dimensions);
+    }
+
+    /// Brush models that move in a promoted domain from the next solver frame on, until the next call.
+    /// `origin`: the grid's corner and zero height in map units.
+    pub(crate) fn set_movers(&mut self, device: &wgpu::Device, movers: &[crate::river_promotion::Mover], stirs: &[crate::river_movers::Stir], origin: [f32; 3]) {
+        if self.movers.is_none() && stirs.is_empty() { return; }
+        self.movers.get_or_insert_with(|| crate::river_movers::Stamp::new(
+            device, movers, self.dimensions, self.parameters.dx, &self.geometry, &self.water_info, &self.state,
+        )).set(stirs, origin);
     }
 
     /// Strength of a promoted domain's sources and drains, from the next solver frame.
-    /// Uses the sink dissipation slot, which only the native sink boxes read.
-    pub fn set_promoted_flow(&mut self, flow: f32) {
+    /// `inflow` scales the rate of the sources alone. Uses the sink dissipation and
+    /// rise limit slots, which only the native source and sink boxes read.
+    pub fn set_promoted_flow(&mut self, flow: f32, inflow: f32) {
         self.boundary_template.times[1] = flow;
+        self.boundary_template.origin[3] = inflow;
     }
 
     /// Existing inlet-box storage stays bound in either mode; the native loop

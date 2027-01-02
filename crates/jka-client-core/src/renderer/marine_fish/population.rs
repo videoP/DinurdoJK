@@ -3,7 +3,7 @@
 use glam::Vec3;
 use std::sync::Arc;
 use super::{SPECIES, Species, TAU};
-use crate::ocean::{OCEAN_UNITS_PER_METER as U, OceanSurface};
+use crate::ocean::{OCEAN_UNITS_PER_METER as U, OceanSurface, water_kind::WaterKind};
 
 const MAX_SIDE: usize = 1025;
 pub(super) const MAX_FISH: usize = 384; // Per density tier, per tile.
@@ -58,7 +58,12 @@ fn deep_water_chance(name: &str) -> f32 {
 }
 /// `swell`: the sea state's surf depth (m), 0 for flat water. Fish need that much more water under them and
 /// swim at least that far below the still surface, so a wave trough does not leave them in the air.
-pub(super) struct Habitat { pub key: HabitatKey, pub bed: Arc<Vec<f32>>, pub swell: f32 }
+pub(super) struct Habitat { pub key: HabitatKey, pub bed: Arc<Vec<f32>>, pub swell: f32, pub kind: WaterKind }
+/// The one fish of fresh water, until there are models of freshwater fish: a puffer whose young live in estuaries.
+const FRESH_FISH: &str = "WhiteSpottedPufferfish";
+/// Ponds are shallower than reefs: the water (m) it needs there, and how many a full tile holds.
+const FRESH_MIN_DEPTH: f32 = 0.6;
+const FRESH_BUDGET: f32 = 8.0;
 impl Habitat {
     /// Metres from `p` down to the lowest bed corner around it.
     pub fn bed_below(&self, p: Vec3) -> f32 {
@@ -82,7 +87,8 @@ impl Habitat {
             if !h.is_finite() || h >= 0.0 { return None; }
             floor=floor.max(h);
         }}
-        if -floor/U < sp.min_depth+self.swell { return None; }
+        let least=if self.kind==WaterKind::Fresh {FRESH_MIN_DEPTH} else {sp.min_depth};
+        if -floor/U < least+self.swell { return None; }
         let (lo,hi)=self.limits(floor,sp,length,deep_water_chance(sp.name) > 0.0);
         (lo<hi).then_some((lo,hi))
     }
@@ -236,7 +242,9 @@ impl Population {
         let area=self.water_area();
         if area<=0.0 { return; }
         let share=(area/FULL_WATER).min(1.0);
-        let budget=((35.0*share).ceil() as usize).max(1);
+        let fresh=self.habitat.kind==WaterKind::Fresh;
+        let most=if fresh {FRESH_BUDGET} else {35.0};
+        let budget=((most*share).ceil() as usize).max(1);
         let mut large=if share>=1.0 { usize::MAX } else { (share*6.0).ceil() as usize };
         let h=Arc::clone(&self.habitat);
         // The surface's slot is not used: it can depend on local water settings.
@@ -248,11 +256,13 @@ impl Population {
         for tier in 0..DENSITY_TIERS {
             let (tier_start,tier_groups)=(self.fish.len(),self.groups.len());
             let mut giants=0;
-            let mut order:Vec<usize>=(0..SPECIES.len()).collect();
+            let mut order:Vec<usize>=if fresh {SPECIES.iter().position(|sp|sp.name==FRESH_FISH).into_iter().cycle().take(budget).collect()}
+                else {(0..SPECIES.len()).collect()};
             for i in (1..order.len()).rev(){let j=(rng.next()*(i+1) as f32) as usize;order.swap(i,j);}
             for spid in order {
                 if self.groups.len()-tier_groups>=budget {break;}
-                let sp=SPECIES[spid];let longest=sp.length[1];
+                let mut sp=SPECIES[spid];let longest=sp.length[1];
+                if fresh {sp.band=[FRESH_MIN_DEPTH,f32::INFINITY];}
                 if longest>=LARGE && large==0 {continue;}
                 if sp.mode=="giant" && (giants>0 || rng.next()>0.08) {continue;}
                 let count=match sp.mode {"bait"=>64,"fry"=>32,"school"=>24,"shoal"=>10,"mill"|"hover"=>16,"forage"=>8,"pair"=>2,"patrol"=>6,_=>1};
@@ -471,7 +481,7 @@ mod tests {
             let (x,z)=(i%n,i/n);
             if (2..n-2).contains(&x)&&(2..n-2).contains(&z) {-depth*U} else {f32::NAN}
         }).collect();
-        Population::tiles(Habitat{key:HabitatKey{slot:0,origin:[0.0;2],size:[n,n],cell:U,plane:0.0},bed:Arc::new(bed),swell:0.0},server)
+        Population::tiles(Habitat{key:HabitatKey{slot:0,origin:[0.0;2],size:[n,n],cell:U,plane:0.0},bed:Arc::new(bed),swell:0.0,kind:WaterKind::Salt},server)
     }
     fn total(tiles: &[Population], density: f32) -> usize { tiles.iter().map(|p|p.enabled_count(density)).sum() }
 

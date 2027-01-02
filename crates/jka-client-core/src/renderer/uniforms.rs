@@ -518,7 +518,7 @@ pub(in crate::renderer) struct LightingSettings {
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub(in crate::renderer) struct PbrSettings {
-    pub(in crate::renderer) values: [u32; 4], // PBR enabled, microshadow strength * 1000, height scale * 1000, baked color flags
+    pub(in crate::renderer) values: [u32; 4], // PBR enabled, microshadow strength * 1000, parallax strength * 1000, baked color flags
     // x deluxe enabled, y deluxe specular, z detail distance fade enabled,
     // w detail fade distance in JKA map units.
     pub(in crate::renderer) deluxe: [f32; 4],

@@ -38,9 +38,14 @@ impl Renderer {
         let snow_deform_center = self.surface_deformation.field_center();
         let ninja_snow = self.surface_deformation.mode().ninja_profile() == Some(jka_ninja::SnowProfile::Minimal);
         let mask = self.wireframe_mask;
-        if mask & (ui::wireframe::MAP | ui::wireframe::ENTITIES) != 0 {
+        if mask & (ui::wireframe::MAP | ui::wireframe::ENTITIES | ui::wireframe::RELIEF) != 0 {
             if self.wireframe_pipeline.iter().all(Option::is_some) {
                 let mut bound_cull = None;
+                // Mesh relief alone: only the displaced triangles of a draw, once
+                // for all the shader stages that share them.
+                let relief = world.hmm.as_ref()
+                    .filter(|_| mask & ui::wireframe::RELIEF != 0 && mask & ui::wireframe::MAP == 0);
+                let mut relief_copies = relief.map(|hmm| hmm.drawn_copies()).unwrap_or_default();
                 if capture_api_calls { info.perf_encode_calls.set_bind_group = info.perf_encode_calls.set_bind_group.saturating_add(1); }
                 pass.set_bind_group(0, &self.camera_bind_group, &[]);
                 for &batch_index in active.indices {
@@ -49,6 +54,7 @@ impl Renderer {
                         mask & ui::wireframe::ENTITIES != 0
                     } else {
                         mask & ui::wireframe::MAP != 0
+                            || batch.hmm_redirected && relief_copies.contains_key(&batch.indexed_range.start)
                     };
                     if category_enabled
                         && (!batch.is_inline_entity || (self.draw_inline_models
@@ -78,6 +84,14 @@ impl Renderer {
                         {
                             continue;
                         }
+                        if let Some(hmm) = relief.filter(|_| !batch.is_inline_entity) {
+                            let Some(copy) = relief_copies.remove(&batch.indexed_range.start) else { continue };
+                            for run in hmm.relief_runs(copy) {
+                                if capture_api_calls { info.perf_encode_calls.world_helper_draw_indexed = info.perf_encode_calls.world_helper_draw_indexed.saturating_add(1); }
+                                pass.draw_indexed(run, 0, 0..1);
+                            }
+                            continue;
+                        }
                         if face_cull_cpu && run_cull.water.is_some() && face_plane_selection(batch, run_cull) == FacePlaneSelection::Partial {
                             let (draws, _) = draw_partial_face_batch(pass, batch, run_cull);
                             if capture_api_calls { info.perf_encode_calls.world_helper_draw_indexed = info.perf_encode_calls.world_helper_draw_indexed.saturating_add(draws); }
@@ -91,6 +105,16 @@ impl Renderer {
         }
 
         let variant_key = world.active_pipeline_variant;
+        if let Some((snow, pipeline)) = self.deep_snow.as_ref().filter(|_| mask & ui::wireframe::SNOW != 0)
+            .zip(self.world_wireframe_pipelines.get(&variant_key))
+        {
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, &self.camera_bind_group, &[]);
+            pass.set_bind_group(2, lighting, &[]);
+            pass.set_bind_group(3, shadow_receiver, &[]);
+            pass.set_bind_group(4, &self.planar_reflection.bind_group, &[]);
+            snow.draw_grid(pass, world, view_proj, |_, _| true);
+        }
         {
             if let Some(pipeline) = self.world_wireframe_pipelines.get(&variant_key)
                 .filter(|_| mask & ui::wireframe::DEFORMATION != 0 && world.snow_shell.ready())

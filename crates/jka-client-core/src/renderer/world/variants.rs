@@ -72,6 +72,10 @@ pub(in crate::renderer) struct WorldShaderVariantKey {
     pub(in crate::renderer) seabed: bool,
     /// A map with raised snow: its tracks (bindings 45..=49 of group 3, deep_snow.slang).
     pub(in crate::renderer) deep_snow: bool,
+    /// `r_deepSnowMaterial`: it wears MI_Snow_Composite, made ahead, not the map's texture.
+    pub(in crate::renderer) deep_snow_material: bool,
+    /// So does the ground while it snows (`r_snowGround 2`).
+    pub(in crate::renderer) ground_crust: bool,
     /// An r_planarDebug view is selected.
     pub(in crate::renderer) planar_debug: bool,
     /// Directional baked lighting (deluxemap / lightgrid) on PBR surfaces; implies `pbr`.
@@ -279,7 +283,7 @@ impl MaterialFragmentKey {
             }
         }
         if variant.deep_snow {
-            keep_w |= crate::material_flags::MATERIAL_FLAG_DEEP_SNOW;
+            keep_w |= crate::material_flags::MATERIAL_FLAG_DEEP_SNOW | crate::material_flags::MATERIAL_FLAG_WEATHER_GROUND_OVERLAY;
         }
         if variant.seabed {
             // seabed_receiver_active and seabed_overlay_cover.
@@ -598,11 +602,18 @@ impl WorldShaderVariantKey {
         if self.ray_traced_shadows {
             constants.push(("ENABLE_RAY_TRACED_SHADOWS", 1.0));
         }
-        if self.snow_ground {
+        // Deep snow in the Fluid Ninja surface is that material in any weather.
+        if self.snow_ground || self.deep_snow_material && self.surface_deformation {
             constants.push(("WEATHER_GROUND_LEVEL", if self.sand_ground { 2.0 } else { 1.0 }));
         }
+        if self.snow_crust() { constants.push(("ENABLE_SNOW_CRUST", 1.0)); }
+        if self.deep_snow && self.deep_snow_material { constants.push(("ENABLE_SNOW_BAKED", 1.0)); }
         constants
     }
+
+    /// Its snow is wobble-fx's. Deep snow has its own choice; what the weather adds to other ground goes by the weather's
+    /// where that one says the map's picture.
+    fn snow_crust(self) -> bool { self.ground_crust && self.surface_deformation && !(self.deep_snow && self.deep_snow_material) }
 
     pub(in crate::renderer) fn short_label(self) -> String {
         let mut enabled = Vec::new();
@@ -654,6 +665,7 @@ impl WorldShaderVariantKey {
         if self.live_gi { enabled.push("live-gi"); }
         if self.seabed { enabled.push("seabed"); }
         if self.deep_snow { enabled.push("deep_snow"); }
+        if self.snow_crust() { enabled.push("snow-crust"); }
         if self.cached_world_gi { enabled.push("cached-world-gi"); }
         if self.local_shadows {
             enabled.push("local-shadow");
@@ -705,6 +717,7 @@ impl WorldShaderVariantKey {
         match self.material_map_debug {
             1 => enabled.push("normal-map-debug"),
             2 => enabled.push("height-map-debug"),
+            3 => enabled.push("surface-normal-debug"),
             _ => {}
         }
         if self.material_specialization {

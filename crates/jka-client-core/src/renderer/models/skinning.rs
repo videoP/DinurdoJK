@@ -517,6 +517,7 @@ impl DynamicModelRenderer {
                     skin, classic_light, bone_base, base_vertex, false, None,
                     self.entity_water.get(&surface.entity_num), self.deform_seconds,
                 );
+                uniform.params[3] |= super::prepare::volume_lit_bit(surface, self.entity_ambient_lighting);
                 gpu_draw_data.push(uniform);
                 mesh_draw_indices
                     .entry(Arc::clone(&mesh_key))

@@ -1031,11 +1031,11 @@ commands! {
         self.spawn_fluid(command, crate::river_runtime::FluidKind::Water)
     }
 
-    cmd_spawnslime ["spawnslime", ] ("spawnslime [height above ground] [patch radius] [source width] [cells] [simulation speed] [CFS|level|discharge:<CFS>]", "Developer test: pour slime in at the crosshair. The shared river solver with the slime resistance preset (Video > Fluids), drawn with the Fluid Ninja slime material (Video > Surface); without Fluid Ninja it draws as the water preview. Same source arguments as spawnriver.", CommandScope::Always) |self, command| {
+    cmd_spawnslime ["spawnslime", ] ("spawnslime [height above ground] [patch radius] [source width] [cells] [simulation speed] [CFS|level|discharge:<CFS>]", "Developer test: pour slime in at the crosshair. The shared river solver with the slime resistance preset (Fluid editor page), drawn with the Fluid Ninja slime material (Lava & slime page); without Fluid Ninja it draws as the water preview. Same source arguments as spawnriver.", CommandScope::Always) |self, command| {
         self.spawn_fluid(command, crate::river_runtime::FluidKind::Slime)
     }
 
-    cmd_spawnlava ["spawnlava", ] ("spawnlava [height above ground] [patch radius] [source width] [cells] [simulation speed] [CFS|level|discharge:<CFS>]", "Developer test: pour lava in at the crosshair. The shared river solver with the lava resistance preset (Video > Fluids), drawn with the Fluid Ninja lava material (Video > Lava); without Fluid Ninja it draws as the water preview. Same source arguments as spawnriver.", CommandScope::Always) |self, command| {
+    cmd_spawnlava ["spawnlava", ] ("spawnlava [height above ground] [patch radius] [source width] [cells] [simulation speed] [CFS|level|discharge:<CFS>]", "Developer test: pour lava in at the crosshair. The shared river solver with the lava resistance preset (Fluid editor page), drawn with the Fluid Ninja lava material (Lava & slime page); without Fluid Ninja it draws as the water preview. Same source arguments as spawnriver.", CommandScope::Always) |self, command| {
         self.spawn_fluid(command, crate::river_runtime::FluidKind::Lava)
     }
 

@@ -180,7 +180,7 @@ impl ScreenShader {
     fn parts(self) -> (&'static str, &'static [&'static [u32]]) {
         use ScreenShader::*;
         match self {
-            DeepSnow => (slang!("passes/deep_snow"), &[&[0, 1, 2, 3, 4, 5, 6]]),
+            DeepSnow => (slang!("passes/deep_snow"), &[&[0, 1, 2, 3, 4, 5, 6, 7, 8]]),
             SnowflowSim => (slang!("passes/snowflow_sim_generated"), &[&[0, 1, 2, 3]]),
             CubemapBrdf => (slang!("passes/cubemap_filter_generated"), &[]),
             CubemapFilter => (slang!("passes/cubemap_filter_generated"), &[&[0, 1, 2]]),

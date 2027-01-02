@@ -16,6 +16,11 @@ struct Params {
     curve: [f32; 4],
 }
 
+/// `Params::curve.y`.
+pub(in crate::renderer) const CURVE_TABLE: f32 = 0.0;
+pub(in crate::renderer) const CURVE_EXP2: f32 = 1.0;
+pub(in crate::renderer) const CURVE_ADDED: f32 = 2.0;
+
 /// Color attachment format as blended (UNORM alias of an sRGB target), its samples,
 /// and those of the depth read: 1 for the water's opaque copy under MSAA.
 type Key = (wgpu::TextureFormat, u32, u32);
@@ -57,13 +62,14 @@ impl SceneDepthFog {
     pub fn failed(&self) -> bool { self.failed }
 
     /// Polls or queues the pipeline and writes this frame's parameters.
-    /// `fog` is `FogSystem::legacy_global_fog_params`; `water` also readies the
+    /// `fog` is (display-space color, depthForOpaque, strength scale, `CURVE_*`);
+    /// `water` also readies the
     /// pipeline for the water's opaque copy, before that is first on screen.
     #[allow(clippy::too_many_arguments)]
     pub fn prepare(
         &mut self, device: &wgpu::Device, queue: &wgpu::Queue, jobs: &mut PipelineJobManager,
         target: wgpu::TextureFormat, samples: u32, depth: &wgpu::TextureView, water: bool,
-        view_proj: Mat4, (color, depth_for_opaque, scale, exp2): ([f32; 3], f32, f32, bool),
+        view_proj: Mat4, (color, depth_for_opaque, scale, curve): ([f32; 3], f32, f32, f32),
     ) {
         let format = attachment_format(target);
         self.current = usize::from(depth.texture().sample_count() != samples);
@@ -117,7 +123,7 @@ impl SceneDepthFog {
         let params = Params {
             inverse_w_row: view_proj.inverse().row(3).to_array(),
             color_depth: [color[0], color[1], color[2], depth_for_opaque.max(0.001)],
-            curve: [scale, f32::from(u8::from(exp2)), 2.0 / size.width.max(1) as f32, 2.0 / size.height.max(1) as f32],
+            curve: [scale, curve, 2.0 / size.width.max(1) as f32, 2.0 / size.height.max(1) as f32],
         };
         queue.write_buffer(uniform, 0, bytemuck::bytes_of(&params));
     }

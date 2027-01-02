@@ -44,9 +44,10 @@ const FACE_SLIDERS: [(SliderId, &str, &str, f32); 8] = [
     (SliderId::Face(7), "r_faceCheekbones", "Cheekbones", 0.5),
 ];
 
-const BODY_SLIDERS: [(SliderId, &str, &str, f32); 17] = [
+const BODY_SLIDERS: [(SliderId, &str, &str, f32); 19] = [
     (SliderId::Age, "r_bodyAge", "Age", 0.5),
     (SliderId::Height, "r_bodyHeight", "Height", 0.5),
+    (SliderId::Head, "r_bodyHead", "Head size", 0.5),
     (SliderId::Shoulders, "r_bodyShoulders", "Shoulder width", 0.5),
     (SliderId::Torso, "r_bodyTorso", "Ribcage width", 0.5),
     (SliderId::Arms, "r_bodyArms", "Arm thickness", 0.5),
@@ -60,6 +61,7 @@ const BODY_SLIDERS: [(SliderId, &str, &str, f32); 17] = [
     (SliderId::Hips, "r_bodyHips", "Hips", 0.5),
     (SliderId::Thighs, "r_bodyThighs", "Thighs", 0.5),
     (SliderId::Glute, "r_jiggleGluteSize", "Glute size", 0.0),
+    (SliderId::GluteCrease, "r_jiggleGluteCrease", "Glute crease", 0.4),
     (SliderId::Breast, "r_jiggleBreastSize", "Breast size", 0.0),
     (SliderId::BreastShape, "r_jiggleBreastShape", "Breast shape", 0.5),
 ];
@@ -93,7 +95,8 @@ enum BodyRow {
 /// Whether a slider is offered for this body.
 fn body_slider_shown(id: SliderId, young: bool) -> bool {
     match id {
-        SliderId::Breast | SliderId::BreastShape | SliderId::Glute | SliderId::Belly => !young,
+        SliderId::Breast | SliderId::BreastShape | SliderId::Glute | SliderId::GluteCrease | SliderId::Belly
+        | SliderId::Head => !young,
         _ => true,
     }
 }
@@ -115,7 +118,7 @@ impl App {
             BodyArea::Stomach => &[SliderId::Belly, SliderId::Fat],
             BodyArea::Side => &[SliderId::Waist, SliderId::Fat],
             BodyArea::Hips => &[SliderId::Hips, SliderId::Waist],
-            BodyArea::Seat => &[SliderId::Glute, SliderId::Hips],
+            BodyArea::Seat => &[SliderId::Glute, SliderId::GluteCrease, SliderId::Hips],
             BodyArea::Thigh => &[SliderId::Thighs],
             BodyArea::LowerLeg => &[SliderId::Calves, SliderId::Height],
         };
@@ -135,7 +138,7 @@ impl App {
         };
         // Tinting the face would obscure the features being edited.
         if matches!(id, SliderId::Face(_)) { return Vec::new(); }
-        if id == SliderId::Age { return vec![Head]; }
+        if matches!(id, SliderId::Age | SliderId::Head) { return vec![Head]; }
         if let SliderId::JiggleStrength(part) | SliderId::JiggleFirmness(part) = id {
             return vec![match part {
                 JigglePart::Breast => Chest,
@@ -678,7 +681,7 @@ impl App {
             }
             match id {
                 SliderId::Belly => jiggle(&mut rows, JigglePart::Stomach),
-                SliderId::Glute => jiggle(&mut rows, JigglePart::Glute),
+                SliderId::GluteCrease => jiggle(&mut rows, JigglePart::Glute),
                 SliderId::BreastShape => jiggle(&mut rows, JigglePart::Breast),
                 _ => {}
             }
@@ -834,7 +837,7 @@ impl App {
         let video = &self.video;
         let shape_step = crate::profile_wire::SHAPE_STEP;
         let (min, max, step, default, value) = match id {
-            SliderId::Face(index) => (0.0, 1.0, shape_step, 0.5, video.face_shape[index]),
+            SliderId::Face(index) => (0.0, 1.0, crate::profile_wire::face_step(index), 0.5, video.face_shape[index]),
             SliderId::Fat => (0.0, 1.0, shape_step, 0.5, video.body_weight),
             SliderId::Muscle => (0.0, 1.0, shape_step, 0.5, video.body_muscle),
             SliderId::Belly => (0.0, 1.0, shape_step, 0.0, video.body_belly),
@@ -847,11 +850,13 @@ impl App {
             SliderId::Hands => (0.0, 1.0, shape_step, 0.5, video.body_hands),
             SliderId::Calves => (0.0, 1.0, shape_step, 0.5, video.body_calves),
             SliderId::Feet => (0.0, 1.0, shape_step, 0.5, video.body_feet),
+            SliderId::Head => (0.0, 1.0, shape_step, 0.5, video.body_head),
             SliderId::BreastShape => (0.0, 1.0, crate::profile_wire::BREAST_SHAPE_STEP, 0.5, video.jiggle_breast_shape),
             SliderId::Height => (0.0, 1.0, shape_step, 0.5, video.body_height),
             SliderId::Age => (0.0, 1.0, crate::profile_wire::AGE_STEP, 0.5, video.body_age),
             SliderId::Breast => (-2.0, 3.0, crate::profile_wire::SIZE_STEP, 0.0, video.jiggle_breast_size),
             SliderId::Glute => (-2.0, 4.0, crate::profile_wire::SIZE_STEP, 0.0, video.jiggle_glute_size),
+            SliderId::GluteCrease => (0.0, 1.0, 0.05, 0.4, video.jiggle_glute_crease),
             SliderId::JiggleStrength(part) => (0.0, 2.0, 0.05, 1.0, match part {
                 JigglePart::Breast => video.jiggle_breast_amount,
                 JigglePart::Glute => video.jiggle_glute_amount,

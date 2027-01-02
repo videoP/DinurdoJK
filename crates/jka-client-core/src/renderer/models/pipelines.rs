@@ -110,6 +110,7 @@ impl DynamicModelRenderer {
             if self.skin_glow_pipelines[index].is_some() { self.request_model_glow_pipeline_variant(jobs, device, mode, true); }
             if self.fx_sprite_pipeline_ready(mode) { self.request_fx_sprite_pipeline(jobs, device, mode); }
         }
+        self.request_skin_gore_pipeline(jobs, device);
         self.prewarm_legacy_blend(jobs, device);
         (self.fx_sprite_surface_format, self.fx_sprite_samples) = current;
     }
@@ -121,7 +122,7 @@ impl DynamicModelRenderer {
     pub(in crate::renderer) fn respecialize_pipelines(&mut self) {
         self.wireframe_pipeline = None;
         self.skin_wireframe_pipeline = None;
-        if let Some(gore) = self.skin_gore_gpu.as_mut() { gore.pipeline = None; }
+        // `prepare_skin_gore` replaces the wound pipeline once the new one is built.
         self.speed_smear.drop_pipeline();
         // Mirror and portal views request theirs again on their next draw.
         self.planar_model_format = None;
@@ -321,15 +322,56 @@ impl DynamicModelRenderer {
         }
     }
 
+    fn skin_gore_config(&self) -> u64 {
+        pipeline_hash(&(self.fx_sprite_surface_format, self.fx_sprite_samples,
+            self.legacy_fog_compiled, self.model_wet_compiled, self.tidewater_receiver.generation().is_some()))
+    }
+
+    fn request_skin_gore_pipeline(&self, jobs: &mut PipelineJobManager, device: &wgpu::Device) {
+        let Some(gpu) = self.skin_gore_gpu.as_ref() else { return };
+        let key = PipelineJobKey::new("skin-gore", 0, self.skin_gore_config());
+        if jobs.is_compiling(key) { return; }
+        let (device, layout, shader) = (device.clone(), gpu.pipeline_layout.clone(), self.skin_shader.clone());
+        let (format, samples) = (self.fx_sprite_surface_format, self.fx_sprite_samples);
+        let (fog, wet) = (self.legacy_fog_compiled, self.model_wet_compiled);
+        jobs.request(key, "saber wound overlay", move ||
+            create_ghoul2_skin_gore_pipeline(&device, &layout, &shader, format, samples, fog, wet));
+    }
+
+    /// Uploads the wound textures once and builds the overlay pipeline on a job thread.
+    /// The installed pipeline keeps drawing while its replacement compiles.
+    pub(in crate::renderer) fn prepare_skin_gore(&mut self, jobs: &mut PipelineJobManager, device: &wgpu::Device, queue: &wgpu::Queue) {
+        if self.skin_gore_gpu.is_none() {
+            self.skin_gore_gpu = super::skin_gore::SkinGoreGpu::new(device, queue,
+                &self.camera_layout, &self.texture_layout, &self.skin_layout, &self.lighting_layout);
+        }
+        let config = self.skin_gore_config();
+        let Some(gpu) = self.skin_gore_gpu.as_mut() else { return };
+        if gpu.pipeline.is_some() && gpu.pipeline_config == config { return; }
+        if let Some(pipeline) = jobs.take_ready::<wgpu::RenderPipeline>(PipelineJobKey::new("skin-gore", 0, config)) {
+            gpu.pipeline = Some(pipeline);
+            gpu.pipeline_config = config;
+        } else {
+            self.request_skin_gore_pipeline(jobs, device);
+        }
+    }
+
     /// Poll only the variants selected by the gameplay media plan. Install
     /// finished jobs into the same slots used by ordinary gameplay draws.
     pub(in crate::renderer) fn poll_gameplay_media_pipelines(
-        &mut self, jobs: &mut PipelineJobManager, device: &wgpu::Device,
+        &mut self, jobs: &mut PipelineJobManager, device: &wgpu::Device, queue: &wgpu::Queue,
         modes: &[DynamicModelAlphaMode], models: &[DynamicModelAlphaMode], skins: &[DynamicModelAlphaMode],
     ) -> (u32, u32, u32) {
         let mut ready = 0;
         let mut failed = 0;
         let mut total = 0;
+        if super::skin_gore::wanted() {
+            total += 1;
+            self.prepare_skin_gore(jobs, device, queue);
+            let config = self.skin_gore_config();
+            if self.skin_gore_gpu.as_ref().is_some_and(|gpu| gpu.pipeline.is_some() && gpu.pipeline_config == config) { ready += 1; }
+            else if jobs.is_failed(PipelineJobKey::new("skin-gore", 0, config)) { failed += 1; }
+        }
         let model_config = pipeline_hash(&(self.fx_sprite_surface_format,
             self.fx_sprite_samples, self.legacy_fog_compiled, self.model_wet_compiled, self.tidewater_receiver.generation().is_some()));
         let fx_config = pipeline_hash(&(self.fx_sprite_surface_format,
@@ -1367,6 +1409,8 @@ pub(in crate::renderer) fn project_blob_shadow_mark(
     tint: [f32; 4],
     shade: f32,
     legacy_blob: bool,
+    // Deep snow darkens itself (`write_snow_blobs`).
+    snow: Option<&crate::renderer::deep_snow::DeepSnow>,
     vertices: &mut Vec<DynamicModelVertex>,
     indices: &mut Vec<u32>,
 ) {
@@ -1399,6 +1443,10 @@ pub(in crate::renderer) fn project_blob_shadow_mark(
     );
     let inverse_diameter = 0.5 / radius;
     for (polygon, surface_normal) in buffer.iter() {
+        if let Some(snow) = snow {
+            let middle = polygon.iter().map(|point| Vec3::from_array(*point)).sum::<Vec3>() / polygon.len().max(1) as f32;
+            if snow.covers(to_render(middle)) { continue; }
+        }
         let base = u32::try_from(vertices.len()).unwrap_or(u32::MAX);
         let render_normal = to_render(Vec3::from_array(surface_normal));
         for point in polygon {

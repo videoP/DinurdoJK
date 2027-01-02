@@ -127,6 +127,7 @@ void cs_main(uint3 gid : SV_DispatchThreadID) {
     let render_normal = normalize(float3(world_normal.x, world_normal.z, -world_normal.y));
 
     var draw_color = draw.color;
+    let open = fold_open(input.params.w);
     if (draw.params.y != 0u) {
         var incoming = 0.0;
         let light_dir = draw.classic_direction.xyz;
@@ -142,15 +143,17 @@ void cs_main(uint3 gid : SV_DispatchThreadID) {
             sun_incoming = max(dot(render_normal, sun_dir * rsqrt(sun_len_sq)), 0.0);
         }
         let lighting = clamp(
-            (draw.classic_ambient.xyz
-                + incoming * draw.classic_directed.xyz
-                + sun_incoming * draw.classic_sun_directed.xyz) / 255.0,
+            (draw.classic_ambient.xyz * open
+                + incoming * fold_direct(open, incoming) * draw.classic_directed.xyz
+                + sun_incoming * fold_direct(open, sun_incoming) * draw.classic_sun_directed.xyz) / 255.0,
             float3(0.0),
             float3(1.0)
         );
         // Negative: byte-product light, see model_light_color.slang.
         let applied = lighting * select((draw.params.y & 2u) != 0u && draw.color.a > -3.0, -1.0, 1.0);
         draw_color = float4(draw.color.rgb * applied, draw.color.a);
+    } else if ((draw.params.w & 2u) != 0u && draw.color.a > -3.0) {
+        draw_color = float4(draw.color.rgb * open, draw.color.a); // Light from the irradiance volume, per pixel.
     }
 
     let disintegrating = (draw.color.a >= -22.01 && draw.color.a <= -20.99)

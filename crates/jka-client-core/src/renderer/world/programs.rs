@@ -154,8 +154,21 @@ fn snow_ground_overlay(v: WorldShaderVariantKey, m: MaterialFragmentKey) -> bool
 
 /// Deep snow on any other ground comes from the weather, which paints it too.
 fn snow_itself(m: MaterialFragmentKey) -> bool { u32::from(m.vertex_recipe.surface_material) == crate::renderer::MATERIAL_SNOW }
-/// Host mirror of `deep_snow_flagged`. Every stage of it follows the tracks; the weather's snow and the
-/// flat footprints stay off it.
+/// Deep snow in the map's own texture, and no flat footprints on it.
+fn plain_deep_snow(v: WorldShaderVariantKey, m: MaterialFragmentKey) -> bool {
+    !v.deep_snow_material && deep_snow_receiver(v, m) && snow_itself(m)
+}
+/// The flags that only count with it: a surface without snow keeps its program when the snow's look changes.
+fn without_idle_snow(v: &mut WorldShaderVariantKey) {
+    v.deep_snow_material &= v.deep_snow;
+    v.ground_crust &= v.surface_deformation && !v.sand_ground;
+}
+/// An opaque base under a separate `$lightmap` stage shades its deep snow itself, and that stage fades there.
+fn deep_snow_under_lightmap(v: WorldShaderVariantKey, m: MaterialFragmentKey) -> bool {
+    v.surface_deformation && deep_snow_receiver(v, m)
+        && m.flags_w & crate::material_flags::MATERIAL_FLAG_WEATHER_GROUND_OVERLAY != 0
+}
+/// Host mirror of `deep_snow_flagged`. Every stage of it follows the tracks.
 fn deep_snow_receiver(v: WorldShaderVariantKey, m: MaterialFragmentKey) -> bool {
     v.deep_snow && m.flags_w & crate::material_flags::MATERIAL_FLAG_DEEP_SNOW != 0
 }
@@ -227,13 +240,18 @@ pub(in crate::renderer) fn effective_stage_variant(
     // Picks entries only; the shaders are the same without it.
     v.rain_weather_light = false;
     v.deep_snow = deep_snow_receiver(v, m);
-    v.surface_deformation &= !(v.deep_snow && snow_itself(m));
+    v.deep_snow_material &= v.deep_snow;
+    v.surface_deformation &= !plain_deep_snow(v, m);
     let ground = snow_ground_receiver(v, m);
     let overlay = snow_ground_overlay(v, m);
     let ninja_capable_snow = (v.surface_deformation && m.vertex_recipe.surface_material == 14) || ground;
     if !ninja_capable_snow && !(v.cached_world_gi && cached_receiver(m))
         && !(v.live_gi && live_receiver(m)) && m.flags & MATERIAL_FLAGS_PBR == 0 {
         disable_pbr_features(&mut v);
+    }
+    // parallax_uv is an identity without HEIGHT_MAP.
+    if m.flags & MATERIAL_FLAG_HEIGHT_MAP == 0 {
+        disable_pom_features(&mut v);
     }
     if m.flags_w & MATERIAL_FLAG_DETAIL == 0 {
         v.detail_textures_enabled = false;
@@ -246,10 +264,11 @@ pub(in crate::renderer) fn effective_stage_variant(
     }
     v.snow_ground = ground || overlay;
     v.sand_ground &= v.snow_ground;
+    without_idle_snow(&mut v);
     let (seabed, over_seabed) = (seabed_receiver(v, m), seabed_overlay(v, m));
     v.seabed = seabed || over_seabed;
     // An opaque base with the overlay flag lights its own snow or seabed from the lightmap.
-    if !baked_relight_live(m) && !(ground && overlay) && !(seabed && over_seabed) && !wet_under_lightmap(v, m) {
+    if !baked_relight_live(m) && !(ground && overlay) && !deep_snow_under_lightmap(v, m) && !(seabed && over_seabed) && !wet_under_lightmap(v, m) {
         v.baked_sun_relight = false;
     }
     v.cached_world_gi &= cached_receiver(m);
@@ -280,6 +299,8 @@ fn compact_variant(mut v: WorldShaderVariantKey) -> WorldShaderVariantKey {
     v.compact_rain = false;
     v.seabed = false;
     v.deep_snow = false;
+    v.deep_snow_material = false;
+    without_idle_snow(&mut v);
     v
 }
 
@@ -334,6 +355,7 @@ fn apply_specialized_features(mut v: WorldShaderVariantKey, features: u16) -> Wo
     v.tidewater_lighting &= features & SPECIALIZED_TIDEWATER != 0;
     v.seabed &= features & SPECIALIZED_SEABED != 0;
     v.deep_snow &= features & SPECIALIZED_DEEP_SNOW != 0;
+    without_idle_snow(&mut v);
     v
 }
 
@@ -357,7 +379,8 @@ fn ordinary_specialized_features(
         return None;
     }
     v.deep_snow = deep_snow_receiver(v, m);
-    v.surface_deformation &= !(v.deep_snow && snow_itself(m));
+    v.deep_snow_material &= v.deep_snow;
+    v.surface_deformation &= !plain_deep_snow(v, m);
     let mut features = specialized_feature_bits(v);
     let snow = (v.surface_deformation && u32::from(m.vertex_recipe.surface_material) == crate::renderer::MATERIAL_SNOW)
         || snow_ground_receiver(v, m);
@@ -393,7 +416,7 @@ fn ordinary_specialized_features(
     // The composite entry shades its base with the same shade_surface, but a
     // stage folded into it can carry its own sky gain (not in this key).
     if !baked_relight_live(m) && !(snow_ground_receiver(v, m) && snow_ground_overlay(v, m))
-        && !(seabed && over_seabed) && !wet_under_lightmap(v, m)
+        && !(seabed && over_seabed) && !wet_under_lightmap(v, m) && !deep_snow_under_lightmap(v, m)
         && m.flags & MATERIAL_FLAG_EXTRA_STATIC_LIGHTSTYLE == 0
         && !p.legacy_srgb_three_stage
     {
@@ -413,7 +436,7 @@ fn specialized_fallback_key(
         // wetness test. RT modules are left alone.
         let mut full = specialized_feature_bits(v);
         if !seabed_receiver(v, m) && !seabed_overlay(v, m) { full &= !SPECIALIZED_SEABED; }
-        if !deep_snow_receiver(v, m) { full &= !SPECIALIZED_DEEP_SNOW; } else if snow_itself(m) { full &= !SPECIALIZED_DEFORMATION; }
+        if !deep_snow_receiver(v, m) { full &= !SPECIALIZED_DEEP_SNOW; } else if plain_deep_snow(v, m) { full &= !SPECIALIZED_DEFORMATION; }
         if v.ray_traced_shadows || weather_live(v, m) { full } else { full & !SPECIALIZED_WEATHER }
     });
     let effective = apply_specialized_features(v, features);
@@ -485,6 +508,7 @@ fn stage_program(
                 live_gi: v.live_gi && live_receiver(m),
                 seabed: false,
                 deep_snow: false,
+                deep_snow_material: false,
                 ..v
             }
         };

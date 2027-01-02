@@ -1952,6 +1952,9 @@ settings_cvars! { NetworkSettings;
                         self.color2_packed = Some(value.to_owned());
                         return Ok(());
                     }
+                    // A saved body from before head size: keep its saber colour. The sliders
+                    // have their own cvars and write the body again.
+                    let value = value.split_once('!').map_or(value, |(color, _)| color);
                     let (color, cape) = crate::global_cosmetics::parse_cvar(value)
                         .map_err(|error| format!("{name}: {error}"))?;
                     if ["z2", "z3", "z4", "z5", "z6"].iter().any(|tag| cape.starts_with(tag)) { return Err(format!("{name}: not a current body payload")); }

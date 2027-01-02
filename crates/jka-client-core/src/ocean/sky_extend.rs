@@ -294,6 +294,20 @@ fn strip_interval(line: [[f32; 2]; 2], axis: usize, lo: f32, hi: f32) -> Option<
     Some([x.min(y), x.max(y)])
 }
 
+/// The sky of a world and the walls that can stand between it and the water, for `detect`.
+pub fn walls(vertices: &[crate::scene::GpuVertex], sources: &[crate::scene::DrawBatch]) -> (Vec<SkyTriangle>, Vec<SkyTriangle>) {
+    use crate::scene::{DrawBatch, DrawClass};
+    let triangles = |wanted: &dyn Fn(&DrawBatch) -> bool| -> Vec<SkyTriangle> {
+        sources.iter().filter(|source| wanted(source))
+            .flat_map(|source| vertices[source.vertices.start as usize..source.vertices.end as usize]
+                .chunks_exact(3)
+                .map(|triangle| [triangle[0].position, triangle[1].position, triangle[2].position]))
+            .collect()
+    };
+    (triangles(&|s| s.pipeline.class == DrawClass::Sky),
+        triangles(&|s| s.pipeline.class == DrawClass::Opaque && !s.water))
+}
+
 /// Discover vertical, axis-aligned sky walls contacting REAL water triangles.
 /// Opaque world faces at the seam disqualify only the spans they actually close.
 /// No synthetic water mesh, atlas, bathymetry, or fixed-radius strips are built.

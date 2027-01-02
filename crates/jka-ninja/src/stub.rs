@@ -132,7 +132,7 @@ impl SnowField {
     pub fn view(&self) -> &wgpu::TextureView { match self.0 {} }
     pub fn painter_view(&self) -> &wgpu::TextureView { match self.0 {} }
     pub fn set_direct_velocity(&mut self, _velocity: [f32; 2]) { match self.0 {} }
-    pub fn step(&mut self, _device: &wgpu::Device, _queue: &wgpu::Queue, _contacts: &[crate::SnowContact], _slope: Option<crate::SnowSlope<'_>>, _origin_cm: [f32; 2], _previous_origin_cm: [f32; 2], _time: f32, _delta: f64, _reset: bool) -> Result<bool, String> { match self.0 {} }
+    pub fn step(&mut self, _device: &wgpu::Device, _queue: &wgpu::Queue, _contacts: &[crate::SnowContact], _slope: Option<crate::SnowSlope<'_>>, _origin_cm: [f32; 2], _previous_origin_cm: [f32; 2], _time: f32, _delta: f64, _reset: bool, _parts: &mut dyn FnMut(crate::SnowParts) -> u32) -> Result<crate::SnowStep, String> { match self.0 {} }
 }
 
 // Blood remains unavailable without both the private solver and its exact material.
@@ -144,8 +144,10 @@ pub fn blood_material_slang() -> Option<&'static str> { None }
 pub struct BloodField(std::convert::Infallible);
 impl BloodField {
     pub fn new(_device: &wgpu::Device, _images: [&wgpu::TextureView; BLOOD_SIM_IMAGES], _seed: BloodSeed) -> Result<Self, String> { Err(NOT_INCLUDED.into()) }
-    pub fn encode(&mut self, _queue: &wgpu::Queue, _encoder: &mut wgpu::CommandEncoder, _game_delta: f64, _motions: &[crate::BloodMotion], _ink: Option<crate::BloodInk<'_>>, _skip_seed: bool) -> Result<bool, String> { match self.0 {} }
-    pub fn restart(&mut self, _device: &wgpu::Device, _encoder: &mut wgpu::CommandEncoder, _seed: BloodSeed) -> Result<(), String> { match self.0 {} }
+    pub fn step_due(&self, _game_delta: f64) -> bool { match self.0 {} }
+    pub fn faded(&self) -> bool { match self.0 {} }
+    pub fn encode<'p>(&mut self, _queue: &wgpu::Queue, _pass: impl FnOnce() -> &'p mut wgpu::ComputePass<'static>, _game_delta: f64, _motions: &[crate::BloodMotion], _ink: Option<crate::BloodInk<'_>>, _skip_seed: bool) -> Result<bool, String> { match self.0 {} }
+    pub fn restart(&mut self, _pass: &mut wgpu::ComputePass<'_>, _seed: BloodSeed) -> Result<(), String> { match self.0 {} }
     pub fn outputs(&self) -> BloodOutputs<'_> { match self.0 {} }
     pub fn high_quality(&self) -> bool { match self.0 {} }
 }

@@ -191,7 +191,7 @@ impl App {
         let aa = ladder.iter().position(|(choice, _)| *choice == current_aa).unwrap_or(0);
         rows.dropdown(DisplayId::AntiAliasing, "Anti-aliasing",
             "Edge smoothing, cheapest first. FXAA and SMAA are screen-space filters, MSAA supersamples geometry edges only, and TAA accumulates jittered frames so it also resolves shader and specular aliasing the others leave behind. NVIDIA DLSS, offered on Vulkan, is NVIDIA's learned temporal resolve and can also upscale from a lower internal resolution.",
-            "", &aa_labels, aa);
+            "r_ext_multisample r_fxaa r_smaa r_taa r_dlss r_dlssMode", &aa_labels, aa);
         let default_aa = anti_aliasing_of(&d);
         let default_aa_label = ladder.iter().find(|(choice, _)| *choice == default_aa)
             .or_else(|| ladder.iter().find(|(choice, _)| *choice == AntiAliasingChoice::Off))

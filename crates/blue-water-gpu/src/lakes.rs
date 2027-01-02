@@ -98,6 +98,16 @@ float4 ninja_lake_wake(Texture2D<float4> vd, Texture2D<float4> pd, Texture2D<flo
 }
 ";
 
+/// The map's shadow on the water from its sun or moon: conventional depth seen from the light.
+#[derive(Clone, PartialEq)]
+pub struct SunShadow {
+    pub view: wgpu::TextureView,
+    /// Metres to texture x, texture y and depth.
+    pub rows: [[f32; 4]; 3],
+    /// Texels a side.
+    pub size: f32,
+}
+
 /// Bytes of `lake.slang`'s object shadow uniform: eight 112-byte maps and 64 bytes of settings.
 const SHADOW_UNIFORM_BYTES: u64 = 8 * 112 + 64;
 
@@ -335,6 +345,7 @@ pub struct LakePipeline {
     shadow_array: wgpu::TextureView,
     shadow_wide: wgpu::TextureView,
     shadow_sampler: wgpu::Sampler,
+    sun_shadow: Option<SunShadow>,
     air: wgpu::TextureView,
     linear: wgpu::Sampler,
     repeat: wgpu::Sampler,
@@ -354,6 +365,18 @@ pub struct LakeBindings {
 impl LakePipeline {
     pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat, samples: u32, ninja_slang: Option<&str>, variant: LakeVariant) -> Self {
         Self::build(device, format, samples, Look::Lake { ninja_slang, variant })
+    }
+
+    /// None: the water has the sun by its share of the sky. True when the bindings have to be made again.
+    pub fn set_sun_shadow(&mut self, queue: &wgpu::Queue, shadow: Option<&SunShadow>) -> bool {
+        if self.sun_shadow.as_ref() == shadow { return false; }
+        self.sun_shadow = shadow.cloned();
+        // lake.slang `jka_water_sun_admission`: the second map's last three vectors and `focus.x`.
+        queue.write_buffer(&self.shadows, 112 + 64, bytemuck::cast_slice(&shadow.map_or([[0.0; 4]; 3], |s| s.rows)));
+        queue.write_buffer(&self.shadows, 8 * 112, bytemuck::bytes_of(&shadow.map_or(0.0, |s| s.size)));
+        let Some(shadow) = shadow.filter(|s| s.view != self.shadow_wide) else { return false };
+        self.shadow_wide = shadow.view.clone();
+        true
     }
 
     /// The same material on a map river's mesh (`RiverVertex`), running downstream. No drops.
@@ -520,6 +543,7 @@ impl LakePipeline {
                 t2,
                 1,
             ),
+            sun_shadow: None,
             shadow_sampler: device.create_sampler(&wgpu::SamplerDescriptor {
                 compare: Some(wgpu::CompareFunction::GreaterEqual),
                 ..Default::default()

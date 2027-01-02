@@ -75,7 +75,7 @@ fn options(settings: HmmSettings) -> Options {
 /// texture coordinates are the authored vertex UVs (no scroll or other tcMod),
 /// drawn as an opaque surface. Lightmap modulation stages are allowed; a
 /// multi-stage shader is meshed from its detail stage (see below).
-fn base_stage(m: &SurfaceMaterial) -> Result<&MaterialStage, &'static str> {
+pub(crate) fn base_stage(m: &SurfaceMaterial) -> Result<&MaterialStage, &'static str> {
     if m.hidden || m.sky || m.fog_volume || m.force_sight_only {
         return Err("hidden/sky/fog");
     }
@@ -177,7 +177,7 @@ struct NormalSource {
     ms: f64,
 }
 
-/// Relief from an authored normal-only map (r_hmmHeightFromNormal, r_hmm 2).
+/// Relief from an authored normal-only map (r_hmmHeightFromNormal, generated source).
 /// `None` when the material has no usable authored normal, so the caller runs the
 /// Rend2 fallback unchanged. Never uses a Rend2-generated normal: the bytes are
 /// read from the asset providers, not from the registered textures.
@@ -243,9 +243,9 @@ fn height_from_normal(
 /// Upstream `preparesourcemesh`: find the material's height image. JKA has no
 /// TEX_DEPTH slot; heights come from the PBR material's height texture when
 /// r_pbr loaded it, otherwise from the same `_nh` (alpha) / `_height` (red)
-/// companions read here without registering them, otherwise (r_hmm 2 with
+/// companions read here without registering them, otherwise (r_reliefSource 1 with
 /// r_hmmHeightFromNormal) from the integrated authored normal map, otherwise
-/// (r_hmm 2) from the Rend2 generated-normal height of the diffuse image.
+/// (r_reliefSource 1) from the Rend2 generated-normal height of the diffuse image.
 fn find_height(
     stage: &MaterialStage,
     base: usize,
@@ -291,7 +291,7 @@ fn find_height(
         });
     }
     if !generate {
-        return Found::Missing("no height map (r_hmm 2 generates one)");
+        return Found::Missing("no height map (r_reliefSource 1 generates one)");
     }
     if normal.enabled {
         if let Some(found) = height_from_normal(stage, base, textures, assets, resolver, normal) {
@@ -537,9 +537,9 @@ pub struct PreparedHmm {
     pub units: Vec<HmmUnit>,
     /// BSP surface -> unit, `u32::MAX` if the surface is not streamed.
     pub surface_units: Vec<u32>,
-    /// Upstream `displacementmargin` times `hmmglobalscale`.
+    /// Upstream `displacementmargin` at `hmmglobalscale` 1. The live scale
+    /// (r_hmmGlobalScale) is the renderer's.
     pub margin: f32,
-    pub global_scale: f32,
     seam_fade: f32,
     algorithm: HmmAlgorithm,
     height_error: f32,
@@ -691,7 +691,6 @@ pub(super) fn prepare(
         return None;
     }
     let seams = project::register_boundaries(&mut batches, &excluded);
-    let global_scale = settings.global_scale();
     let mut margin = 0.0_f32;
     let mut surface_units = vec![u32::MAX; surface_count];
     let mut triangle_count = 0;
@@ -726,14 +725,13 @@ pub(super) fn prepare(
     println!(
         "[HMM] {} streamable surfaces ({triangle_count} authored triangles), {seams} seam edges classified; relief margin {:.2}; {:.0} ms",
         units.len(),
-        margin * global_scale,
+        margin,
         started.elapsed().as_secs_f64() * 1000.0
     );
     Some(PreparedHmm {
         units,
         surface_units,
-        margin: margin * global_scale,
-        global_scale,
+        margin,
         seam_fade: settings.seam_fade(),
         algorithm: settings.algorithm,
         height_error: flat_tolerance,
@@ -845,7 +843,8 @@ impl HmmBuilder {
 
     /// Triangulate one unit and expand it once per authored copy (light-style
     /// copies differ only in light-map coordinates and colour).
-    pub fn build(&self, unit: usize, variants: &[Vec<GpuVertex>]) -> Result<Vec<HmmMesh>, &'static str> {
+    /// `global_scale` is upstream's live `hmmglobalscale`.
+    pub fn build(&self, unit: usize, variants: &[Vec<GpuVertex>], global_scale: f32) -> Result<Vec<HmmMesh>, &'static str> {
         let entry = self.prepared.units.get(unit).ok_or("unknown unit")?;
         if self.failed[unit] {
             return Err("excluded");
@@ -867,7 +866,6 @@ impl HmmBuilder {
                 projected.fallback.len(), projected.projected_bytes / 1024,
             );
         }
-        let global_scale = self.prepared.global_scale;
         let mut reduction = None;
         variants.iter().enumerate().map(|(copy, authored)| {
             let mut mesh = expand(batch, &projected, global_scale, authored)

@@ -100,6 +100,7 @@ use physics::{ActiveImpulseRagdoll, ExplosionImpulsePulse, PendingImpulseRagdoll
 use pose::{foot_bolts_timed, model_bolt_origin_timed, skin_surface_timed};
 use sabers::state::{EntityPlayerState, SaberBladeLengthKey, SaberBladeLengthState};
 use state::resolve_vehicle_model_request;
+use submission::fold_shade::BodyFolds;
 use submission::mesh::{
     build_lod_gpu_meshes, BodyBake, gpu_bones_with_heat_sources, is_asset_pending,
     sibling_default_skin_qpath, static_model_key, ASSET_PENDING,

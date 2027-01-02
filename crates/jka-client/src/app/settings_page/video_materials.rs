@@ -13,25 +13,21 @@ impl App {
 
         rows.section("Material shading");
         rows.switch(step(u::VIDEO_ROW_PBR, usize::from(v.pbr)), "Physically based rendering (PBR)",
-            "Master switch for Rend2-style PBR materials. Off turns off PBR companion-map shading, parallax occlusion, PBR lightgrid/probe response, dynamic-light PBR BRDF shading and emissive companion shading together.",
+            "Master switch for Rend2-style PBR materials. Off turns off PBR companion-map shading, PBR lightgrid/probe response, dynamic-light PBR BRDF shading and emissive companion shading together. Texture Relief on the Geometry page works either way.",
             "r_pbr", v.pbr);
         rows.reset_by(on_off(d.pbr), vreset(u::VIDEO_ROW_PBR));
         rows.pending_key("pbr");
-        rows.switch(step(u::VIDEO_ROW_GEN_NORMAL_MAPS, usize::from(v.gen_normal_maps)), "Generate normal maps",
-            "Rend2 fallback for assets without normals. Synthesizes a normal map from diffuse luminance only when no authored normal map exists; with a map loaded, the pending renderer update reloads it. Useful for old assets, but authored normals are better.",
-            "r_genNormalMaps", v.gen_normal_maps);
-        rows.reset_by(on_off(d.gen_normal_maps), vreset(u::VIDEO_ROW_GEN_NORMAL_MAPS));
+        let normal_maps = crate::app::display::GEN_NORMAL_MAPS_LABELS;
+        let current = usize::from(v.gen_normal_maps.min(2));
+        rows.choice(step(u::VIDEO_ROW_GEN_NORMAL_MAPS, current), "Normal map generation",
+            "Makes bumps from the brightness of textures that have no normal map of their own. With a map loaded, the pending renderer update reloads it. Authored normal maps are better and always win.",
+            "r_genNormalMaps", &normal_maps, current);
+        rows.append_help(&modes(&[
+            ("Rend2", "Every texture gets them. Dark areas get the strongest bumps, and texture noise shows."),
+            ("VisionJK", "Smoother, with a strength that fits the surface, such as low on marble and high on rock. Glass, lights, effects and map models get none."),
+        ]));
+        rows.reset_by(normal_maps[usize::from(d.gen_normal_maps.min(2))], vreset(u::VIDEO_ROW_GEN_NORMAL_MAPS));
         rows.pending_key("gen_normal_maps");
-        rows.disable_last(!v.pbr);
-        rows.switch(step(u::VIDEO_ROW_POM, usize::from(v.pom)), "Parallax occlusion mapping (POM)",
-            "Apparent depth on PBR materials with height data. Does not generate height maps and is not needed for deluxe mapping or generated normal maps. Live, session-only; changes apply immediately.",
-            "r_pom", v.pom);
-        rows.reset_by(on_off(d.pom), vreset(u::VIDEO_ROW_POM));
-        rows.disable_last(!v.pbr);
-        rows.switch(step(u::VIDEO_ROW_PBR_CUBEMAPS, usize::from(v.pbr_cubemaps)), "Cubemap reflections",
-            "Rend2-style PBR environment lighting. Uses authored probes, or captures the map at probe/player-spawn positions with GGX roughness filtering. Does not require SSR. Reflection quality must also be above Off.",
-            "r_cubeMapping", v.pbr_cubemaps);
-        rows.reset_by(on_off(d.pbr_cubemaps), vreset(u::VIDEO_ROW_PBR_CUBEMAPS));
         rows.disable_last(!v.pbr);
         rows.switch(step(u::VIDEO_ROW_DELUXE_MAPPING, usize::from(v.deluxe_mapping)), "Deluxe mapping",
             "Reads q3map2 deluxemaps for the baked light direction. Off (or maps without deluxemaps) uses the BSP lightgrid direction instead; with this off, baked specular runs at full strength as in JKSunny's renderer.",

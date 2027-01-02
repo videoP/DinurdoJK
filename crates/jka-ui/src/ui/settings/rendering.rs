@@ -1015,8 +1015,7 @@ pub const VIDEO_ROW_FLOAT_LIGHTMAP: usize = 51;
 
 pub const VIDEO_ROW_GEN_NORMAL_MAPS: usize = 52;
 
-/// Session-only PBR parallax occlusion; keep IDs appended, never renumber rows.
-pub const VIDEO_ROW_POM: usize = 120;
+// 120 was the parallax occlusion row. Keep IDs appended, never renumber rows.
 
 pub const VIDEO_ROW_DELUXE_MAPPING: usize = 53;
 

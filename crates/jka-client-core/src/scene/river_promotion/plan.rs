@@ -2,7 +2,7 @@
 use super::debug::{BodyDebug, Outcome, Terminal};
 use super::{Body, Face};
 use jka_assets::bsp::river::{CollisionSurface, SolidBrush};
-use jka_river::river_promotion::{Cell, Plan, ID_BIT, MAX_CELLS, MAX_PLANS};
+use jka_river::river_promotion::{Cell, Mover, Plan, ID_BIT, MAX_CELLS, MAX_PLANS};
 use std::collections::{BTreeSet, VecDeque};
 
 const MAX_RASTER_WORK: usize = 12_000_000;
@@ -16,6 +16,13 @@ const MIN_WIDTH: usize = 4;
 const MAX_OPEN_AREA: f32 = 4096.0 * 4096.0;
 /// Units a source raises the resting water by, before `r_riverPromotionFlow`.
 const MAX_LIFT: f32 = 3.0;
+/// The drains of a falling river can take this much more than its sources pour.
+const DRAIN_RESERVE: f32 = 1.5;
+
+/// Water passes below a beam at its surface where at least this much is open, and half of the depth.
+const MIN_PASSAGE: f32 = 24.0;
+/// A brush model of more brushes is scenery, too costly to test per cell.
+const MAX_MOVER_BRUSHES: usize = 64;
 
 struct Raster {
     corner: [f32; 2],
@@ -437,36 +444,44 @@ fn channel_ends(
     if !(2..=12).contains(&ends.len()) {
         return Err(format!("ambiguous channel: {} endpoints", ends.len()));
     }
-    let mut terminals = Vec::new();
+    let dry: Vec<usize> = (0..wet.len()).filter(|&i| !wet[i]).collect();
+    // Steps from each water cell to the bank.
+    let bank = distances(g, wet, &dry);
+    let mut terminals: Vec<End> = Vec::new();
     let mut assigned = vec![false; cells.len()];
     for end in ends {
-        let mut prev = end;
-        let Some(mut inner) = neighbors(g, &sk, end).next() else {
-            continue;
-        };
-        let mut steps = 1;
-        while steps < 8 {
-            let mut successors = neighbors(g, &sk, inner).filter(|&i| i != prev);
-            let Some(next) = successors.next() else { break };
-            if successors.next().is_some() {
+        // At a wide blunt end the middle line runs off into one of the corners,
+        // over about the channel's half width. The heading comes from behind that.
+        let mut line = vec![end];
+        let mut straight = None;
+        loop {
+            let last = *line.last().unwrap();
+            if straight.is_none() && line.len() * 4 > (bank[last] as usize).max(3) * 5 {
+                straight = Some(line.len() - 1);
+            }
+            if straight.is_some_and(|k| line.len() > k + (bank[line[k]] as usize).max(8)) {
                 break;
             }
-            prev = inner;
-            inner = next;
-            steps += 1
+            let Some(next) =
+                neighbors(g, &sk, last).filter(|i| !line.contains(i)).max_by_key(|&i| bank[i]) else { break };
+            line.push(next);
         }
-        let p = g.xy(end);
-        let q = g.xy(inner);
-        let d = [p[0] - q[0], p[1] - q[1]];
+        let tip = g.xy(end);
+        let q = g.xy(*line.last().unwrap());
+        // A channel too short for that is measured from its very end.
+        let straight = straight.filter(|&k| line.len() > k + 4).unwrap_or(0);
+        let middle = g.xy(line[straight]);
+        let half = bank[line[straight]] as f32;
+        let d = [middle[0] - q[0], middle[1] - q[1]];
         let len = d[0].hypot(d[1]);
         if len < g.dx {
             return Err("short terminal spur".into());
         }
         let dir = d.map(|v| v / len);
-        let mut edge = end;
-        for k in 1..=64 {
+        let mut edge = line[straight];
+        for k in 1..=64 + straight {
             let off = dir.map(|v| (v * k as f32).round() as i32);
-            let Some(j) = g.offset(end, off[0], off[1]) else {
+            let Some(j) = g.offset(line[straight], off[0], off[1]) else {
                 break;
             };
             if !wet[j] {
@@ -478,20 +493,16 @@ fn channel_ends(
         let v = cells[edge].velocity;
         let speed = v[0].hypot(v[1]);
         let dot = dir[0] * v[0] + dir[1] * v[1];
-        let drop = cells[inner].level - cells[edge].level;
+        let drop = cells[*line.last().unwrap()].level - cells[edge].level;
         let mouth = ocean_level.is_some()
             && (0..ocean.len()).any(|i| {
                 ocean[i] && {
                     let p = g.xy(i);
-                    (p[0] - ep[0]).hypot(p[1] - ep[1]) < g.dx * 4.0
+                    [ep, tip].iter().any(|e| (p[0] - e[0]).hypot(p[1] - e[1]) < g.dx * 4.0)
                 }
             });
-        let waterfall = close_fall(
-            ep,
-            cells[edge].level,
-            falls.iter().copied(),
-            g.dx,
-        );
+        let waterfall = [(ep, edge), (tip, end)].iter()
+            .any(|&(at, i)| close_fall(at, cells[i].level, falls.iter().copied(), g.dx));
         let (role, reason) = if mouth {
             (1, "reaches the sea")
         } else if waterfall {
@@ -515,27 +526,25 @@ fn channel_ends(
         // leaves at the last cells of the channel that it can reach.
         let anchor = nearest_open(g, wet, open, edge).ok_or("unreachable terminal")?;
         let ap = g.xy(anchor);
-        // Connected terminal strip, extending across the channel only. Flood
-        // within a 3-cell-thick cross-section, not into neighbouring branches.
-        let mut lanes = Vec::new();
+        // The last cells of the channel, bank to bank, also where its end is
+        // slanted or rounded. Flood around the end only, not into other branches.
+        let place = |i: usize| {
+            let a = g.xy(i);
+            let a = [a[0] - middle[0], a[1] - middle[1]];
+            (a[0] * dir[0] + a[1] * dir[1], a[1] * dir[0] - a[0] * dir[1])
+        };
+        let slant = g.dx * (half * 0.5 + 2.5);
+        let lowest = place(anchor).0 - slant - g.dx * 2.5;
+        let mut near = Vec::new();
         let mut queue = VecDeque::from([anchor]);
         let mut seen = std::collections::BTreeSet::from([anchor]);
         while let Some(i) = queue.pop_front() {
-            if !wet[i] {
-                continue;
-            }
-            let a = g.xy(i);
-            let along = (a[0] - ap[0]) * dir[0] + (a[1] - ap[1]) * dir[1];
-            if !(-g.dx * 2.5..=g.dx * 1.5).contains(&along)
-                || (a[0] - ap[0]).hypot(a[1] - ap[1]) > g.dx * 32.0
-            {
+            let (along, across) = place(i);
+            if along < lowest || along > lowest + slant * 3.0 || across.abs() > g.dx * (half * 1.5 + 2.0) {
                 continue;
             }
             if open[i] {
-                if assigned[i] {
-                    return Err("overlapping terminal strips".into());
-                }
-                lanes.push(i);
+                near.push((i, along, (across / g.dx).round() as i32));
             }
             for (x, y) in N4 {
                 if let Some(j) = g.offset(i, x, y) {
@@ -545,8 +554,30 @@ fn channel_ends(
                 }
             }
         }
+        let mut last = std::collections::BTreeMap::new();
+        for &(_, along, row) in &near {
+            let v = last.entry(row).or_insert(along);
+            *v = along.max(*v);
+        }
+        let mut reach: Vec<f32> = last.values().copied().collect();
+        reach.sort_by(f32::total_cmp);
+        let typical = reach.get(reach.len() / 2).copied().unwrap_or(0.0);
+        // Down a slope, the banks beside the end are not the end any more.
+        let (front, top) = (place(anchor).0, cells[anchor].level);
+        let lanes: Vec<usize> = near.iter()
+            .filter(|(_, along, row)| last[row] > typical - slant && *along > last[row] - g.dx * 3.5)
+            .filter(|&&(i, along, _)| (cells[i].level - top).abs() < g.dx * 0.5
+                || (-g.dx * 2.5..=g.dx * 1.5).contains(&(along - front)))
+            .map(|&(i, ..)| i).collect();
         if lanes.is_empty() {
             return Err("empty terminal".into());
+        }
+        if lanes.iter().any(|&i| assigned[i]) {
+            // Both corners of one blunt end lead to the same strip.
+            if terminals.iter().any(|e| e.role == role && lanes.iter().filter(|i| e.lanes.contains(i)).count() * 2 > lanes.len()) {
+                continue;
+            }
+            return Err("overlapping terminal strips".into());
         }
         for &i in &lanes {
             assigned[i] = true
@@ -723,11 +754,123 @@ fn lay_steep_stream(
     Ok(())
 }
 
+/// How far a source lifts the resting water of a cell, and a drain lowers it, before `r_riverPromotionFlow`.
+/// A small step is enough to move deep water; a share of it would be a wall.
+fn lift(depth: f32) -> f32 {
+    (depth * 0.05).min(MAX_LIFT)
+}
+fn fall(depth: f32) -> f32 {
+    (depth * 0.10).min(MAX_LIFT * 2.0)
+}
+
+/// How far above (or below) the map's level side sources hold the water, before `r_riverPromotionFlow`; `None` for
+/// every other end. A source holds a level. Two at the same level leave the water between them standing, so one that joins
+/// on the way is set lower than the source farthest from the drain. Where the map's own water already falls that
+/// far between the two, nothing is added.
+fn side_source_levels(g: &Raster, cells: &[Cell], open: &[bool], ends: &[End]) -> Vec<Option<f32>> {
+    let mut levels = vec![None; ends.len()];
+    if ends.iter().filter(|e| e.role < 0).count() < 2 {
+        return levels;
+    }
+    let water: Vec<bool> = cells.iter().zip(open).map(|(c, &o)| o && c.wet).collect();
+    let lanes = |e: &End| -> Vec<usize> { e.lanes.iter().copied().filter(|&i| water[i]).collect() };
+    let mean = |e: &End, value: fn(&Cell) -> f32| {
+        let lanes = lanes(e);
+        lanes.iter().map(|&i| value(&cells[i])).sum::<f32>() / lanes.len().max(1) as f32
+    };
+    let nearest = |field: &[u32], e: &End| {
+        lanes(e).iter().map(|&i| field[i]).min().filter(|&d| d != u32::MAX).map(|d| d as f32)
+    };
+    let drains: Vec<usize> = ends.iter().filter(|e| e.role > 0).flat_map(lanes).collect();
+    let down = distances(g, &water, &drains);
+    let Some((main, length)) = ends.iter().enumerate().filter(|(_, e)| e.role < 0)
+        .filter_map(|(k, e)| Some((k, nearest(&down, e)?))).max_by(|a, b| a.1.total_cmp(&b.1)) else { return levels };
+    let from_main = distances(g, &water, &lanes(&ends[main]));
+    let drop = ends.iter().filter(|e| e.role > 0).map(|e| mean(e, |c| fall(c.level - c.bed))).fold(0.0, f32::max);
+    let (top, push) = (mean(&ends[main], |c| c.level), mean(&ends[main], |c| lift(c.level - c.bed)));
+    for (k, e) in ends.iter().enumerate().filter(|&(k, e)| e.role < 0 && k != main) {
+        let (Some(rest), Some(between)) = (nearest(&down, e), nearest(&from_main, e)) else { continue };
+        // Its way meets the main one after `upper` cells, `shared` cells before the drain; `branch` is its own part.
+        let upper = (length + between - rest) * 0.5;
+        let branch = ((between + rest - length) * 0.5).max(0.0);
+        let shared = (length + rest - between) * 0.5;
+        if shared <= 0.0 {
+            // It runs to another drain.
+            continue;
+        }
+        // Twice the water below the junction needs about four times the slope.
+        let share = ((upper - branch) / (upper + 4.0 * shared)).clamp(0.0, 1.0);
+        let authored = (top - mean(e, |c| c.level)).max(0.0);
+        let step = ((push + drop) * share - authored / jka_river::river_runtime::PROMOTION_FLOW_DEFAULT).max(0.0);
+        levels[k] = Some(push - step);
+        eprintln!("[RIVER PROMOTION] side source at {:?}: {between} cells from the main source, {rest} to the drain, map falls {authored:.1}, lowered by {:.1}",
+            g.xy(e.lanes[0]), step);
+    }
+    levels
+}
+
+/// The cells of `g` whose middle may lie in `brush`, along one axis.
+fn span(g: &Raster, brush: &SolidBrush, k: usize) -> std::ops::Range<u32> {
+    let at = |v: f32| (v - g.corner[k]) / g.dx - 0.5;
+    let low = at(brush.mins[k]).ceil().max(0.0) as u32;
+    let high = at(brush.maxs[k]).floor().min(g.dims[k] as f32 - 1.0);
+    low..if high < 0.0 { low } else { high as u32 + 1 }
+}
+
+/// Water under blocks that rest on its surface. The map compiler dropped the sheet there, so it looks like a wall,
+/// but the map's water volume goes on below. Adds such cells that join the sheet, and returns how many.
+fn water_under_blocks(g: &Raster, cells: &mut [Cell], ocean: &[bool], waters: &[SolidBrush], brushes: &[SolidBrush],
+    budget: &mut usize) -> Result<usize, String> {
+    let (bottom, top) = cells.iter().filter(|c| c.wet)
+        .fold((f32::INFINITY, f32::NEG_INFINITY), |(a, b), c| (a.min(c.level), b.max(c.level)));
+    let columns = |list: &[SolidBrush], wanted: &dyn Fn(usize) -> bool, budget: &mut usize| {
+        let mut out: std::collections::BTreeMap<usize, Vec<[f32; 2]>> = Default::default();
+        for brush in list.iter().filter(|b| b.maxs[2] >= bottom - 1.0 && b.mins[2] <= top + 1.0) {
+            for y in span(g, brush, 1) {
+                for x in span(g, brush, 0) {
+                    let i = (y * g.dims[0] + x) as usize;
+                    if !wanted(i) { continue }
+                    *budget = budget.checked_sub(1).ok_or("raster budget exceeded")?;
+                    if let Some(column) = brush.column(g.xy(i)) { out.entry(i).or_default().push(column) }
+                }
+            }
+        }
+        Ok::<_, String>(out)
+    };
+    let water = columns(waters, &|i| !cells[i].wet && !ocean[i], budget)?;
+    if water.is_empty() { return Ok(0) }
+    let rock = columns(brushes, &|i| water.contains_key(&i), budget)?;
+    let sheet = cells.iter().filter(|c| c.wet).count();
+    let mut queue: VecDeque<usize> = (0..cells.len()).filter(|&i| cells[i].wet).collect();
+    let mut added = Vec::new();
+    while let Some(i) = queue.pop_front() {
+        let from = cells[i];
+        for j in N4.iter().filter_map(|&(x, y)| g.offset(i, x, y)) {
+            if cells[j].wet { continue }
+            let (Some(water), Some(rock)) = (water.get(&j), rock.get(&j)) else { continue };
+            let Some(z) = water.iter().find(|c| (c[1] - from.level).abs() <= 1.0 && c[0] < c[1] - MIN_PASSAGE).map(|c| c[1]) else { continue };
+            let blocked = rock.iter().any(|c| c[0] < z - 0.25 && c[1] >= z - 0.25);
+            if blocked || !rock.iter().any(|c| (c[0] - z).abs() <= 1.0 && c[1] > z + 1.0) { continue }
+            cells[j] = Cell { wet: true, level: z, bed: f32::NEG_INFINITY, velocity: from.velocity, ..Cell::default() };
+            added.push(j);
+            queue.push_back(j);
+        }
+    }
+    // A building over water, not a block in the river.
+    if added.len() * 2 > sheet {
+        for i in added { cells[i] = Cell::default() }
+        return Ok(0);
+    }
+    Ok(added.len())
+}
+
 /// What the whole map offers to every river on it.
 struct Map<'a> {
     bodies: &'a [Body],
     collision: &'a [CollisionSurface],
     brushes: &'a [SolidBrush],
+    /// Its water volumes.
+    waters: &'a [SolidBrush],
     visibility: Option<&'a jka_assets::bsp::Visibility>,
     mode: u8,
 }
@@ -738,7 +881,7 @@ fn reconstruct(
     id: u64,
     debug: &mut BodyDebug,
 ) -> Result<Plan, String> {
-    let &Map { bodies: all, collision, brushes, visibility, mode } = map;
+    let &Map { bodies: all, collision, brushes, waters, visibility, mode } = map;
     let mut dx = 16.0f32;
     let margin = jka_river::river_promotion::MARGIN_CELLS as f32;
     let g = loop {
@@ -820,27 +963,23 @@ fn reconstruct(
             }
         }
     }
-    let authored = cells.iter().filter(|c| c.wet).count();
-    if authored < 24 {
+    if cells.iter().filter(|c| c.wet).count() < 24 {
         return Err("too few cells".into());
     }
+    let hidden = water_under_blocks(&g, &mut cells, &ocean, waters, brushes, &mut budget)?;
+    let authored = cells.iter().filter(|c| c.wet).count();
     // Water level of the sheet's cells and of the cells just around it.
     let level: Vec<Option<f32>> = (0..cells.len()).map(|i| {
         if cells[i].wet { return Some(cells[i].level) }
         N8.iter().filter_map(|&(x, y)| g.offset(i, x, y)).find(|&j| cells[j].wet).map(|j| cells[j].level)
     }).collect();
+    let range = |brush: &SolidBrush, k: usize| span(&g, brush, k);
     // Rock is what is solid at the water level itself. An overhang whose
     // underside clears the water there leaves the channel open below it.
     let mut solid = vec![false; g.len()];
     for brush in brushes {
-        let range = |k: usize| {
-            let at = |v: f32| (v - g.corner[k]) / g.dx - 0.5;
-            let low = at(brush.mins[k]).ceil().max(0.0) as u32;
-            let high = at(brush.maxs[k]).floor().min(g.dims[k] as f32 - 1.0);
-            low..if high < 0.0 { low } else { high as u32 + 1 }
-        };
-        for y in range(1) {
-            for x in range(0) {
+        for y in range(brush, 1) {
+            for x in range(brush, 0) {
                 let i = (y * g.dims[0] + x) as usize;
                 let Some(z) = level[i].filter(|z| brush.mins[2] < z - 0.25 && brush.maxs[2] >= z - 0.25) else {
                     continue;
@@ -850,6 +989,32 @@ fn reconstruct(
                     solid[i] = true
                 }
             }
+        }
+    }
+    // Underside of that rock, through every brush it stands on: open water may lie below a beam.
+    let mut underside = vec![f32::NAN; g.len()];
+    if solid.contains(&true) {
+        let mut columns: std::collections::BTreeMap<usize, Vec<[f32; 2]>> = Default::default();
+        for brush in brushes {
+            for y in range(brush, 1) {
+                for x in range(brush, 0) {
+                    let i = (y * g.dims[0] + x) as usize;
+                    let Some(z) = level[i].filter(|z| solid[i] && cells[i].wet && brush.mins[2] < z - 0.25) else { continue };
+                    budget = budget.checked_sub(1).ok_or("raster budget exceeded")?;
+                    if let Some(column) = brush.column(g.xy(i)).filter(|c| c[0] < z - 0.25) {
+                        columns.entry(i).or_default().push(column);
+                    }
+                }
+            }
+        }
+        for (i, mut column) in columns {
+            // From the top down: what touches the rock above it belongs to it.
+            column.sort_by(|a, b| b[1].total_cmp(&a[1]));
+            let mut bottom = cells[i].level;
+            for [low, high] in column {
+                if high >= bottom - 1.0 { bottom = bottom.min(low); }
+            }
+            underside[i] = bottom;
         }
     }
     // Solid seen from above: rock where there is no floor below the overhang either.
@@ -870,13 +1035,31 @@ fn reconstruct(
                 return;
             }
             if z < c.level - 0.25 {
-                c.bed = c.bed.max(z)
+                // Inside the rock there is no floor.
+                if !(z > underside[i] - 0.25) { c.bed = c.bed.max(z) }
             } else if s.solid_bottom_z.is_some_and(|b| b < c.level - 0.25) {
                 below[i] = true
             } else {
                 buried[i] = true
             }
         })?
+    }
+    let mut passages = 0;
+    for i in 0..cells.len() {
+        let (c, gap) = (&cells[i], underside[i] - cells[i].bed);
+        if !solid[i] || !c.bed.is_finite() || !(gap >= MIN_PASSAGE && gap * 2.0 >= c.level - c.bed) {
+            continue;
+        }
+        // At the lip of a fall the sheet leaves the river: only level water runs on below a beam.
+        if !N8.iter().filter_map(|&(x, y)| g.offset(i, x, y).and_then(|j| level[j])).all(|l| (l - c.level).abs() < g.dx * 0.25) {
+            continue;
+        }
+        let [x, y] = g.xy(i);
+        // Hollows outside the map are not water.
+        if visibility.is_none_or(|vis| vis.cluster_at([x, y, c.bed + gap * 0.5]).is_some()) {
+            solid[i] = false;
+            passages += 1;
+        }
     }
     for i in 0..cells.len() {
         if cells[i].wet {
@@ -971,7 +1154,7 @@ fn reconstruct(
         }).collect();
         let mean: [f32; 3] =
             std::array::from_fn(|k| points.iter().map(|p| p[k]).sum::<f32>() / points.len() as f32);
-        Terminal { source: e.role < 0, reason: e.reason, position: mean, cells: points }
+        Terminal { source: e.role < 0, reason: e.reason, position: mean, cells: points, push: 0.0 }
     }).collect();
     debug.flow = (0..cells.len()).filter(|&i| {
         cells[i].wet && i % g.dims[0] as usize % 6 == 3 && i / g.dims[0] as usize % 6 == 3
@@ -979,7 +1162,8 @@ fn reconstruct(
         let p = g.xy(i);
         ([p[0], p[1], cells[i].level], cells[i].velocity)
     }).collect();
-    for e in &terminals {
+    let side_levels = side_source_levels(&g, &cells, &open, &terminals);
+    for (e, side_level) in terminals.iter().zip(side_levels) {
         if e.role == 0 {
             continue;
         }
@@ -991,13 +1175,27 @@ fn reconstruct(
             let depth = c.level - c.bed;
             let speed = e.speed.clamp(16.0, 128.0);
             c.exchange = -(e.role as f32) * (depth * speed / (dx * 2.0)).clamp(0.5, 64.0);
-            // A small step is enough to move deep water; a share of it would be a wall.
             c.target = if e.role < 0 {
-                c.level + (depth * 0.05).min(MAX_LIFT)
+                // Never lower than a drain would hold it.
+                c.level + side_level.map_or(lift(depth), |side: f32| side.min(lift(depth)).max(-fall(depth)))
             } else {
-                (c.level - (depth * 0.10).min(MAX_LIFT * 2.0)).min(e.head).max(c.bed)
+                (c.level - fall(depth)).min(e.head).max(c.bed)
             };
         }
+    }
+    // Water runs away from a source above its drain, which then pours all it can: what the drains cannot take
+    // fills the lower end like a bath. They never lower the water below their target, so more strength is safe.
+    let (inflow, outflow) = cells.iter().filter(|c| c.wet)
+        .fold((0.0f32, 0.0f32), |(i, o), c| (i + c.exchange.max(0.0), o - c.exchange.min(0.0)));
+    let level = drop < g.dx;
+    if !level && outflow > 0.0 && outflow < inflow * DRAIN_RESERVE {
+        let gain = inflow * DRAIN_RESERVE / outflow;
+        eprintln!("[RIVER PROMOTION] sources pour {inflow:.0}, drains take {outflow:.0}: drains strengthened {gain:.1}x");
+        for c in cells.iter_mut().filter(|c| c.wet && c.exchange < 0.0) { c.exchange *= gain }
+    }
+    for (shown, e) in debug.terminals.iter_mut().zip(terminals.iter().filter(|e| e.role != 0)) {
+        let pushes: Vec<f32> = e.lanes.iter().map(|&i| &cells[i]).filter(|c| c.wet).map(|c| c.target - c.level).collect();
+        shown.push = pushes.iter().sum::<f32>() / pushes.len().max(1) as f32;
     }
     let bold = mode != super::CONSERVATIVE;
     let blocker = if missing * 100 > authored && !bold {
@@ -1015,7 +1213,7 @@ fn reconstruct(
     if replace {
         debug.outcome = Outcome::River
     }
-    eprintln!("[RIVER PROMOTION] plan id={id} grid={:?} dx={dx} wet={} rocks={rocks} missing={missing} replace={replace}",g.dims,authored-missing-rocks);
+    eprintln!("[RIVER PROMOTION] plan id={id} grid={:?} dx={dx} wet={} rocks={rocks} passages={passages} under_blocks={hidden} missing={missing} replace={replace}",g.dims,authored-missing-rocks);
     Ok(Plan {
         id,
         corner: g.corner,
@@ -1028,13 +1226,35 @@ fn reconstruct(
             .map(|f| (f.surface, f.model, f.shader))
             .collect(),
         replace,
-        level: drop < g.dx,
+        level,
         steep,
         world_ranges: Vec::new(),
         inline_ranges: Vec::new(),
         source_water: None,
         flow: None,
+        movers: Default::default(),
     })
+}
+
+/// The solid brush models of the map, any of which an entity may move through a river.
+fn brush_models(bsp: &jka_assets::bsp::Bsp) -> Vec<Mover> {
+    (1..bsp.models.len()).filter_map(|model| {
+        let brushes = jka_assets::bsp::river::solid_brushes(bsp, model).ok()?;
+        if !(1..=MAX_MOVER_BRUSHES).contains(&brushes.len()) {
+            return None;
+        }
+        let edge = |pick: fn(f32, f32) -> f32, side: fn(&SolidBrush) -> [f32; 3]| -> [f32; 3] {
+            std::array::from_fn(|k| brushes.iter().map(|b| side(b)[k]).reduce(pick).unwrap_or(0.0))
+        };
+        let (low, high) = (edge(f32::min, |b| b.mins), edge(f32::max, |b| b.maxs));
+        let half: [f32; 3] = std::array::from_fn(|k| (high[k] - low[k]) * 0.5);
+        Some(Mover {
+            model: model as u32,
+            brushes: brushes.iter().map(|b| b.planes.iter().map(|&([x, y, z], d)| [x, y, z, d]).collect()).collect(),
+            center: std::array::from_fn(|k| (high[k] + low[k]) * 0.5),
+            radius: half.iter().map(|v| v * v).sum::<f32>().sqrt(),
+        })
+    }).collect()
 }
 
 pub(in crate::scene) fn build(
@@ -1066,9 +1286,12 @@ pub(in crate::scene) fn build(
             return Vec::new();
         }
     };
+    // Without them the rivers only miss what blocks hide.
+    let waters = jka_assets::bsp::river::water_brushes(bsp).unwrap_or_default();
     let mut plans = Vec::new();
+    let mut movers = None;
     let mut total = 0;
-    let map = Map { bodies, collision: &collision, brushes: &brushes, visibility: bsp.visibility.as_ref(), mode };
+    let map = Map { bodies, collision: &collision, brushes: &brushes, waters: &waters, visibility: bsp.visibility.as_ref(), mode };
     // Clear channels first, so aggressive never drops what conservative takes. Then
     // water sounds and effects mark the rivers players come to see; then the largest.
     let mut order: Vec<_> = bodies.iter().enumerate().filter(|(_, b)| b.candidate).collect();
@@ -1079,8 +1302,9 @@ pub(in crate::scene) fn build(
             continue;
         }
         match reconstruct(b, &map, ID_BIT | i as u64, &mut debug[i]) {
-            Ok(p) if total + p.cells.len() <= MAX_CELLS * 2 => {
+            Ok(mut p) if total + p.cells.len() <= MAX_CELLS * 2 => {
                 total += p.cells.len();
+                p.movers = std::sync::Arc::clone(movers.get_or_insert_with(|| std::sync::Arc::new(brush_models(bsp))));
                 plans.push(p)
             }
             Ok(_) => {

@@ -24,6 +24,16 @@ pub struct Cell {
     pub exchange: f32,
     pub target: f32,
 }
+/// A brush model of the map that may move in the water (`river_movers`).
+#[derive(Clone, Debug)]
+pub struct Mover {
+    pub model: u32,
+    /// Its solid brushes as planes in model space: inside where `dot(xyz, p) <= w`.
+    pub brushes: Vec<Vec<[f32; 4]>>,
+    /// A sphere around them.
+    pub center: [f32; 3],
+    pub radius: f32,
+}
 /// A river that runs without a simulation (`r_rivers 1`): its mesh in metres, height over `plane`.
 #[derive(Clone, Debug)]
 pub struct FlowSheet {
@@ -59,4 +69,6 @@ pub struct Plan {
     pub source_water: Option<SourceWater>,
     /// Draw this sheet as Source water. None: a simulated river, with `cells`.
     pub flow: Option<std::sync::Arc<FlowSheet>>,
+    /// The map's brush models, shared by its simulated rivers.
+    pub movers: std::sync::Arc<Vec<Mover>>,
 }

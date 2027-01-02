@@ -17,9 +17,12 @@
 //!   so no other runtime LOD writes these ranges;
 //! - a compute pass applies upstream's fade to the vertices of units in the
 //!   fade band, only when the eye or the distances change.
-//! With r_hmm 0 none of this exists: no pool, worker, pass or redirect.
+//! The relief strength (r_hmmGlobalScale) is live: resident units are rebuilt
+//! near to far while their old projection stays drawn.
+//! On a map loaded without mesh relief none of this exists: no pool, worker,
+//! pass or redirect.
 use super::patch_lod::upload_batch_range;
-use crate::renderer::{WorldBatch, WorldGpu};
+use crate::renderer::{GpuCullRecord, WorldBatch, WorldGpu};
 use crate::scene::{GpuVertex, HmmBuilder, HmmFadeRecord, HmmMesh, PreparedHmm};
 use glam::Vec3;
 use std::collections::HashMap;
@@ -131,6 +134,7 @@ impl Pool {
 struct Request {
     unit: u32,
     generation: u32,
+    scale: f32,
     variants: Vec<Vec<GpuVertex>>,
 }
 
@@ -172,7 +176,7 @@ impl Worker {
                         .par_iter()
                         .map(|request| {
                             crate::thread_activity::label_rayon_worker();
-                            builder.build(request.unit as usize, &request.variants)
+                            builder.build(request.unit as usize, &request.variants, request.scale)
                         })
                         .collect::<Vec<_>>();
                     if worker_cancel.load(Ordering::Acquire) {
@@ -323,6 +327,11 @@ pub(in crate::renderer) struct HmmStream {
     fade: Fade,
     dispatch: Option<[u32; 2]>,
     scratch: Vec<u32>,
+    /// Live r_hmmGlobalScale the units are built with.
+    scale: f32,
+    /// Farthest relief reaches from the authored surface at scale 1.
+    unit_margin: f32,
+    /// The same at `scale`; every world batch's bounds include it.
     pub(in crate::renderer) margin: f32,
 }
 
@@ -347,7 +356,7 @@ impl HmmStream {
             })
             .collect::<Vec<_>>();
         let surface_units = prepared.surface_units.clone();
-        let margin = prepared.margin;
+        let unit_margin = prepared.margin;
         let worker = match Worker::spawn(HmmBuilder::new(prepared)) {
             Ok(worker) => worker,
             Err(error) => {
@@ -389,7 +398,9 @@ impl HmmStream {
             fade,
             dispatch: None,
             scratch: Vec::new(),
-            margin,
+            scale: 1.0,
+            unit_margin,
+            margin: unit_margin,
         })
     }
 
@@ -715,6 +726,98 @@ impl HmmStream {
         self.geometry_in_plan[geometry] && !self.geometry_authored[geometry].is_empty()
     }
 
+    /// Rebuild every resident unit from the current vertices and scale as it stays
+    /// in reach. The current projections keep drawing until the replacements land.
+    fn rebuild_units(&mut self) {
+        for unit in &mut self.units {
+            unit.generation = unit.generation.wrapping_add(1);
+            unit.pending = None;
+            unit.deferred = false;
+            unit.stale = unit.blocks.is_some();
+        }
+        self.residency_eye = None;
+    }
+
+    /// r_hmmGlobalScale changed: move every culling bound by the change of the
+    /// relief margin, then rebuild.
+    fn set_scale(&mut self, queue: &wgpu::Queue, world: &mut WorldGpu, scale: f32) {
+        let scale = if scale.is_finite() { scale.clamp(0.0, 8.0) } else { 1.0 };
+        if scale == self.scale {
+            return;
+        }
+        let margin = self.unit_margin * scale;
+        // Bounds only grow: the old, larger projections stay drawn until replaced,
+        // and slightly large bounds cost next to nothing. The next load resets them.
+        let delta = margin - self.margin;
+        self.scale = scale;
+        if delta > 0.0 {
+            self.margin = margin;
+            let batches = world.coarse_batches.iter_mut()
+                .chain(world.full_batches.iter_mut())
+                .chain(world.auto4_batches.iter_mut());
+            for batch in batches.filter(|batch| !batch.is_inline_entity) {
+                for axis in 0..3 {
+                    batch.bounds_min[axis] -= delta;
+                    batch.bounds_max[axis] += delta;
+                }
+                // Water never carries relief, and its record keeps its own bounds.
+                if batch.source.water {
+                    continue;
+                }
+                let [a, b, c] = batch.bounds_min;
+                let [d, e, f] = batch.bounds_max;
+                queue.write_buffer(
+                    &world.cull_records_buffer,
+                    u64::from(batch.cull_index) * std::mem::size_of::<GpuCullRecord>() as u64
+                        + std::mem::offset_of!(GpuCullRecord, minimum) as u64,
+                    bytemuck::cast_slice(&[a, b, c, 0.0, d, e, f, 0.0]),
+                );
+            }
+            for (surface, &unit) in self.surface_units.iter().enumerate() {
+                if unit == NONE {
+                    continue;
+                }
+                if let Some(surface) = world.legacy_dlight_surfaces.get_mut(surface) {
+                    for axis in 0..3 {
+                        surface.bounds_min[axis] -= delta;
+                        surface.bounds_max[axis] += delta;
+                    }
+                }
+            }
+            world.legacy_dlight.surfaces_changed();
+        }
+        self.rebuild_units();
+    }
+
+    /// Index copies currently drawn, by their first index (`relief_runs`).
+    pub(in crate::renderer) fn drawn_copies(&self) -> HashMap<u32, u32> {
+        self.contents.iter().enumerate()
+            .filter_map(|(id, content)| content.copy.as_ref().map(|copy| (copy.start, id as u32)))
+            .collect()
+    }
+
+    /// Index ranges of one copy that hold relief, without its authored triangles.
+    pub(in crate::renderer) fn relief_runs(&self, copy: u32) -> Vec<Range<u32>> {
+        let mut runs = Vec::<Range<u32>>::new();
+        let Some(content) = self.contents.get(copy as usize) else { return runs };
+        let Some(mut at) = content.copy.as_ref().map(|copy| copy.start) else { return runs };
+        for segment in &content.segments {
+            let block = (segment.unit != NONE)
+                .then(|| self.units[segment.unit as usize].blocks.as_ref())
+                .flatten()
+                .and_then(|blocks| blocks.get(segment.variant as usize));
+            let count = block.map_or(segment.count, |block| block.indices.len() as u32);
+            if block.is_some() {
+                match runs.last_mut() {
+                    Some(last) if last.end == at => last.end += count,
+                    _ => runs.push(at..at + count),
+                }
+            }
+            at += count;
+        }
+        runs
+    }
+
     /// Distance from the eye to a unit's authored bounds (relief stays within them plus the margin).
     fn bounds_distance(eye: Vec3, min: Vec3, max: Vec3) -> (f32, f32) {
         let near = eye.clamp(min, max).distance(eye);
@@ -832,7 +935,7 @@ impl HmmStream {
                     continue;
                 }
                 let generation = unit.generation;
-                let request = Request { unit: index as u32, generation, variants };
+                let request = Request { unit: index as u32, generation, scale: self.scale, variants };
                 if self.worker.sender.as_ref().is_some_and(|sender| sender.send(request).is_ok()) {
                     self.units[index].pending = Some(generation);
                     pending += 1;
@@ -1113,13 +1216,14 @@ impl Fade {
 }
 
 /// Per frame, after AUTO 4 and the other LOD updates: stream units, redirect
-/// draws and queue the fade. `settings` are the live r_hmmDistance and
-/// r_hmmFadeDistance.
-pub(in crate::renderer) fn update(queue: &wgpu::Queue, world: &mut WorldGpu, eye: Vec3, settings: [f32; 2]) {
+/// draws and queue the fade. `settings` are `VideoSettings::hmm_relief`.
+pub(in crate::renderer) fn update(queue: &wgpu::Queue, world: &mut WorldGpu, eye: Vec3, settings: [f32; 3]) {
     let Some(mut stream) = world.hmm.take() else {
         return;
     };
-    stream.step(queue, world, eye, settings);
+    let [distance, fade, scale] = settings;
+    stream.set_scale(queue, world, scale);
+    stream.step(queue, world, eye, [distance, fade]);
     world.hmm = Some(stream);
 }
 
@@ -1132,19 +1236,12 @@ pub(in crate::renderer) fn auto4_geometry_changed(world: &mut WorldGpu, geometry
 }
 
 /// Hook after the authored world vertices changed (static AO): resident
-/// projections interpolated the old values, so rebuild them as they stay in
-/// reach. The current projections keep drawing until the replacements land.
+/// projections interpolated the old values.
 pub(in crate::renderer) fn invalidate_vertices(world: &mut WorldGpu) {
     let Some(stream) = world.hmm.as_mut() else {
         return;
     };
-    for unit in &mut stream.units {
-        unit.generation = unit.generation.wrapping_add(1);
-        unit.pending = None;
-        unit.deferred = false;
-        unit.stale = unit.blocks.is_some();
-    }
-    stream.residency_eye = None;
+    stream.rebuild_units();
 }
 
 /// Hook for rebuilt batch tables (shader remaps).

@@ -33,7 +33,7 @@ const ESTIMATED: &[(&str, CostLevel)] = &[
     ("r_dynamicLights", High),
     ("r_rtSamples", High),
     ("r_reflectionQuality", High),
-    ("r_hmm", High),
+    ("r_relief", High),
     ("r_reef", High),
     ("r_seabed", Medium),
     ("r_lavaBloom", Medium),
@@ -42,7 +42,6 @@ const ESTIMATED: &[(&str, CostLevel)] = &[
     ("Anti-aliasing", Medium),
     ("r_dlssModel", Medium),
     ("r_pbr", Medium),
-    ("r_pom", Medium),
     ("r_ambientOcclusion", Medium),
     ("r_localLightShadows", Medium),
     ("r_playerShadowMaxLights", Medium),
@@ -56,6 +55,7 @@ const ESTIMATED: &[(&str, CostLevel)] = &[
     ("r_underwaterReflections", Medium),
     ("r_waterFrozen", Medium),
     ("r_snowGround", Medium),
+    ("r_deepSnow", Medium),
     ("r_sandGround", Medium),
     ("r_autoDetailTextures", Low),
     ("r_textureMode", Low),
@@ -83,9 +83,8 @@ const ESTIMATED: &[(&str, CostLevel)] = &[
 ];
 
 pub(super) fn gpu_cost(label: &str, cvar: &str) -> Option<Cost> {
-    let key = if cvar.is_empty() { label } else { cvar };
     let find = |table: &[(&str, CostLevel)], measured| {
-        table.iter().find(|(name, _)| *name == key).map(|&(_, level)| Cost { level, measured })
+        table.iter().find(|(name, _)| *name == label || (!cvar.is_empty() && *name == cvar)).map(|&(_, level)| Cost { level, measured })
     };
     find(MEASURED, true).or_else(|| find(ESTIMATED, false))
 }
@@ -104,7 +103,7 @@ pub(super) fn latch_reload(latch: LatchScope) -> Reload {
 pub(super) fn pending_reload(key: &str) -> Reload {
     match key {
         "picmip" | "texture_compression" | "patch_subdivisions" | "hmm" | "gen_normal_maps" | "float_lightmap"
-        | "glass_promotion" | "pbr" | "asset_overrides" => Reload::Map,
+        | "glass_promotion" | "pbr" | "asset_overrides" | "cvar:r_deepsnow" | "cvar:r_deepsnowdrifts" => Reload::Map,
         "grass" | "md3_auto_lod" | "gpu_driven" | "world_gi" | "dynamic_gi" => Reload::MapToEnable,
         "reflections" => Reload::MapToRaise,
         "render_backend" | "gpu_adapter" | "display_mode" | "resolution" | "hdr_output" => Reload::Renderer,

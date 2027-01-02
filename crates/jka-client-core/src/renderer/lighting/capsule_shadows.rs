@@ -1174,6 +1174,7 @@ impl CapsuleShadows {
         sun_depth: &wgpu::TextureView,
         sun_sky: &wgpu::TextureView,
         map_cameras: Option<&crate::renderer::lighting::entity_shadows::EntityShadowState>,
+        deep_snow: &crate::renderer::deep_snow::DeepSnowBinding,
     ) {
         if width == 0 || height == 0 {
             return;
@@ -1334,6 +1335,7 @@ impl CapsuleShadows {
                     resource: wgpu::BindingResource::TextureView(&m.atlas.as_ref().unwrap().1),
                 });
             }
+            entries.extend(deep_snow.receiver_entries(19));
             let mut evaluate_entries = entries.clone();
             evaluate_entries.push(wgpu::BindGroupEntry {
                 binding: 10,
@@ -1755,8 +1757,8 @@ impl Gpu {
     }
 }
 
-const MAPS_EVALUATE_BINDINGS: &[u32] = &[0,1,3,4,5,6,8,9,10,12,13,14];
-const MAPS_COMPOSITE_BINDINGS: &[u32] = &[0,1,3,4,5,7,8,9,11,12,13,14];
+const MAPS_EVALUATE_BINDINGS: &[u32] = &[0,1,3,4,5,6,8,9,10,12,13,14,19,20,21,22];
+const MAPS_COMPOSITE_BINDINGS: &[u32] = &[0,1,3,4,5,7,8,9,11,12,13,14,19,20,21,22];
 const MAPS_GATHER_BINDINGS: &[u32] = &[0,10,15,16,17,18];
 
 /// Character shadow-map GPU state: layouts, the evaluate/gather/composite
@@ -1801,6 +1803,10 @@ impl MapsGpu {
             entry(12, stage, storage),
             entry(13, stage, storage),
             entry(14, stage, texture(wgpu::TextureSampleType::Depth, false)),
+            entry(19, stage, uniform),
+            entry(20, stage, texture(wgpu::TextureSampleType::Float { filterable: false }, false)),
+            entry(21, stage, texture(wgpu::TextureSampleType::Float { filterable: false }, false)),
+            entry(22, stage, texture(wgpu::TextureSampleType::Float { filterable: false }, false)),
         ];
         let compute = wgpu::ShaderStages::COMPUTE;
         let fragment = wgpu::ShaderStages::FRAGMENT;

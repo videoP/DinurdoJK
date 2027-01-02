@@ -223,9 +223,10 @@ impl Renderer {
         // (for open sky over the water) before rain takes them, and the lightgrid
         // for the water no sun reaches.
         let floor = std::array::from_fn(|c| map.source_map_lighting.minlight[c].max(map.source_map_lighting.ambient[c]).max(0.0));
-        let water_field = crate::renderer::lighting::water_caustics::build_field(
+        let mut water_field = crate::renderer::lighting::water_caustics::build_field(
             &map.water_brush_bounds, map.weather_occlusion.as_ref().map(|job| job.source()),
             map.static_light_grid.as_ref(), floor, map.sun.is_none());
+        if let Some(field) = &mut water_field { field.mark_sea(&map.water_bodies); }
         if self.shadow_resources.water_caustics.install(&self.device, &self.queue, water_field) {
             self.rebuild_weather_surface_receiver_bind_group();
         }
@@ -322,7 +323,8 @@ impl Renderer {
         let sun_shadows = self.cascaded_shadow_mode == crate::renderer::DynamicShadowsMode::EntityMap
             || (self.cascaded_shadow_mode.is_csm() && self.sun_shadows_possible(map.sun.is_some(), map_sky));
         let has_lamps = !map.lights.is_empty() || !map.static_bake_lights.is_empty();
-        let mut initial_shader_variant = self.world_shader_variant_key_for_map(source_map, sun_shadows, has_lamps);
+        let mut initial_shader_variant = self.world_shader_variant_key_for_map(source_map, sun_shadows, has_lamps,
+            map.batches.iter().any(|batch| batch.height_texture.is_some()));
         // The incoming BSP's sun is not installed in self.world yet.
         initial_shader_variant.baked_sun_relight |= self.baked_sun_removal > 0.0 || self.baked_sun_removal_auto || self.baked_sun_removal_contour
             && !source_map && map.sun.is_some();
@@ -472,6 +474,7 @@ impl Renderer {
         // Whether this map has a sun decides if the sun shadow maps run.
         self.sync_cached_sun_preview_shadows();
         self.marine_fish.reseed();
+        self.sync_water_kinds();
         self.ensure_ocean();
         // Start the promoted water's pipelines now, so the map does not open on its authored water.
         self.request_ocean_pipelines();
@@ -624,24 +627,17 @@ impl Renderer {
     /// Legacy fog in their own shaders. Runs whenever fog settings or map fog change,
     /// alongside the legacy fog control upload; nothing is checked per frame.
     pub(in crate::renderer) fn sync_self_legacy_fog(&mut self) {
-        let fog = self.weather.fog.legacy_self_fog().map_or_else(
-            EntityLegacyFog::default,
-            |(color_depth, params)| EntityLegacyFog {
-                color_depth,
-                params,
-            },
-        );
         // Entities inside a local brush fog (TaystJK R_ComputeFogNum): flagged by
         // params.w, never by params.x, because FX/glass shaders share this
         // uniform and read x as the global self-fog mode (a mode-3 value fogged
         // saber blades and sprites to black).
-        // Grass keeps the unchanged `fog` above; it fogs from its own slots.
-        let (entity_fog, entity_local_fogs) = match (fog.params[0] > 0.5, self.weather.fog.legacy_entity_local_fog()) {
-            (false, Some((scale, count, volumes))) => (
+        // Grass fogs from its own slots.
+        let (entity_fog, entity_local_fogs) = match self.weather.fog.legacy_entity_local_fog() {
+            Some((scale, count, volumes)) => (
                 EntityLegacyFog { color_depth: [0.0, 0.0, 0.0, 1.0], params: [0.0, scale, count as f32, 1.0] },
                 volumes,
             ),
-            _ => (fog, [[0.0; 4]; 48]),
+            None => (EntityLegacyFog::default(), [[0.0; 4]; 48]),
         };
         let scene_format = self.scene_format();
         let samples = self.msaa_samples;
@@ -660,14 +656,13 @@ impl Renderer {
                 .as_ref()
                 .and_then(|world| world.grass.as_ref())
                 .is_some_and(GrassMapGpu::has_local_fog);
-        let mut grass_fog_params = fog.params;
-        grass_fog_params[2] = self.weather.fog.legacy_local_fog_scale();
+        let grass_fog_params = [0.0, 0.0, self.weather.fog.legacy_local_fog_scale(), 0.0];
         self.grass_renderer.set_legacy_fog(
             &self.device,
             &self.queue,
             scene_format,
             samples,
-            fog.color_depth,
+            [0.0; 4],
             grass_fog_params,
             grass_local_fog_enabled,
         );
@@ -758,6 +753,7 @@ impl Renderer {
     pub(in crate::renderer) fn unload_map(&mut self) {
         self.reset_ponlai_cached_world();
         self.reset_ninja_blood_media();
+        self.release_rage_flames();
         self.grass_renderer.clear_interactions();
         self.collision_world_job = None;
         self.clear_live_rivers();

@@ -20,10 +20,13 @@ LAB = Path(__file__).resolve().parent
 ROOT = LAB.parents[1]
 CLIENT = ROOT / "crates/jka-client-core/src"
 MODULES = {
-    name: CLIENT / f"scene/hmm/{name}.rs" for name in ("algorithm", "source", "project", "simplify")
+    name: CLIENT / f"scene/hmm/{name}.rs" for name in ("algorithm", "source", "project", "simplify", "normal")
 }
 MODULES["generated_height"] = CLIENT / "materials/generated_height.rs"
-LIBRARIES = ("spade", "glam", "meshopt", "bytemuck", "image")
+MODULES["vision_normal"] = CLIENT / "materials/vision_normal.rs"
+MODULES["maps"] = LAB / "maps.rs"
+LIBRARIES = ("spade", "glam", "meshopt", "bytemuck", "image", "rayon")
+STATIC = LAB / "static version"
 SAMPLES = {
     "/sample/ribs": ("assets1.pk3", "textures/quicktrip/qt_wall_insets.jpg"),
     "/sample/crate": ("assets8_pbr1.pk3", "textures/desert/crate2_lid_nh.tga"),
@@ -34,6 +37,38 @@ SETTINGS = {
 }
 UPLOAD_LIMIT = 32 * 1024 * 1024
 NO_WINDOW = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+
+
+def corpus(folders):
+    """Index just the companions of the manifest. Never extract an archive."""
+    materials = json.loads((STATIC / "JKA_HMM_Corpus/hmm-corpus.json").read_text())["materials"]
+    entries = {}
+    wanted = {}
+    for index, material in enumerate(materials):
+        shader = material["key"].split("/", 1)[1]
+        diffuse = STATIC / material["inputs"]["diffuse"]
+        for key in ("key", "selected", "normalConfirmed", "inputs"):
+            material.pop(key, None)
+        material.update(shader=shader, diffuse=f"/input/{index}/{diffuse.name}")
+        entries[material["diffuse"]] = (diffuse, None)
+        for kind in ("nh", "n"):
+            for ext in ("tga", "png", "jpg"):
+                wanted[f"{shader}_{kind}.{ext}".lower()] = (index, kind)
+    for folder in folders:
+        for pack in sorted(folder.glob("*pbr*.pk3"), reverse=True):
+            try:
+                with zipfile.ZipFile(pack) as archive:
+                    for item in archive.infolist():
+                        match = wanted.get(item.filename.lower())
+                        if match and item.file_size <= UPLOAD_LIMIT:
+                            index, kind = match
+                            if kind not in materials[index]:
+                                route = f"/input/{index}/{Path(item.filename).name}"
+                                entries[route] = (pack, item.filename)
+                                materials[index][kind] = route
+            except (OSError, zipfile.BadZipFile) as error:
+                print(f"Skipping {pack}: {error}")
+    return materials, entries
 
 
 class Mesher:
@@ -47,7 +82,7 @@ class Mesher:
         # Match the Cargo fingerprints of one game build. The profile can
         # contain old non-LTO rlibs with the same crate name.
         fingerprints = self.profile / ".fingerprint"
-        builds = sorted(fingerprints.glob("DinurdoJK-*/bin-DinurdoJK.json"),
+        builds = sorted(fingerprints.glob("jka-client-core-*/lib-jka_client_core.json"),
                         key=lambda path: path.stat().st_mtime_ns, reverse=True)
         for build in builds:
             dependencies = {name: digest.to_bytes(8, "little").hex()
@@ -63,7 +98,7 @@ class Mesher:
                         break
             if len(libraries) == len(LIBRARIES):
                 return libraries
-        raise RuntimeError("No compatible game dependencies in target/fast. Run .\\build.ps1 -Fast first.")
+        raise RuntimeError(r"No compatible game dependencies. Run .\build.ps1 -Fast -Output C:\Games\JK first.")
 
     def prepare(self):
         with self.lock:
@@ -79,7 +114,7 @@ class Mesher:
             declarations = "\n".join(f'#[path = "{path.as_posix()}"] mod {name};' for name, path in MODULES.items())
             source = adapter.read_text(encoding="utf-8").replace("// SHARED_MODULES", declarations)
             command = ["rustc", "-", "--crate-name", "hmm_lab", "--edition=2024", "-Adead_code",
-                       "-Copt-level=2", "-Cpanic=abort", "-Clto=thin", "-Cdebuginfo=0",
+                       "-Copt-level=2", "-Cpanic=abort", "-Cdebuginfo=0",
                        "-L", f"dependency={deps}", "-o", str(self.executable)]
             for name, path in libraries.items():
                 command.extend(("--extern", f"{name}={path}"))
@@ -124,12 +159,42 @@ class LabHandler(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = urllib.parse.urlsplit(self.path).path
-        if path == "/":
-            self.send_data((LAB / "index.html").read_bytes(), "text/html; charset=utf-8")
+        if path in ("/", "/index.html"):
+            html = (STATIC / "index.html").read_bytes()
+            self.send_data(html.replace(b'<html ', b'<html data-native="1" ', 1), "text/html; charset=utf-8")
+        elif path == "/lab.css":
+            self.send_data((STATIC / "lab.css").read_bytes(), "text/css")
+        elif path in ("/lab.js", "/compare.js", "/preview.js", "/browser.js", "/shape-metrics.js", "/maps.js", "/catalog.js"):
+            self.send_data((STATIC / path[1:]).read_bytes(), "text/javascript; charset=utf-8")
+        elif path == "/corpus":
+            self.send_data(json.dumps(self.server.materials).encode(), "application/json")
+        elif path in self.server.entries:
+            file, name = self.server.entries[path]
+            try:
+                if name:
+                    with zipfile.ZipFile(file) as archive:
+                        data = archive.read(name)
+                else:
+                    data = file.read_bytes()
+                self.send_data(data, "application/octet-stream")
+            except (OSError, KeyError, zipfile.BadZipFile):
+                self.send_error(404, "Input unavailable. Check the corpus and restart the lab.")
+        elif path in ("/experiments", "/experiments/"):
+            self.send_response(302)
+            self.send_header("Location", "/?benchmark")
+            self.end_headers()
+        elif path == "/benchmark-results.json":
+            self.send_data((STATIC / path[1:]).read_bytes(), "application/json")
+        elif path.startswith("/JKA_HMM_Corpus/"):
+            file = (STATIC / path[1:]).resolve()
+            if file.is_relative_to(STATIC / "JKA_HMM_Corpus") and file.is_file():
+                self.send_data(file.read_bytes(), "application/octet-stream")
+            else:
+                self.send_error(404)
         elif path == "/standalone.html":
             self.send_data((LAB / "standalone.html").read_bytes(), "text/html; charset=utf-8")
         elif path == "/viewer.js":
-            self.send_data((LAB / "viewer.js").read_bytes(), "text/javascript; charset=utf-8")
+            self.send_data((LAB / path[1:]).read_bytes(), "text/javascript; charset=utf-8")
         elif path in ("/vendor/three.module.min.js", "/vendor/OrbitControls.js"):
             self.send_data((LAB / path.lstrip("/")).read_bytes(), "text/javascript; charset=utf-8")
         elif path == "/sample/demo":
@@ -152,7 +217,7 @@ class LabHandler(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self):
         url = urllib.parse.urlsplit(self.path)
-        if url.path != "/mesh":
+        if url.path not in ("/map", "/field", "/mesh"):
             self.send_error(404)
             return
         origin = self.headers.get("Origin")
@@ -162,22 +227,28 @@ class LabHandler(http.server.BaseHTTPRequestHandler):
         params = urllib.parse.parse_qs(url.query)
         try:
             length = int(self.headers.get("Content-Length", "0"))
-            if not 0 < length <= UPLOAD_LIMIT:
+            limit = 4096 * 4096 * 4 + 12 if url.path == "/field" else UPLOAD_LIMIT
+            if not 0 < length <= limit:
                 self.send_error(413, "Choose an image under 32 MiB.")
                 return
             image = self.rfile.read(length)
             executable = self.server.mesher.prepare()
-            args = [params.get(key, [default])[0] for key, default in SETTINGS.items()]
+            if url.path == "/map":
+                args = ["map", params["method"][0], params.get("format", ["auto"])[0], params.get("shader", [""])[0]]
+            elif url.path == "/field":
+                args = ["field", params["channel"][0], params["size"][0]]
+            else:
+                args = [params.get(key, [default])[0] for key, default in SETTINGS.items()]
             result = subprocess.run([str(executable), *args], input=image, capture_output=True,
                                     timeout=45, creationflags=NO_WINDOW)
             if result.returncode:
                 message = result.stderr.decode(errors="replace").strip() or "Mesher exited unexpectedly."
-                self.send_error(422, message)
+                self.send_error(422, "Could not process input", message)
             else:
                 self.send_data(result.stdout, "application/octet-stream")
         except subprocess.TimeoutExpired:
             self.send_error(504, "Meshing timed out. Try a smaller heightmap, filter radius, or triangle budget.")
-        except (ValueError, OSError, RuntimeError) as error:
+        except (KeyError, ValueError, OSError, RuntimeError) as error:
             print(error, flush=True)
             self.send_error(500, "Could not run the mesher. See the server terminal for details.")
 
@@ -197,6 +268,7 @@ def main():
     with http.server.ThreadingHTTPServer(("127.0.0.1", args.port), LabHandler) as server:
         server.mesher = mesher
         server.assets = [*args.assets, ROOT / "base", Path("C:/Games/JK Assets/JKA/base")]
+        server.materials, server.entries = corpus(server.assets)
         server.demo = demo_image()
         url = f"http://127.0.0.1:{server.server_port}/"
         print(f"HMM Lab · {url}", flush=True)

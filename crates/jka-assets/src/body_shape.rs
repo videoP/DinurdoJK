@@ -25,6 +25,8 @@ pub struct BodyShapeParams {
     pub hands: f32,
     pub calves: f32,
     pub feet: f32,
+    /// Head size around the skull joint. Always the model's own on a young body.
+    pub head: f32,
     /// Nose size and width, mouth size, lip fullness, eye size and spacing,
     /// chin width and cheekbones. Same order as the Antonia face grid.
     pub face: [f32; 8],
@@ -36,7 +38,7 @@ impl Default for BodyShapeParams {
     fn default() -> Self {
         Self {
             muscle: 0.5, weight: 0.5, height: 0.5, belly: 0.0, waist: 0.5, hips: 0.5, thighs: 0.5,
-            shoulders: 0.5, torso: 0.5, arms: 0.5, hands: 0.5, calves: 0.5, feet: 0.5, face: [0.5; 8], age: 0.5,
+            shoulders: 0.5, torso: 0.5, arms: 0.5, hands: 0.5, calves: 0.5, feet: 0.5, head: 0.5, face: [0.5; 8], age: 0.5,
         }
     }
 }
@@ -74,9 +76,20 @@ impl BodyShapeParams {
             hands: clamp(self.hands, own.hands),
             calves: clamp(self.calves, own.calves),
             feet: clamp(self.feet, own.feet),
+            head: if age < 0.5 { own.head } else { clamp(self.head, own.head) },
             face: self.face.map(|v| clamp(v, 0.5)),
             age,
         }
+    }
+
+    /// Size of the head against the model's own, 0.85..1.15. A body below its
+    /// authored height takes less of the enlargement: its head already looks
+    /// larger, and the proportions stay adult.
+    pub fn head_scale(self) -> f32 {
+        let p = self.clamped();
+        let size = 2.0 * p.head - 1.0;
+        let size = if size > 0.0 { size * (2.0 * p.height).min(1.0) } else { size };
+        1.0 + 0.15 * size
     }
 
     /// How soft the stomach is, on the body fat scale. A round belly moves too,
@@ -106,6 +119,8 @@ pub struct BodyShapeBinding {
     shaped: Vec<[f32; 3]>,
     parents: Vec<Option<usize>>,
     source_baseline: bool,
+    /// What a hat on this head is scaled by.
+    pub head_scale: f32,
 }
 
 impl BodyShapeBinding {
@@ -113,6 +128,7 @@ impl BodyShapeBinding {
         gla: &GlaAnimation,
         original: Option<&[[f32; 3]]>,
         shaped: &[[f32; 3]],
+        head_scale: f32,
     ) -> Result<Self, String> {
         let n = gla.skeleton.len();
         if shaped.len() != n || original.is_some_and(|p| p.len() != n) {
@@ -131,6 +147,7 @@ impl BodyShapeBinding {
             original: rest,
             shaped: shaped.to_vec(),
             source_baseline: original.is_some(),
+            head_scale,
             parents: (0..n)
                 .map(|i| crate::skeleton::anatomical_parent(&gla.skeleton, i))
                 .collect(),
@@ -354,6 +371,16 @@ mod tests {
     }
 
     #[test]
+    fn head_scale_stays_adult() {
+        let scale = |head, height, age| BodyShapeParams { head, height, age, ..Default::default() }.head_scale();
+        assert_eq!(scale(0.5, 0.5, 0.5), 1.0);
+        assert!((scale(1.0, 0.5, 0.5) - 1.15).abs() < 1e-6);
+        assert!((scale(0.0, 0.0, 0.5) - 0.85).abs() < 1e-6);
+        assert_eq!(scale(1.0, 0.0, 0.5), 1.0);
+        assert_eq!(scale(1.0, 1.0, 0.4), 1.0);
+    }
+
+    #[test]
     fn proportion_binding_scales_animation_translation_and_quantized_rotations() {
         let gla = crate::skeleton::humanoid_reference(crate::skeleton::HumanoidRig::Jka53);
         let original: Vec<[f32; 3]> = gla
@@ -371,7 +398,7 @@ mod tests {
                 m[k][3] = original[i][k] * 0.13 + (i % 3) as f32 * 0.1;
             }
         }
-        let binding = BodyShapeBinding::new(&gla, None, &shaped).unwrap();
+        let binding = BodyShapeBinding::new(&gla, None, &shaped, 1.0).unwrap();
         let output = binding.retarget(&gla, &pose).unwrap();
         for j in 0..original.len() {
             if let Some(p) = crate::skeleton::anatomical_parent(&gla.skeleton, j) {
@@ -389,7 +416,7 @@ mod tests {
                 );
             }
         }
-        let unchanged = BodyShapeBinding::new(&gla, None, &original).unwrap();
+        let unchanged = BodyShapeBinding::new(&gla, None, &original, 1.0).unwrap();
         assert_eq!(unchanged.retarget(&gla, &pose).unwrap(), pose);
     }
 }

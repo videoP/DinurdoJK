@@ -8,6 +8,7 @@
 //! anchors are compiled once at model registration; runtime
 //! work is then only a handful of damped points plus masked offsets.
 
+use crate::renderer::Ghoul2GpuVertex;
 use jka_assets::ghoul2::{
     transform_point, GlaAnimation, Ghoul2SkinnedSurface, GlmModel, GlmSurface, GlmVertex,
     Matrix3x4,
@@ -39,6 +40,28 @@ const SIZE_TRAVEL_PER_UNIT: f32 = 0.15;
 /// follows. It fades in below the glute center, is full at one region radius and
 /// gone at two.
 const THIGH_SHARE: f32 = 0.35;
+/// Dinurdo input extension: how hard a landing foot throws the glute of its own
+/// side down, walking and running. Total velocity, in units per 60 Hz step.
+const FOOTFALL_KICK: [f32; 2] = [0.7, 1.3];
+/// Time a landing takes to come up through the leg.
+const FOOTFALL_KICK_SECONDS: f32 = 0.05;
+/// Dinurdo input extension: stiffness of a glute whose leg carries the body.
+const STANCE_STIFFNESS: f32 = 2.5;
+/// Time a glute takes to tense up after its foot lands, and to let go after the
+/// other one does.
+const STANCE_RAMP_SECONDS: f32 = 0.10;
+/// A leg without a later step lets go over this span, so a stop relaxes.
+const STANCE_END_SECONDS: [f32; 2] = [0.6, 0.8];
+/// Dinurdo input extension: the chest muscle under a breast ends on the upper arm,
+/// so raising the arm moves where the breast rests. Height of the upper arm against
+/// the chest, -1 hanging to 1 overhead, where that starts and is full. Walking and
+/// running stay below the start.
+const ARM_RAISE: [f32; 2] = [-0.5, 0.8];
+/// Rest shift of a fully raised arm, outward (with the arm straight out) and up, in
+/// JKA units before the region response.
+const ARM_PULL: [f32; 2] = [0.8, 0.7];
+/// Stiffness of a breast under a fully raised arm.
+const ARM_STIFFNESS: f32 = 1.4;
 /// Glute region center height above the rear-protrusion apex (JKA units).
 const GLUTE_APEX_CENTER_OFFSET: f32 = 0.8;
 /// Samples within this depth of the most-protruding one define the apex.
@@ -79,13 +102,15 @@ pub struct JiggleRemeshTuning {
     /// `customization/body/shapes.bin` was baked for.
     pub breast_size: f32,
     pub glute_size: f32,
+    /// Depth of the rear center seam, from the original fit to form-fitting.
+    pub glute_crease: f32,
     /// 0 natural, 0.5 the model's own, 1 round and lifted.
     pub breast_shape: f32,
 }
 
 impl Default for JiggleRemeshTuning {
     fn default() -> Self {
-        Self { body_shape: Default::default(), breast_size: 0.0, glute_size: 0.0, breast_shape: 0.5 }
+        Self { body_shape: Default::default(), breast_size: 0.0, glute_size: 0.0, glute_crease: 0.0, breast_shape: 0.5 }
     }
 }
 
@@ -100,6 +125,7 @@ impl JiggleRemeshTuning {
             body_shape,
             breast_size: clamp(self.breast_size, -2.0, 3.0),
             glute_size: clamp(self.glute_size, -2.0, 4.0),
+            glute_crease: clamp(self.glute_crease, 0.0, 1.0),
             breast_shape: if self.breast_shape.is_finite() { self.breast_shape.clamp(0.0, 1.0) } else { 0.5 },
         }
     }
@@ -111,8 +137,8 @@ impl JiggleRemeshTuning {
             let shape = tuning.body_shape;
             let bytes = [
                 shape.muscle, shape.weight, shape.height, shape.belly, shape.waist, shape.hips, shape.thighs, shape.age,
-                shape.shoulders, shape.torso, shape.arms, shape.hands, shape.calves, shape.feet,
-                tuning.breast_size, tuning.glute_size, tuning.breast_shape,
+                shape.shoulders, shape.torso, shape.arms, shape.hands, shape.calves, shape.feet, shape.head,
+                tuning.breast_size, tuning.glute_size, tuning.breast_shape, tuning.glute_crease,
             ].into_iter().chain(shape.face).flat_map(f32::to_le_bytes).collect::<Vec<_>>();
             jka_assets::body_shape::model_fingerprint(&bytes)
         })
@@ -178,6 +204,58 @@ fn looseness_response(looseness: f32) -> (f32, f32, f32) {
     (3.0f32.powf(-loose), 2.0f32.powf(-loose), 1.0 + if loose > 0.0 { 0.6 * loose } else { 0.5 * loose })
 }
 
+/// A foot coming down, in stage time. `heavy` is a running step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Footfall {
+    pub time_ms: i32,
+    pub heavy: bool,
+}
+
+/// The latest landing of each foot. The solver reads it by time alone, so a
+/// landing acts once however often the same gait is sent.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Gait {
+    pub left: Option<Footfall>,
+    pub right: Option<Footfall>,
+}
+
+impl Gait {
+    /// The foot under a region, and the other one.
+    fn feet(&self, side: RegionSide) -> (Option<Footfall>, Option<Footfall>) {
+        match side {
+            RegionSide::PositiveX => (self.left, self.right),
+            RegionSide::NegativeX => (self.right, self.left),
+            RegionSide::Center => (None, None),
+        }
+    }
+
+    /// Downward travel the landing adds in the step that ends at `end_ms`.
+    fn kick(&self, side: RegionSide, end_ms: f64, fixed_step: f32) -> f32 {
+        let Some(foot) = self.feet(side).0 else { return 0.0 };
+        let since = seconds_since(foot, end_ms);
+        let acting = (since.min(FOOTFALL_KICK_SECONDS) - (since - fixed_step).max(0.0)).max(0.0);
+        FOOTFALL_KICK[usize::from(foot.heavy)] * tickrate::REFERENCE_HZ / FOOTFALL_KICK_SECONDS * acting * fixed_step
+    }
+
+    /// How much of the body the leg under a region carries, 0..1.
+    fn load(&self, side: RegionSide, time_ms: f64) -> f32 {
+        let (own, other) = self.feet(side);
+        let Some(own) = own.map(|foot| seconds_since(foot, time_ms)).filter(|&since| since >= 0.0) else {
+            return 0.0;
+        };
+        let carried = smoothstep(0.0, STANCE_RAMP_SECONDS, own)
+            * (1.0 - smoothstep(STANCE_END_SECONDS[0], STANCE_END_SECONDS[1], own));
+        match other.map(|foot| seconds_since(foot, time_ms)) {
+            Some(other) if other >= 0.0 && other < own => carried * (1.0 - smoothstep(0.0, STANCE_RAMP_SECONDS, other)),
+            _ => carried,
+        }
+    }
+}
+
+fn seconds_since(foot: Footfall, time_ms: f64) -> f32 {
+    ((time_ms - f64::from(foot.time_ms)) * 0.001) as f32
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RegionSide {
     NegativeX,
@@ -190,6 +268,43 @@ struct AnchorTerm {
     bone_index: usize,
     weight: f32,
     point: [f32; 3],
+}
+
+/// The arm that pulls on a breast.
+#[derive(Debug, Clone, Copy)]
+struct ArmPull {
+    chest_bone: usize,
+    upper_arm_bone: usize,
+    /// Shoulder to elbow in the bind pose.
+    bind_direction: [f32; 3],
+}
+
+impl ArmPull {
+    /// Rest shift in model space, and how far the arm is raised (0..1).
+    fn evaluate(&self, side: RegionSide, pose: &[Matrix3x4]) -> Option<([f32; 3], f32)> {
+        let (chest, arm) = (pose.get(self.chest_bone)?, pose.get(self.upper_arm_bone)?);
+        let rotate = |m: &Matrix3x4, v: [f32; 3]| -> [f32; 3] {
+            std::array::from_fn(|row| m[row][0] * v[0] + m[row][1] * v[1] + m[row][2] * v[2])
+        };
+        // Against the chest, so leaning or aiming the whole torso raises nothing.
+        let direction = rotate(arm, self.bind_direction);
+        let direction: [f32; 3] = std::array::from_fn(|column| {
+            (0..3).map(|row| chest[row][column] * direction[row]).sum()
+        });
+        let reach = length(direction);
+        if !(reach > 0.0001) {
+            return None;
+        }
+        let outward_sign = match side {
+            RegionSide::PositiveX => 1.0,
+            RegionSide::NegativeX => -1.0,
+            RegionSide::Center => 0.0,
+        };
+        let raised = smoothstep(ARM_RAISE[0], ARM_RAISE[1], direction[2] / reach);
+        let outward = (direction[0] / reach * outward_sign).max(0.0) * outward_sign;
+        let shift = [ARM_PULL[0] * outward * raised, 0.0, ARM_PULL[1] * raised];
+        Some((rotate(chest, shift), raised))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -218,6 +333,8 @@ struct RegionSpec {
     motion_split_z: Option<f32>,
     /// Stomach only: the part of a belly that hangs in front of the hips.
     hang: Option<BellyHang>,
+    /// Breasts only, on skeletons that have the arm.
+    arm: Option<ArmPull>,
 }
 
 /// Which skin below the pelvis joint is belly rather than hip or thigh. That
@@ -489,6 +606,7 @@ impl JiggleProfile {
                 strength: 1.0, side: RegionSide::PositiveX,
                 motion_split_z: None,
                 hang: None,
+                arm: None,
                 semantic: SemanticMask { allowed_bones: vec![0], facing_y: -1.0 },
             }],
             lod_masks: vec![], gpu_compatible: true,
@@ -602,9 +720,17 @@ impl JiggleProfile {
         if let (Some(lower_lumbar), Some(upper_lumbar), Some(thoracic)) =
             (lower_lumbar, upper_lumbar, thoracic)
         {
-            for (name, side, lower_marker, upper_marker, clavicle) in [
-                ("breast_left", RegionSide::PositiveX, "*lchest_l", "*uchest_l", lclavical),
-                ("breast_right", RegionSide::NegativeX, "*lchest_r", "*uchest_r", rclavical),
+            let pivots = match reference {
+                AnatomyReference::Raven { native_pivots } | AnatomyReference::Source { native_pivots } => native_pivots,
+            };
+            let joint = |bone: usize| {
+                pivots.and_then(|pivots| pivots.get(bone).copied())
+                    .filter(|pivot| pivot.iter().all(|value| value.is_finite()))
+                    .unwrap_or_else(|| gla.skeleton[bone].base_pose.map(|row| row[3]))
+            };
+            for (name, side, lower_marker, upper_marker, clavicle, shoulder, elbow) in [
+                ("breast_left", RegionSide::PositiveX, "*lchest_l", "*uchest_l", lclavical, "lhumerus", "lradius"),
+                ("breast_right", RegionSide::NegativeX, "*lchest_r", "*uchest_r", rclavical, "rhumerus", "rradius"),
             ] {
                 let Some(clavicle) = clavicle else { continue };
                 // Only the reference points and (stock-tuned) footprint caps
@@ -655,6 +781,11 @@ impl JiggleProfile {
                         strength: 1.0, side, semantic,
                         motion_split_z: None,
                         hang: None,
+                        arm: find_bone(gla, shoulder).zip(find_bone(gla, elbow)).map(|(shoulder, elbow)| ArmPull {
+                            chest_bone: thoracic,
+                            upper_arm_bone: shoulder,
+                            bind_direction: sub(joint(elbow), joint(shoulder)),
+                        }),
                     });
                 }
             }
@@ -708,10 +839,13 @@ impl JiggleProfile {
                         anchor_terms: Vec::new(),
                         center, radius,
                         response: [0.30, 0.80, 1.00],
-                        stiffness: 0.12, damping: 0.20, max_offset: 0.95,
+                        // Above the ~3 Hz bounce of a run, which a softer spring
+                        // amplifies on both sides at once.
+                        stiffness: 0.22, damping: 0.20, max_offset: 1.5,
                         strength: 1.0, side, semantic,
                         motion_split_z: None,
                         hang: None,
+                        arm: None,
                     });
                 }
             }
@@ -1027,6 +1161,58 @@ impl JiggleProfile {
         (region, weight)
     }
 
+    /// Mesh detail extends from the moving glute around the sides of the same hip surface.
+    pub(super) fn remesh_detail(
+        &self,
+        lod_index: usize,
+        surface_index: usize,
+    ) -> impl Fn(&Ghoul2GpuVertex) -> f32 + '_ {
+        let hip_regions = self.lod_masks.get(lod_index)
+            .and_then(|lod| lod.get(&surface_index))
+            .into_iter()
+            .flat_map(|mask| self.regions.iter().zip(&mask.region_weights))
+            .filter(|(region, weights)| {
+                matches!(region.part(), BodyPart::Glute) && weights.iter().any(|&weight| weight > 0.0001)
+            })
+            .map(|(region, _)| region)
+            .collect::<Vec<_>>();
+
+        move |vertex| {
+            let [x, _, z] = vertex.position;
+            let lower = self.lower_glute_remesh_weight(vertex.jiggle_region, vertex.jiggle_weight, z);
+            let Some(region) = hip_regions.iter().find(|region| region_side_matches(region.side, x)) else {
+                return lower;
+            };
+
+            let outward = (x.abs() - region.center[0].abs()) / region.radius[0];
+            let lateral = smoothstep(0.25, 0.65, outward) * (1.0 - smoothstep(0.85, 1.3, outward));
+            let height = (z - region.center[2]).abs() / region.radius[2];
+            let vertical = 1.0 - smoothstep(0.4, 1.0, height);
+            // Include outward-facing skin and taper out before the front of the hip.
+            let side_facing = smoothstep(0.15, 0.65, vertex.normal[0] * x.signum());
+            let rear_facing = smoothstep(-0.45, 0.0, vertex.normal[1]);
+            let hip_weight = (0..vertex.weight_count.min(4) as usize)
+                .filter(|&index| region.semantic.allowed_bones.contains(&(vertex.bone_indices[index] as usize)))
+                .map(|index| vertex.weights[index])
+                .sum::<f32>();
+            let side = 0.5 * lateral * vertical * side_facing * rear_facing * smoothstep(0.1, 0.55, hip_weight);
+            lower.max(side)
+        }
+    }
+
+    /// Keep more mesh detail through the lower glute and ease it out into the thigh.
+    fn lower_glute_remesh_weight(&self, region_index: u32, weight: f32, z: f32) -> f32 {
+        let Some(region) = self.regions.get(region_index as usize) else {
+            return weight;
+        };
+        if !matches!(region.part(), BodyPart::Glute) {
+            return weight;
+        }
+        let height = (z - region.center[2]) / region.radius[2];
+        let lower_glute = smoothstep(-1.1, -0.7, height) * (1.0 - smoothstep(-0.35, 0.0, height));
+        (weight * (1.0 + 0.5 * lower_glute)).min(1.0)
+    }
+
     pub fn gpu_supported(&self) -> bool {
         self.gpu_compatible
     }
@@ -1129,19 +1315,25 @@ struct RegionState {
     last_anchor_step: [f32; 3],
     /// Origin-relative anchor at the last frame that ran fixed steps.
     latch_anchor: [f32; 3],
-    /// Particle-minus-anchor at the latest fixed step. The async presenter
-    /// interpolates completed snapshots rather than delaying the solve here.
+    /// Arm pull contained in `latch_anchor`.
+    latch_pull: [f32; 3],
+    /// Particle minus the animated body at the latest fixed step, arm pull
+    /// included. The async presenter interpolates completed snapshots rather
+    /// than delaying the solve here.
     offset: [f32; 3],
 }
 
 impl RegionState {
-    fn at_rest(anchor: [f32; 3]) -> Self {
+    /// `anchor` contains `pull`.
+    fn at_rest(anchor: [f32; 3], pull: [f32; 3]) -> Self {
         Self {
             valid: true,
             position: anchor,
             prev_position: anchor,
             last_anchor: anchor,
             latch_anchor: anchor,
+            latch_pull: pull,
+            offset: pull,
             ..Self::default()
         }
     }
@@ -1247,6 +1439,7 @@ impl JiggleSystem {
         axis: [[f32; 3]; 3],
         origin: [f32; 3],
         time_ms: i32,
+        gait: Gait,
     ) -> JiggleSnapshot {
         let tuning = self.tuning;
         let state = self
@@ -1255,10 +1448,21 @@ impl JiggleSystem {
             .or_default();
         let region_count = profile.region_count();
         let fixed_step = 1.0 / self.hz as f32;
+        // World-axis rest shift by the arm, and how far that arm is raised.
+        let pulls = profile
+            .regions
+            .iter()
+            .map(|region| {
+                region.arm.and_then(|arm| arm.evaluate(region.side, pose)).map_or(([0.0; 3], 0.0), |(shift, raised)| {
+                    (mul(model_to_jka_world(shift, axis, [0.0; 3]), tuning.move_kick), raised * tuning.move_kick)
+                })
+            })
+            .collect::<Vec<_>>();
         let anchors = profile
             .regions
             .iter()
-            .map(|region| region_anchor(region, pose, axis, origin))
+            .zip(&pulls)
+            .map(|(region, &(pull, _))| region_anchor(region, pose, axis, origin).map(|anchor| add(anchor, pull)))
             .collect::<Vec<_>>();
 
         let raw_dt = (time_ms - state.last_time_ms) as f32 * 0.001;
@@ -1288,13 +1492,14 @@ impl JiggleSystem {
             state.step_origin_delta = None;
             state.regions = anchors
                 .iter()
-                .map(|anchor| {
+                .zip(&pulls)
+                .map(|(anchor, &(pull, _))| {
                     anchor.map_or_else(RegionState::default, |anchor| {
-                        RegionState::at_rest(anchor)
+                        RegionState::at_rest(anchor, pull)
                     })
                 })
                 .collect();
-            return JiggleSnapshot { time_ms: time_ms as f64, offsets: vec![[0.0; 3]; region_count] };
+            return JiggleSnapshot { time_ms: time_ms as f64, offsets: model_offsets(profile, &state.regions, axis) };
         }
 
         // KawaiiPhysics fixed-substep semantics: accumulate real frame time,
@@ -1315,6 +1520,11 @@ impl JiggleSystem {
             let span = ((time_ms - state.latch_time_ms) as f32 * 0.001).max(0.0001);
             let fractions = (0..steps)
                 .map(|step| 1.0 - (remainder + (steps - 1 - step) as f32 * fixed_step) / span)
+                .collect::<Vec<_>>();
+            let step_ends = (0..steps)
+                .map(|step| {
+                    f64::from(time_ms) - f64::from(remainder + (steps - 1 - step) as f32 * fixed_step) * 1000.0
+                })
                 .collect::<Vec<_>>();
 
             // Upstream discards the movement of dropped time too. Without this the
@@ -1352,17 +1562,20 @@ impl JiggleSystem {
             } else {
                 [0.0; 3]
             };
+            let up_length = length(axis[2]);
+            let down = if up_length > 0.0001 { mul(axis[2], -1.0 / up_length) } else { [0.0, 0.0, -1.0] };
 
-            for (region, (region_state, anchor)) in profile
+            for ((region, (region_state, anchor)), &(pull, raised)) in profile
                 .regions
                 .iter()
                 .zip(state.regions.iter_mut().zip(&anchors))
+                .zip(&pulls)
             {
                 let Some(anchor) = *anchor else {
                     continue;
                 };
                 if !region_state.valid {
-                    *region_state = RegionState::at_rest(anchor);
+                    *region_state = RegionState::at_rest(anchor, pull);
                     continue;
                 }
                 if dropped {
@@ -1392,13 +1605,27 @@ impl JiggleSystem {
                 // Dinurdo rate conversion: slider inputs describe the existing
                 // 60 Hz response. Convert after region/size multipliers, leaving
                 // the KawaiiPhysics equations and world-unit travel limits alone.
-                let kawaii = tickrate::reference_response(
-                    (region.stiffness * region_stiffness).clamp(0.0, 0.999),
+                let response = |firmness: f32| tickrate::reference_response(
+                    (region.stiffness * region_stiffness * firmness).clamp(0.0, 0.999),
                     (region.damping * region_damping).clamp(0.0, 0.999),
                     fixed_step,
                 );
+                let relaxed = response(1.0 + (ARM_STIFFNESS - 1.0) * raised);
+                // Each leg drives the glute above it: its landing throws the
+                // tissue down, and carrying the body then tenses it.
+                let walks = matches!(region.part(), BodyPart::Glute) && tuning.move_kick > 0.0;
 
-                for (&fraction, &(kick, impulse, drag)) in fractions.iter().zip(&kicks) {
+                for ((&fraction, &(kick, impulse, drag)), &step_end) in fractions.iter().zip(&kicks).zip(&step_ends) {
+                    let (load, footfall) = if walks {
+                        (gait.load(region.side, step_end), gait.kick(region.side, step_end, fixed_step))
+                    } else {
+                        (0.0, 0.0)
+                    };
+                    let kawaii = if load > 0.0 {
+                        response(1.0 + (STANCE_STIFFNESS - 1.0) * load * tuning.move_kick)
+                    } else {
+                        relaxed
+                    };
                     let input_target = lerp(region_state.latch_anchor, anchor, fraction);
                     let target = tickrate::reference_anchor(
                         input_target,
@@ -1408,6 +1635,7 @@ impl JiggleSystem {
                     let kick = mul(kick, if impulse { kawaii.impulse_scale } else { kawaii.force_scale });
                     // The drag is a distance per step, so it already shrinks with one dt.
                     let kick = add(kick, mul(drag, kawaii.force_scale * tickrate::REFERENCE_HZ * fixed_step));
+                    let kick = add(kick, mul(down, footfall * tuning.move_kick * kawaii.force_scale));
                     let previous = region_state.position;
                     let next = {
                         let damping = kawaii.damping;
@@ -1449,34 +1677,37 @@ impl JiggleSystem {
                         }
                     }
 
-                    region_state.offset = offset;
+                    region_state.offset = add(offset, lerp(region_state.latch_pull, pull, fraction));
                     region_state.last_anchor_step = sub(input_target, region_state.last_anchor);
                     region_state.last_anchor = input_target;
                 }
                 region_state.latch_anchor = anchor;
+                region_state.latch_pull = pull;
             }
         }
 
         // Publish the latest actual solve, not an already delayed render pose.
         // Its timestamp excludes time still waiting in the fixed-step accumulator.
-        let mut offsets = vec![[0.0f32; 3]; region_count];
-        for (index, (region, region_state)) in
-            profile.regions.iter().zip(&state.regions).enumerate()
-        {
-            if !region_state.valid {
-                continue;
-            }
-            let mut model_offset = world_vector_to_model(region_state.offset, axis);
-            for component in 0..3 {
-                model_offset[component] *= region.response[component];
-            }
-            offsets[index] = model_offset;
-        }
         JiggleSnapshot {
             time_ms: state.solved_time_ms,
-            offsets,
+            offsets: model_offsets(profile, &state.regions, axis),
         }
     }
+}
+
+fn model_offsets(profile: &JiggleProfile, states: &[RegionState], axis: [[f32; 3]; 3]) -> Vec<[f32; 3]> {
+    profile
+        .regions
+        .iter()
+        .zip(states)
+        .map(|(region, state)| {
+            if !state.valid {
+                return [0.0; 3];
+            }
+            let offset = world_vector_to_model(state.offset, axis);
+            std::array::from_fn(|component| offset[component] * region.response[component])
+        })
+        .collect()
 }
 
 /// Average a left/right region pair (|x|, y, z, radii) and mirror it in X.
@@ -2027,6 +2258,7 @@ fn fit_stomach_region(
         side: RegionSide::Center,
         semantic,
         motion_split_z: None,
+        arm: None,
         hang,
     })
 }
@@ -2670,10 +2902,10 @@ mod tests {
             let mut system = JiggleSystem::default();
             system.set_config(true, 60, 4, tuning);
             for (time, x) in [(0, 0.0), (17, 0.0), (34, 1.0)] {
-                system.simulate_snapshot(1, "belly", &profile, &pose, axis, [x, 0.0, 0.0], time);
+                system.simulate_snapshot(1, "belly", &profile, &pose, axis, [x, 0.0, 0.0], time, Gait::default());
             }
             let snapshot =
-                system.simulate_snapshot(1, "belly", &profile, &pose, axis, [3.0, 0.0, 0.0], 51);
+                system.simulate_snapshot(1, "belly", &profile, &pose, axis, [3.0, 0.0, 0.0], 51, Gait::default());
             assert!(length(snapshot.offsets[4]) > 0.001);
             assert!(snapshot.offsets.iter().flatten().all(|v| v.is_finite()));
             let surface = &glm.lods[0].surfaces[0];
@@ -2806,13 +3038,57 @@ mod tests {
         let axis = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
         let mut solver = JiggleSystem::default();
         solver.set_config(true, 60, 4, JiggleTuning::default());
-        solver.simulate_snapshot(7, "jan", &profile, &pose, axis, [0.0; 3], 0);
+        solver.simulate_snapshot(7, "jan", &profile, &pose, axis, [0.0; 3], 0, Gait::default());
         // No fixed step will run at 8ms. A presentation interpolation inside
         // the solver would incorrectly blend this known offset toward rest.
         solver.entities.get_mut(&(7, "jan".into())).unwrap().regions[0].offset = [2.0, 0.0, 0.0];
-        let snapshot = solver.simulate_snapshot(7, "jan", &profile, &pose, axis, [0.0; 3], 8);
+        let snapshot = solver.simulate_snapshot(7, "jan", &profile, &pose, axis, [0.0; 3], 8, Gait::default());
         assert_eq!(snapshot.offsets, vec![[2.0, 0.0, 0.0]]);
         assert!(snapshot.time_ms.abs() < 0.00001);
+    }
+
+    #[test]
+    fn a_raised_arm_lifts_its_own_breast_and_a_hanging_or_tilted_one_does_not() {
+        let arm = ArmPull { chest_bone: 0, upper_arm_bone: 1, bind_direction: [0.0, 0.0, -2.0] };
+        let identity = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
+        let flipped = [[1.0, 0.0, 0.0, 0.0], [0.0, -1.0, 0.0, 0.0], [0.0, 0.0, -1.0, 0.0]];
+        let sideways = [[0.0, 0.0, -1.0, 0.0], [0.0, 1.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]];
+        let pull = |pose: [Matrix3x4; 2], side| arm.evaluate(side, &pose).unwrap();
+        assert_eq!(pull([identity, identity], RegionSide::PositiveX), ([0.0; 3], 0.0));
+        assert_eq!(pull([flipped, flipped], RegionSide::PositiveX).1, 0.0);
+        assert_eq!(pull([identity, flipped], RegionSide::PositiveX), ([0.0, 0.0, ARM_PULL[1]], 1.0));
+        // Straight out to +X: outward for the left side, across the body for the right.
+        let (shift, raised) = pull([identity, sideways], RegionSide::PositiveX);
+        assert!(raised > 0.0 && raised < 1.0 && shift[0] > 0.0);
+        assert_eq!(pull([identity, sideways], RegionSide::NegativeX).0[0], 0.0);
+        assert!(arm.evaluate(RegionSide::PositiveX, &[identity]).is_none());
+    }
+
+    #[test]
+    fn a_landing_kicks_its_own_side_once_at_each_rate() {
+        let gait = Gait { left: Some(Footfall { time_ms: 100, heavy: true }), right: None };
+        for hz in [30.0_f32, 60.0, 120.0, 240.0] {
+            let dt = 1.0 / hz;
+            let total = |side| (1..=hz as usize)
+                .map(|step| gait.kick(side, step as f64 * 1000.0 / f64::from(hz), dt) / dt)
+                .sum::<f32>();
+            assert!((total(RegionSide::PositiveX) - FOOTFALL_KICK[1] * 60.0).abs() < 0.01);
+            assert_eq!(total(RegionSide::NegativeX), 0.0);
+            assert_eq!(total(RegionSide::Center), 0.0);
+        }
+    }
+
+    #[test]
+    fn the_leg_that_landed_last_carries_the_body_until_the_other_does() {
+        let step = |time_ms| Some(Footfall { time_ms, heavy: false });
+        let gait = Gait { left: step(0), right: step(400) };
+        let load = |time| (gait.load(RegionSide::PositiveX, time), gait.load(RegionSide::NegativeX, time));
+        assert_eq!(load(0.0), (0.0, 0.0));
+        assert_eq!(load(300.0), (1.0, 0.0));
+        assert_eq!(load(550.0), (0.0, 1.0));
+        // Standing still relaxes both.
+        assert_eq!(load(1300.0), (0.0, 0.0));
+        assert_eq!(Gait::default().load(RegionSide::PositiveX, 300.0), 0.0);
     }
 
     #[test]

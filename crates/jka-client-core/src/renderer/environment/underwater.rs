@@ -81,7 +81,7 @@ impl Renderer {
     ) {
         self.ensure_water_medium();
         // The Tidewater ocean draws its own medium; every other promoted water has the shared one.
-        let tidewater_ocean = self.ocean_settings.backend == 4;
+        let tidewater_ocean = self.tidewater_at_eye();
         // Waves and a lake's relief lift the surface over the eye off its plane.
         let promoted = (render_ocean && self.camera_water_surface > NO_WATER_SURFACE)
             .then_some(self.camera_water_surface + self.eye_wave_offset);
@@ -115,8 +115,10 @@ impl Renderer {
                 Some(pool) => Medium::of(crate::ocean::tidewater::pool_medium(&self.ocean_settings, pool, true), &light),
                 // A Source river (r_rivers 1) has the water of its shader.
                 None => {
-                    let water = self.source_rivers.water_at(eye, lens_reach).filter(|_| crate::river_runtime::source_hints());
-                    Medium::of(crate::ocean::tidewater::source_medium(&self.ocean_settings, water, true), &light)
+                    let river = self.source_rivers.water_at(eye, lens_reach);
+                    let medium = crate::ocean::tidewater::source_medium(&self.ocean_settings,
+                        river.filter(|_| crate::river_runtime::source_hints()), true);
+                    Medium::of(if river.is_some() { crate::ocean::tidewater::fresh_medium(&self.ocean_settings, medium) } else { medium }, &light)
                 }
             };
             self.camera_medium = Some(CameraMedium { medium, to_sun: light.to_sun, surface, promoted,
@@ -154,7 +156,7 @@ impl Renderer {
     /// The surface less than `reach` under an eye in the air: a promoted pool's, or stock water's.
     fn water_under_lens(&mut self, eye: Vec3, reach: f32, owners: crate::ocean::OceanSlotMask, render_ocean: bool) -> Option<(Water, f32)> {
         let reach = reach + LENS_MARGIN;
-        if render_ocean && self.ocean_settings.backend != 4 {
+        if render_ocean && !self.tidewater_at_eye() {
             let slot = self.eye_wave_slot.filter(|slot| owners & (1 << slot) != 0);
             let plane = slot.and_then(|slot| self.world.as_ref()?.ocean_surfaces.get(slot)).map(|s| s.plane_height);
             if let Some(surface) = plane.map(|plane| plane + self.eye_wave_offset) {
@@ -180,7 +182,7 @@ impl Renderer {
     /// promoted pool.
     fn wet_lens(&mut self, eye: Vec3, water: Option<Water>, surface: Option<f32>, dt: f32) {
         // Tidewater measures the eye against its own waves, a few frames old, also from just above them.
-        let sea = self.ocean.as_ref().filter(|_| self.ocean_enabled && self.ocean_settings.backend == 4)
+        let sea = self.ocean.as_ref().filter(|_| self.ocean_enabled && self.tidewater_at_eye())
             .and_then(crate::ocean::OceanGpu::tidewater_eye_depth);
         let surface = match (sea, water) {
             (Some(depth), Some(Water::Ocean) | None) => Some(eye.y + depth * crate::ocean::OCEAN_UNITS_PER_METER),

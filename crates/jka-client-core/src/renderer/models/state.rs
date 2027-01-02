@@ -1314,7 +1314,7 @@ impl DynamicModelRenderer {
         }
     }
 
-    /// Applies FogSystem::legacy_self_fog. Called only when fog settings or the
+    /// Applies the entities' Legacy local fog. Called only when fog settings or the
     /// map change; pipelines are respecialized only when fog turns on or off.
     pub(in crate::renderer) fn set_legacy_fog(
         &mut self,

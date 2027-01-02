@@ -20,6 +20,8 @@ pub struct Terminal {
     pub position: [f32; 3],
     /// Simulation cells that add or remove water.
     pub cells: Vec<[f32; 3]>,
+    /// Units it holds the water above (or below) the map's own level, before `r_riverPromotionFlow`.
+    pub push: f32,
 }
 
 #[derive(Clone, Debug)]
@@ -149,8 +151,9 @@ pub fn describe(bodies: &[BodyDebug]) -> Vec<String> {
         for t in &body.terminals {
             let p = t.position;
             lines.push(format!(
-                "  {} at {:.0} {:.0} {:.0} ({}, {} cells)",
-                if t.source { "^2SOURCE^7" } else { "^1DRAIN^7" }, p[0], p[1], p[2], t.reason, t.cells.len()
+                "  {} at {:.0} {:.0} {:.0} ({}, {} cells, holds the water at {:+.1})",
+                if t.source { "^2SOURCE^7" } else { "^1DRAIN^7" }, p[0], p[1], p[2], t.reason, t.cells.len(),
+                t.push * jka_river::river_runtime::promotion_flow()
             ));
         }
     }

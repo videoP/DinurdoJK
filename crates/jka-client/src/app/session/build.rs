@@ -189,7 +189,7 @@ impl App {
         session.water_wake_mode = self.video.water_wake;
         jka_river::river_ninja::set_impact_strength(self.video.water_impact_strength);
         session.ocean_ninja_enabled = jka_ninja::INCLUDED && self.video.ocean && self.video.ocean_settings.ninja_wake_requested();
-        session.lake_wakes_enabled = self.video.water_wake == 2 && self.video.ocean && self.video.ocean_settings.backend == 3 && self.video.ocean_settings.interaction && self.video.ocean_settings.interaction_strength > 0.0;
+        session.lake_wakes_enabled = self.lake_wakes_wanted();
         session.ocean_interaction_enabled = self.video.ocean && self.video.ocean_settings.interaction && self.video.water_wake == 2;
         session.set_fx_light_promotion_catalog(Arc::clone(&self.fx_light_promotion_catalog));
         session

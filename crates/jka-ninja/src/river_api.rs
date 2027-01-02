@@ -40,7 +40,12 @@ pub struct RiverFrame<'a> {
     pub game_delta: f64,
     /// Views of the images listed by `river_input_images`, same order.
     pub images: [&'a wgpu::TextureView; 5],
+    /// Bodies that stir the water (centre XY from the domain's corner, radius; cm):
+    /// foam around them moves at the speed of the water itself. At most `MAX_STIRRED`.
+    pub stirred: &'a [[f32; 3]],
 }
+
+pub const MAX_STIRRED: usize = 8;
 
 /// Exported presentation textures (absent until the first step exports).
 pub struct RiverOutputs<'a> {
@@ -50,7 +55,8 @@ pub struct RiverOutputs<'a> {
     pub painter: Option<&'a wgpu::TextureView>,
     /// RG16F: pressure R, divergence G.
     pub pressure: Option<&'a wgpu::TextureView>,
-    /// RGBA16F: nearest-surface distance (cm) in R, field-capture resolution.
+    /// RGBA16F: nearest-surface distance (cm) in R, field-capture resolution. GBA: how the
+    /// foam pattern moves around stirring bodies (river_capture.slang).
     pub distance: Option<&'a wgpu::TextureView>,
 }
 

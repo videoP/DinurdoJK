@@ -35,9 +35,11 @@ pub struct RiverSettings {
     pub waves: f32,
     /// r_riverFoam: how much foam a Source river carries along. 0 off.
     pub foam: f32,
+    /// r_riverMovers: moving brush models stir a simulated river.
+    pub movers: bool,
 }
 impl Default for RiverSettings {
-    fn default() -> Self { Self { mode: 0, detection: 0, waves: 0.07, foam: 1.0 } }
+    fn default() -> Self { Self { mode: 0, detection: 0, waves: 0.07, foam: 1.0, movers: true } }
 }
 impl RiverSettings {
     pub const MAX_WAVES: f32 = 0.5;
@@ -50,6 +52,7 @@ impl RiverSettings {
             detection: self.detection.min(2),
             waves: bounded(self.waves, defaults.waves, Self::MAX_WAVES),
             foam: bounded(self.foam, defaults.foam, 2.0),
+            movers: self.movers,
         }
     }
 }
@@ -148,6 +151,17 @@ impl SourceRivers {
     pub fn lit_by_rooms(&self) -> bool { self.sunless && !self.rivers.is_empty() }
     pub fn set_active(&mut self, active: impl Fn(u64) -> bool) {
         for river in &mut self.rivers { river.active = active(river.id); }
+    }
+    /// The box of their water in map units, where the sun lights it.
+    pub fn sun_bounds(&self) -> Option<[glam::Vec3; 2]> {
+        if !self.drawable { return None; }
+        self.rivers.iter().filter(|r| r.room.is_none())
+            .map(|r| [glam::Vec3::from_array(r.sheet.minimum), glam::Vec3::from_array(r.sheet.maximum)])
+            .reduce(|a, b| [a[0].min(b[0]), a[1].max(b[1])])
+    }
+    /// What keeps the sun off them. Each frame, before `prepare`.
+    pub fn set_sun_shadow(&mut self, queue: &wgpu::Queue, shadow: Option<&blue_water_gpu::lakes::SunShadow>) {
+        if self.programs.as_mut().is_some_and(|programs| programs.water.set_sun_shadow(queue, shadow)) { self.bound = None; }
     }
     /// Something to draw this frame.
     pub fn visible(&self) -> bool { self.drawable && self.rivers.iter().any(|r| r.active && r.ready) }
@@ -304,7 +318,8 @@ impl SourceRivers {
                 // There is no planar capture or cubemap of a river.
                 _ => if traced { 3.0 } else { 1.0 },
             };
-            let (absorption, scattering) = super::tidewater::source_medium(frame.settings, river.water.filter(|_| frame.source_hints), false);
+            let (absorption, scattering) = super::tidewater::fresh_medium(frame.settings,
+                super::tidewater::source_medium(frame.settings, river.water.filter(|_| frame.source_hints), false));
             uniforms.fresh_absorption[..3].copy_from_slice(&absorption);
             uniforms.fresh_backscatter[..3].copy_from_slice(&scattering);
             let pace = sheet.speed / FULL_SPEED;

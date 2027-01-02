@@ -145,18 +145,21 @@ fn split_color(value: &[u8]) -> Option<(i32, &[u8])> {
     Some((color, &value[digits..]))
 }
 
-const CHANNELS: usize = 25;
+const CHANNELS: usize = 26;
 // OpenJK and jaPRO store color2 in char[16]. Allow two decimal digits
 // (black is 11), a marker, and twelve base64url digits.
-// An exclamation mark cannot start a TaystJK cape name, even if a server truncates the body.
-const BODY_TAG: &str = "!";
+// An asterisk cannot start a TaystJK cape name, even if a server truncates the body.
+// `!` marked the layout before head size.
+const BODY_TAG: &str = "*";
 const BODY_BYTES: usize = 9;
 const AGE_CHANNEL: usize = 9;
+const FACE_CHANNEL: usize = 17;
+const HEAD_CHANNEL: usize = 25;
 // Preserve every Profile slider stop, including the authored midpoint.
 const AGE_STEPS: u8 = 10;
 pub const AGE_STEP: f32 = 1.0 / AGE_STEPS as f32;
-// Body channels in from_tuning order, then eight face channels. Seven
-// positions each, with separate ranges for size, belly, age and breast shape.
+// Body channels in from_tuning order, then eight face channels and head size.
+// Seven positions each, with separate ranges for size, belly, age and breast shape.
 const RANGES: [(f32, f32, f32); CHANNELS] = {
     let mut ranges = [(0., 1., 0.5); CHANNELS];
     ranges[3] = (-2., 3., 0.);
@@ -170,6 +173,13 @@ const STEPS: [u8; CHANNELS] = {
     steps[4] = 12;
     steps[AGE_CHANNEL] = AGE_STEPS;
     steps[10] = 4;
+    // The subtlest face sliders pay for head size. Even counts keep the
+    // authored face in the middle.
+    steps[FACE_CHANNEL + 1] = 4; // nose width
+    steps[FACE_CHANNEL + 3] = 2; // lip fullness
+    steps[FACE_CHANNEL + 5] = 4; // eye spacing
+    steps[FACE_CHANNEL + 6] = 4; // chin width
+    steps[FACE_CHANNEL + 7] = 4; // cheekbones
     steps
 };
 const _: () = {
@@ -184,6 +194,7 @@ const _: () = {
 pub const SHAPE_STEP: f32 = 1.0 / STEPS[0] as f32;
 pub const SIZE_STEP: f32 = 5.0 / STEPS[3] as f32;
 pub const BREAST_SHAPE_STEP: f32 = 1.0 / STEPS[10] as f32;
+pub fn face_step(index: usize) -> f32 { 1.0 / f32::from(STEPS[FACE_CHANNEL + index]) }
 
 fn quant(i: usize, value: f32) -> u8 {
     let (lo, hi, neutral) = RANGES[i];
@@ -216,7 +227,11 @@ impl BodyWire {
             p.shoulders, p.torso, p.arms, p.hands, p.calves, p.feet,
         ];
         Self { channels: std::array::from_fn(|i| {
-            quant(i, if i < body.len() { body[i] } else { p.face[i - body.len()] })
+            quant(i, match i {
+                HEAD_CHANNEL => p.head,
+                FACE_CHANNEL.. => p.face[i - FACE_CHANNEL],
+                _ => body[i],
+            })
         }) }
     }
     pub fn to_tuning(&self) -> JiggleRemeshTuning {
@@ -226,9 +241,12 @@ impl BodyWire {
         JiggleRemeshTuning {
             body_shape: BodyShapeParams { muscle, weight, height, belly, waist, hips, thighs, age,
                 shoulders, torso, arms, hands, calves, feet,
-                face: std::array::from_fn(|i| dequant(17 + i, self.channels[17 + i])) },
+                head: dequant(HEAD_CHANNEL, self.channels[HEAD_CHANNEL]),
+                face: std::array::from_fn(|i| dequant(FACE_CHANNEL + i, self.channels[FACE_CHANNEL + i])) },
             breast_size,
             glute_size,
+            // The crease is local. The 72-bit profile has no room for another slider.
+            glute_crease: 0.0,
             breast_shape,
         }.clamped()
     }
@@ -317,13 +335,13 @@ mod tests {
                 ..Default::default()
             };
             let encoded = BodyWire::from_tuning(tuning).encode(4);
-            assert!(encoded.starts_with("4!"));
+            assert!(encoded.starts_with("4*"));
             let mut wire = BodyWire::decode(encoded.as_bytes()).unwrap().1;
             let received = wire.to_tuning().body_shape;
             assert_eq!(received.is_young(), age < 0.5);
             assert_eq!(received.age, age);
             if received.is_young() {
-                for index in [3, 4, 5, 10] { wire.channels[index] = STEPS[index]; }
+                for index in [3, 4, 5, 10, HEAD_CHANNEL] { wire.channels[index] = STEPS[index]; }
                 assert_eq!(wire.to_tuning(), JiggleRemeshTuning { body_shape: received, ..Default::default() });
             }
         }
@@ -340,8 +358,9 @@ mod tests {
             assert!(BodyWire::decode(format!("4{tag}AAAAAAAAAAA").as_bytes()).is_none());
         }
         assert!(BodyWire::decode(b"4~AAAAAAAAAAAA").is_none());
-        assert!(BodyWire::decode(b"4!ab*deAAAAAAAA").is_none());
-        assert!(BodyWire::decode(b"4!____________").is_none());
+        assert!(BodyWire::decode(b"4!AAAAAAAAAAAA").is_none());
+        assert!(BodyWire::decode(b"4*ab!deAAAAAAA").is_none());
+        assert!(BodyWire::decode(b"4*____________").is_none());
         let max = BodyWire { channels: STEPS };
         let packed = max.encode(11);
         assert_eq!(packed.len(), 15);

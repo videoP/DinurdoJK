@@ -310,8 +310,6 @@ pub struct VideoSettings {
     /// Session-only: log queued jobs and in-flight native BSP/RT PSOs.
     pub pipeline_trace: bool,
     pub perf_trace: bool,
-    /// Session-only: parallax occlusion on top of `r_pbr` (`r_pom`, default on).
-    pub pom: bool,
     /// r_mergeTest, session-only measuring switch.
     pub merge_test: bool,
     /// Session-only GPU profiler switch; always starts disabled.
@@ -412,10 +410,11 @@ pub struct VideoSettings {
     /// Our additions to KawaiiPhysics; 0 is upstream behaviour.
     pub jiggle_swirl: f32,
     pub jiggle_move_kick: f32,
-    /// Body sliders, baked into the player model when it loads. Size 0 and
-    /// shape 0.5 keep the authored body.
+    /// Body sliders, baked into the player model when it loads. Size and
+    /// crease 0 and breast shape 0.5 keep the authored body.
     pub jiggle_breast_size: f32,
     pub jiggle_glute_size: f32,
+    pub jiggle_glute_crease: f32,
     pub jiggle_breast_shape: f32,
     pub body_muscle: f32,
     pub body_weight: f32,
@@ -431,6 +430,7 @@ pub struct VideoSettings {
     pub body_hands: f32,
     pub body_calves: f32,
     pub body_feet: f32,
+    pub body_head: f32,
     pub face_shape: [f32; 8],
     pub body_age: f32,
     /// OpenJK cg_dismember: 0 off, 1 limbs only, 2 full.
@@ -657,7 +657,9 @@ pub struct VideoSettings {
     /// fog while it snows; 0 keeps the map's.
     pub snow_fog: f32,
     /// Exposed ground becomes MI_Snow_Composite while snowing (`r_snowGround`).
-    pub snow_ground: bool,
+    pub snow_ground: u8,
+    /// Snow with real depth (`r_deepSnowMaterial`): 0 the map's texture, 1 Fluid Ninja's color and drifts with wobble-fx's crust.
+    pub deep_snow_material: u8,
     /// Map light while it snows (`r_snowWeatherLight`): 0 as authored, 1 weather light
     /// (the sky's color, the sun dimmed by the snow amount).
     pub snow_weather_light: u8,
@@ -879,7 +881,7 @@ pub struct VideoSettings {
     pub saber_marks: SaberMarkMode,
     /// Master switch for the complete Rend2-style PBR material profile.
     pub pbr: bool,
-    /// Session-only raw normal or parallax height view.
+    /// Session-only view: 1 normal maps, 2 height maps, 3 surface normals with the maps applied.
     pub material_map_debug: u8,
     pub pbr_cubemaps: bool,
     /// Scope base-color replacements owned by PBR-enhanced MTR materials to
@@ -889,8 +891,18 @@ pub struct VideoSettings {
     /// but an addon may replace a retail texture when it also ships PBR maps
     /// for it. Only with `pbr` on; never set together with `allow_asset_overrides`.
     pub asset_overrides_pbr_only: bool,
-    /// Generate a fallback normal map from diffuse luminance when no authored normal map exists.
-    pub gen_normal_maps: bool,
+    /// Generate a fallback normal map from diffuse luminance when no authored normal map exists:
+    /// 0 off, 1 Rend2, 2 VisionJK.
+    pub gen_normal_maps: u8,
+    /// `r_relief`: texture relief method. 0 off, 1 parallax, 2 mesh (HMM).
+    pub relief: u8,
+    /// `r_reliefSource`: 0 authored height maps, 1 also heights generated from textures.
+    pub relief_source: u8,
+    /// Live `r_parallaxScale`: multiplies the depth of parallax relief.
+    pub parallax_scale: f32,
+    /// Live `r_hmmGlobalScale` (upstream `hmmglobalscale`): multiplies the height of mesh relief.
+    pub hmm_scale: f32,
+    /// Mesh relief preparation. `mode` follows `relief` and `relief_source` (`sync_relief_mode`).
     pub hmm: crate::scene::HmmSettings,
     /// Live `r_hmmDistance` (upstream `hmmdistance`): relief draw distance; 0 draws none.
     pub hmm_distance: f32,
@@ -916,6 +928,27 @@ pub struct VideoSettings {
 }
 
 impl VideoSettings {
+    /// Call after changing `relief` or `relief_source`.
+    pub fn sync_relief_mode(&mut self) {
+        self.hmm.mode = if self.relief == 2 { 1 + self.relief_source } else { 0 };
+    }
+
+    pub fn parallax_relief(&self) -> bool {
+        self.relief == 1
+    }
+
+    /// `MapPrepareOptions::relief_heights` for the current method and source.
+    pub fn relief_heights(&self) -> u8 {
+        if self.parallax_relief() { 1 + self.relief_source } else { 0 }
+    }
+
+    /// The renderer's live mesh relief values: draw distance (0 draws none), fade
+    /// distance and strength.
+    pub fn hmm_relief(&self) -> [f32; 3] {
+        let distance = if self.relief == 2 { self.hmm_distance } else { 0.0 };
+        [distance, self.hmm_fade_distance, self.hmm_scale]
+    }
+
     /// Automatic clouds take the condition of the weather on screen. True when that changed them.
     pub fn follow_weather(&mut self, weather: crate::world_effects::WeatherType) -> bool {
         let clouds = weather.automatic_clouds();
@@ -963,6 +996,7 @@ impl VideoSettings {
         self.body_hands = body.hands;
         self.body_calves = body.calves;
         self.body_feet = body.feet;
+        self.body_head = body.head;
         self.face_shape = body.face;
         self.body_age = body.age;
     }
@@ -982,6 +1016,7 @@ impl VideoSettings {
             hands: self.body_hands,
             calves: self.body_calves,
             feet: self.body_feet,
+            head: self.body_head,
             face: self.face_shape,
             age: self.body_age,
         }
@@ -1234,7 +1269,6 @@ impl Default for VideoSettings {
             renderer_verbose: 0,
             pipeline_trace: false,
             perf_trace: false,
-            pom: true,
             merge_test: false,
             gpu_timings: false,
             ghoul2_skinning: Ghoul2SkinningMode::Gpu,
@@ -1293,6 +1327,7 @@ impl Default for VideoSettings {
             jiggle_move_kick: 1.0,
             jiggle_breast_size: 0.0,
             jiggle_glute_size: 0.0,
+            jiggle_glute_crease: 0.4,
             jiggle_breast_shape: 0.5,
             body_muscle: 0.5,
             body_weight: 0.5,
@@ -1307,6 +1342,7 @@ impl Default for VideoSettings {
             body_hands: 0.5,
             body_calves: 0.5,
             body_feet: 0.5,
+            body_head: 0.5,
             face_shape: [0.5; 8],
             body_age: 0.5,
             dismemberment: 0,
@@ -1445,7 +1481,8 @@ impl Default for VideoSettings {
             rain_water_ripples: 1,
             snow_drift: 2,
             snow_fog: 1.0,
-            snow_ground: true,
+            snow_ground: 1,
+            deep_snow_material: 1,
             snow_weather_light: 1,
             snow_sky_contribution: 1.0,
             snow_ground_color: SNOW_GROUND_COLOR_DEFAULT,
@@ -1572,7 +1609,11 @@ impl Default for VideoSettings {
             material_map_debug: 0,
             allow_asset_overrides: false,
             asset_overrides_pbr_only: true,
-            gen_normal_maps: false,
+            gen_normal_maps: 0,
+            relief: 1,
+            relief_source: 0,
+            parallax_scale: 1.0,
+            hmm_scale: 1.0,
             hmm: Default::default(),
             hmm_distance: 256.0,
             hmm_fade_distance: 192.0,

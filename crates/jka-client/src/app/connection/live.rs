@@ -862,6 +862,7 @@ impl App {
         self.map_authored_sun = None;
         self.map_authored_sky_light = None;
         self.map_authored_oceans.clear();
+        self.map_water_bodies = Default::default();
         self.authored_oceans.clear();
         jka_movement::sailing_reset();
         self.tornado = Default::default();

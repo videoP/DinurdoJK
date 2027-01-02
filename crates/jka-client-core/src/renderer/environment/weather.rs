@@ -102,6 +102,14 @@ impl Renderer {
             .set_entity_weather(&self.queue, weather);
     }
 
+    /// Flat snow's `r_snowGlow` and `r_snowGlints`, 0, and units per metre. All 0 where the weather leaves no snow.
+    pub(in crate::renderer) fn flat_snow_look(&self) -> [f32; 4] {
+        use crate::scene::deep_snow::{GLINTS, GLOW, UNITS_PER_METER};
+        let (glow, glints) = (GLOW.get(), GLINTS.get());
+        if !self.surface_deformation.weather_ground() || self.surface_deformation.weather_sand() || glow + glints <= 0.0 && !self.surface_deformation.weather_crust() { return [0.0; 4]; }
+        [glow, glints, 0.0, UNITS_PER_METER]
+    }
+
     pub(in crate::renderer) fn update_weather_surface_uniform(&self) {
         // The snow ground lights with the shared snow sun; rain takes the scene sun, dimmed by its weather light.
         let sun = if self.surface_deformation.weather_ground() { self.snow_sun() } else { self.rain_sun() };
@@ -139,6 +147,7 @@ impl Renderer {
                 },
                 snow_melt: if self.surface_deformation.weather_ground() && self.ninja_snow_volume.melt_mask.as_ref()
                     .is_some_and(|mask| mask.view().is_some()) { self.ninja_snow_volume.melt } else { 0 },
+                snow_look: self.flat_snow_look(),
             },
         );
     }
@@ -369,6 +378,12 @@ impl Renderer {
         self.ocean_enabled && self.ocean.is_some()
     }
 
+    /// Whether the water around the camera is Tidewater's. Beside its sea, lakes keep their own view from in the water.
+    /// After `refresh_eye_wave_offset`.
+    pub(in crate::renderer) fn tidewater_at_eye(&self) -> bool {
+        self.ocean_settings.backend == 4 && !self.ocean.as_ref().is_some_and(|ocean| ocean.lake_over_eye)
+    }
+
     /// Promoted pool whose footprint (and outline) lies over `eye`; where several
     /// stack, the one whose plane is closest to the eye.
     pub(in crate::renderer) fn promoted_pool_over(&self, eye: Vec3) -> Option<usize> {
@@ -391,6 +406,8 @@ impl Renderer {
     pub(in crate::renderer) fn refresh_eye_wave_offset(&mut self, eye: Vec3) {
         let slot = self.wave_surface_active().then(|| self.promoted_pool_over(eye)).flatten();
         self.eye_wave_slot = slot;
+        let lake = self.ocean_settings.backend == 4 && slot.is_some_and(|slot| self.ocean_settings.lake_pool(slot));
+        if let Some(ocean) = self.ocean.as_mut() { ocean.lake_over_eye = lake; }
         let sample = slot.and_then(|slot| self.ocean.as_ref()?.eye_wave_sample(slot));
         self.eye_wave_offset = sample.map_or(0.0, |s| s.height);
     }

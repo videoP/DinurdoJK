@@ -21,6 +21,18 @@ pub(super) fn classic_light_alpha_allowed(alpha_mode: crate::renderer::DynamicMo
     )
 }
 
+/// `skin_draws.params.w` bit 1: the irradiance volume lights this surface per pixel, so body folds darken
+/// its colour (model_ghoul2_vertex.slang). Unlit stages have no lighting origin.
+pub(super) fn volume_lit_bit(
+    surface: &crate::renderer::DynamicModelSurface,
+    mode: crate::renderer::EntityAmbientLightingMode,
+) -> u32 {
+    let lit = mode == crate::renderer::EntityAmbientLightingMode::BevyIrradianceVolume
+        && surface.lighting_origin.is_some()
+        && classic_light_alpha_allowed(surface.alpha_mode);
+    u32::from(lit) << 1
+}
+
 /// rd-vanilla's byte product applies to every lit entity surface. Source 1
 /// materials keep their own per-pixel lighting (model_surface_adapters.slang),
 /// where an `r_pbr` MD3 follows the same curve to stay as bright as without it.

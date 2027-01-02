@@ -107,4 +107,20 @@ impl Pipelines {
             Ok(())
         })
     }
+    /// The same casters in one depth map for the engine's own use: `clip` takes its units to conventional depth.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode(&self,device:&wgpu::Device,encoder:&mut wgpu::CommandEncoder,world:&WorldGpu,view:&wgpu::TextureView,clip:Mat4,eye:Vec3,shader_time:f32,casters:&[Caster]){
+        let u=ShadowCasterUniform{view_proj:clip.to_cols_array_2d(),camera_pos_time:[eye.x,eye.y,eye.z,shader_time]};
+        let buffer=device.create_buffer_init(&wgpu::util::BufferInitDescriptor{label:Some("BSP depth camera"),contents:bytemuck::bytes_of(&u),usage:wgpu::BufferUsages::UNIFORM});
+        let camera=device.create_bind_group(&wgpu::BindGroupDescriptor{label:Some("BSP depth camera"),layout:&self.layout,entries:&[wgpu::BindGroupEntry{binding:0,resource:buffer.as_entire_binding()}]});
+        let mut pass=encoder.begin_render_pass(&wgpu::RenderPassDescriptor{label:Some("BSP depth"),color_attachments:&[],depth_stencil_attachment:Some(wgpu::RenderPassDepthStencilAttachment{view,depth_ops:Some(wgpu::Operations{load:wgpu::LoadOp::Clear(1.),store:wgpu::StoreOp::Store}),stencil_ops:None}),..Default::default()});
+        pass.set_vertex_buffer(0,world.vertex_buffer.slice(..));pass.set_index_buffer(world.index_buffer.slice(..),wgpu::IndexFormat::Uint32);
+        pass.set_bind_group(0,&camera,&[]);
+        for c in casters{
+            let b=&world.coarse_batches[c.coarse_index];let side=match c.sides{Sides::ClosedFront|Sides::AuthoredFront=>0,Sides::OpenBack=>1,Sides::TwoSided=>2};let mask=b.source.pipeline.class==DrawClass::Mask;
+            pass.set_pipeline(if mask{&self.mask[side]}else{&self.opaque[side]});
+            if mask{pass.set_bind_group(1,&b.bind_group,&[]);}
+            crate::renderer::world::draw::draw_world_batch_secondary(&mut pass,b,0..1);
+        }
+    }
 }

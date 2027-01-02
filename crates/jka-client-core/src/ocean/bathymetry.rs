@@ -76,48 +76,33 @@ fn water_surfaces<'a>(
     (sources, footprints)
 }
 
-fn bsp_triangles(footprint: &super::WaterFootprint) -> Vec<bathymetry::FootprintTriangle> {
-    footprint.triangles.iter().map(|t| t.map(|[x, z]| [x, -z])).collect()
+pub(super) fn bsp_triangles(triangles: &[super::MaskTriangle]) -> Vec<bathymetry::FootprintTriangle> {
+    triangles.iter().map(|t| t.map(|[x, z]| [x, -z])).collect()
 }
 
-/// Stock maps have no ocean slots or coast job. Keep their exact BSP outlines
-/// separately so enabling fish live never promotes a surface or starts the ocean.
-pub struct StockFishWater {
+/// The water fish live in: every water body of the map, whoever draws it. Lakes, seas and rivers keep their fish when
+/// the player's water or river settings change, and every client has the same ones.
+pub struct FishWater {
     pub source: Arc<super::coast_bed::Source>,
     pub surfaces: Vec<super::OceanSurface>,
 }
 
-pub fn stock_fish_water(
-    bsp: &Arc<Bsp>,
-    vertices: &[GpuVertex],
-    coarse: &[DrawBatch],
-    full: &[DrawBatch],
-) -> Option<Arc<StockFishWater>> {
-    let (sources, footprints) = water_surfaces(vertices, coarse, full);
-    let mut surfaces = Vec::new();
-    let mut outlines = Vec::new();
-    for footprint in &footprints {
-        if sources[footprint.members[0]].authored_ocean.is_some() {
-            continue;
+impl FishWater {
+    /// The largest bodies. Map-authored oceans have no bed in the BSP to place fish over.
+    pub fn new(bsp: &Arc<Bsp>, bodies: &super::water_kind::WaterBodies) -> Option<Arc<Self>> {
+        let (mut surfaces, mut outlines) = (Vec::new(), Vec::new());
+        for body in bodies.iter().filter(|body| !body.authored).take(super::OCEAN_MAX_SURFACES) {
+            outlines.push((surfaces.len() as u32, body.surface.plane_height, body.bsp_triangles()));
+            surfaces.push(body.surface);
         }
-        outlines.push((surfaces.len() as u32, footprint.plane, bsp_triangles(footprint)));
-        surfaces.push(super::OceanSurface {
-            plane_height: footprint.plane,
-            minimum: footprint.minimum,
-            maximum: footprint.maximum,
-        });
+        (!surfaces.is_empty()).then(|| Arc::new(Self {
+            source: super::coast_bed::Source::new(Arc::clone(bsp), outlines, None, None), surfaces,
+        }))
     }
-    if surfaces.is_empty() { return None; }
-    Some(Arc::new(StockFishWater {
-        source: super::coast_bed::Source::new(Arc::clone(bsp), outlines, None),
-        surfaces,
-    }))
-}
 
-impl StockFishWater {
     /// The shore job that a map prepared with the ocean gets while it loads.
     pub fn start_coastal(&self, map: &crate::scene::PreparedMap, base: &Path) -> Option<Arc<Job>> {
-        start(self.source.bsp(), &map.vertices, &map.batches, &map.pvs_batches, map.map_hash, base, None)
+        start(self.source.bsp(), &map.vertices, &map.batches, &map.pvs_batches, map.map_hash, base, Some(self))
     }
 }
 
@@ -130,7 +115,7 @@ pub fn start(
     full: &[DrawBatch],
     map_hash: u64,
     base: &Path,
-    _game: Option<&Path>,
+    fish: Option<&FishWater>,
 ) -> Option<Arc<Job>> {
     let selection_started = Instant::now();
     let (sources, footprints) = water_surfaces(vertices, coarse, full);
@@ -142,7 +127,7 @@ pub fn start(
         if sources[footprint.members[0]].authored_ocean.is_some() {
             continue;
         }
-        let exact = bsp_triangles(footprint);
+        let exact = bsp_triangles(&footprint.triangles);
         debug_footprints.push((slot as u32, footprint.plane, exact.clone()));
         let planar = footprint.members.iter().all(|&i| {
             let s = sources[i];
@@ -219,7 +204,7 @@ pub fn start(
         key[1]
     ));
     let job = Arc::new(Job {
-        upstream_shore: super::coast_bed::Source::new(Arc::clone(&bsp),debug_footprints.clone(),Some(directory)),
+        upstream_shore: super::coast_bed::Source::new(Arc::clone(&bsp),debug_footprints.clone(),Some(directory),fish.map(|fish|fish.source.as_ref())),
         status: Mutex::new(Status::Pending),
         selection_ms: selection_started.elapsed().as_secs_f64() * 1000.0,
         footprints: debug_footprints,
@@ -682,7 +667,7 @@ mod tests {
                 ocean: true,
                 grass: false,
                 client_physics: false,
-                gen_normal_maps: false,
+                gen_normal_maps: 0,
                 steam_audio: false,
                 planar_reflections: false,
                 planar_environment: false,

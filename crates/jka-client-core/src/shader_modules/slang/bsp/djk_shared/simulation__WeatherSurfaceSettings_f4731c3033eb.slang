@@ -14,6 +14,8 @@ struct WeatherSurfaceSettings {
     float4 wake_b[24];
     // rgb: hue of the water, w: how much of it (acid rain, else 0).
     float4 water_tint;
+    // Flat snow: r_snowGlow, r_snowGlints, 0, units per metre. 0 without snow weather.
+    float4 snow_look;
 };
 
 struct WeatherField {

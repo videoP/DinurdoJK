@@ -169,7 +169,7 @@ impl Renderer {
         }
         self.contact_shadows_enabled = effects.contact_shadows && !photographic_ir;
         self.weather.fog.mode = effects.fog_mode;
-        self.weather.fog.strength = effects.fog_strength.clamp(0.0, ui::MAX_FOG_STRENGTH);
+        self.weather.fog.strength = effects.fog_strength.clamp(ui::MIN_FOG_STRENGTH, ui::MAX_FOG_STRENGTH);
         self.weather.fog.custom_color = (effects.fog_color_custom && effects.fog_mode != ui::FogMode::Off)
             .then_some(effects.fog_color);
         self.weather.fog.snow_fog = None;
@@ -318,7 +318,7 @@ impl Renderer {
             // There is one atmospheric wind for the rendered world. Keep the
             // ocean simulation on the same source even when this value came from
             // a legacy r_we override rather than the user's r_weatherWind cvar.
-            let mut ocean_settings = self.ocean_settings;
+            let mut ocean_settings = self.asked_ocean_settings();
             ocean_settings.wind = atmospheric_wind;
             self.set_ocean_settings(ocean_settings);
         }
@@ -337,7 +337,8 @@ impl Renderer {
         self.ninja_snow_volume.placement = super::super::ninja_snow_volume::SnowDriftPlacement::from_cvar(effects.snow_drift);
         self.ninja_snow_volume.ground_fog_density = effects.ground_fog;
         self.ninja_snow_volume.smoke_dust_look = effects.smoke_dust;
-        self.ninja_snow_volume.ground = effects.snow_ground;
+        self.ninja_snow_volume.ground = super::super::ninja_snow_volume::SnowSurface::from_cvar(effects.snow_ground);
+        self.ninja_snow_volume.deep_material = effects.deep_snow_material != 0;
         self.ninja_snow_volume.weather_light = effects.snow_weather_light.min(1);
         self.ninja_snow_volume.sky_contribution = effects.snow_sky_contribution;
         self.ninja_snow_volume.ground_color = effects.snow_ground_color;

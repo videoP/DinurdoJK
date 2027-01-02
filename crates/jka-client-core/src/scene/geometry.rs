@@ -51,7 +51,7 @@ pub(in crate::scene) struct GroupKey {
     pub(in crate::scene) planar_group: Option<PlanarGroupKey>,
     /// Streamed HMM surfaces draw apart from the rest of their material, so
     /// their draws never share index ranges with patch or compiled-model LOD.
-    /// Always false with r_hmm 0.
+    /// Always false without mesh relief.
     pub(in crate::scene) hmm: bool,
 }
 

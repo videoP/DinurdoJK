@@ -1949,6 +1949,8 @@ impl PlayerPresenter {
         // frames and CG_FootStep wants ground under the player (a wall run excepted).
         let jk2 = jka_assets::pk3::active_jk2().is_some();
         let mut jk2_step = false;
+        // The JK2 foot on the ground, whether or not it makes a sound: (right, running).
+        let mut jk2_landed = None;
         // (anim name, old frame, frame, groundEntityNum) of a due footfall, for cg_footstepDebug.
         let mut jk2_step_info = ("", 0, 0, jka_movement::ENTITY_NONE);
         if jk2 && entity.entity_type != ET_BODY {
@@ -1964,6 +1966,9 @@ impl PlayerPresenter {
                             .unwrap_or(jka_movement::ENTITY_NONE);
                         let anim = jka_assets::animation::AnimationSet::name(step.anim).unwrap_or("?");
                         jk2_step_info = (anim, step.old_frame, step.frame, ground);
+                        jk2_landed = (wall_run || ground != jka_movement::ENTITY_NONE).then(|| {
+                            (footsteps::jk2_step_right(animations, step.anim, step.frame), anim.contains("RUN"))
+                        });
                         // CG_FootStep: only a wall run steps without ground under it.
                         // cg_footsteps is not consulted by the animation path in MVSDK
                         // (only the EV_FOOTSTEP handlers read it), but a player who
@@ -1989,8 +1994,9 @@ impl PlayerPresenter {
                 }
             }
         }
+        // The glute jiggle follows the feet with cg_footsteps off too.
         if !jk2
-            && self.footstep_stages.any()
+            && (self.footstep_stages.any() || self.jiggle.enabled())
             && entity.entity_type != ET_BODY
             && footsteps::npc_class_steps(entity.state.field_i32("NPC_class").unwrap_or(0))
         {
@@ -2016,6 +2022,16 @@ impl PlayerPresenter {
         if local_emote.is_some() {
             footsteps.clear();
             jk2_step = false;
+            jk2_landed = None;
+        }
+        if let Some((right, heavy)) = jk2_landed {
+            self.jiggle.footfall(entity.number, right, heavy, current_time);
+        }
+        for foot in &footsteps {
+            self.jiggle.footfall(entity.number, foot.right_foot(), foot.heavy(), current_time);
+        }
+        if !self.footstep_stages.any() {
+            footsteps.clear();
         }
         let cull_origin = ghoul2_render_origin(entity);
         let mut raster_visible = submit_geometry;

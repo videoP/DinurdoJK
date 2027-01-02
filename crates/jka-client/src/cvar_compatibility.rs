@@ -39,7 +39,7 @@ pub(crate) fn digest(text: &str) -> String {
         .replace(", marine_fish: 0.0", "")
         .replace(", marine_fish_shadows: true", "")
         .replace(", reef_shadows: true", "")
-        .replace(", reflected_light: 1.0, reflected_light_reach: 20.0", "")
+        .replace(", reflected_light: 1.0, reflected_light_reach: 8.0", "")
         .replace(", caustics: 1.0, caustics_noise: false, sea_haze: false, tidewater_authored: ", ", tidewater_authored: ")
         // These fields were added after the frozen Debug layout. Project them
         // out for legacy fixtures; promoted defaults and live A/B setters are
@@ -83,9 +83,9 @@ pub(crate) fn digest(text: &str) -> String {
         .replace(", jiggle_breast_softness: 0.0, jiggle_glute_softness: 0.0, jiggle_stomach_softness: 0.0", "")
         .replace(", jiggle_swirl: 0.35, jiggle_move_kick: 1.0", "")
         .replace(", jiggle_breast_size: 0.0", "")
-        .replace(", jiggle_glute_size: 0.0, jiggle_breast_shape: 0.5", "")
+        .replace(", jiggle_glute_size: 0.0, jiggle_glute_crease: 0.4, jiggle_breast_shape: 0.5", "")
         .replace(", face_shape: [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5]", "")
-        .replace(", body_shoulders: 0.5, body_torso: 0.5, body_arms: 0.5, body_hands: 0.5, body_calves: 0.5, body_feet: 0.5", "")
+        .replace(", body_shoulders: 0.5, body_torso: 0.5, body_arms: 0.5, body_hands: 0.5, body_calves: 0.5, body_feet: 0.5, body_head: 0.5", "")
         .replace(", body_muscle: 0.5, body_weight: 0.5, body_height: 0.5, body_belly: 0.0, body_waist: 0.5, body_hips: 0.5, body_thighs: 0.5, body_age: 0.5", "")
         // Removed jiggle controls; keep the old layout.
         .replace(", dismemberment: ", ", jiggle_breast_strength: 1.0, jiggle_glute_strength: 1.0, jiggle_stiffness: 1.0, jiggle_damping: 1.0, jiggle_glute_lift: 0.0, dismemberment: ")
@@ -199,6 +199,7 @@ pub(crate) fn assert_snapshot(name: &str, actual: &str) {
                     && !line.starts_with("seta r_bodyOtherPlayers ")
                     && !line.starts_with("seta ui_simpleMainMenu ")
                     && !line.starts_with("seta r_jiggleGluteSize ")
+                    && !line.starts_with("seta r_jiggleGluteCrease ")
                     && !line.starts_with("seta r_jiggleBreastAmount ")
                     && !line.starts_with("seta r_jiggleGluteAmount ")
                     && !line.starts_with("seta r_jiggleStomachAmount ")
@@ -220,6 +221,7 @@ pub(crate) fn assert_snapshot(name: &str, actual: &str) {
                     && !line.starts_with("seta r_bodyHands ")
                     && !line.starts_with("seta r_bodyCalves ")
                     && !line.starts_with("seta r_bodyFeet ")
+                    && !line.starts_with("seta r_bodyHead ")
                     && !line.starts_with("seta r_faceNoseSize ")
                     && !line.starts_with("seta r_faceNoseWidth ")
                     && !line.starts_with("seta r_faceMouthSize ")

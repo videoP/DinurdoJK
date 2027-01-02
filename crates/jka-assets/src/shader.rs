@@ -495,6 +495,8 @@ pub struct Shader {
     /// `q3map_dinurdoSnowDepth <units>`: how high the snow lies on this snow material.
     /// The `q3map` prefix keeps stock renderers and map compilers reading the shader.
     pub snow_depth: Option<f32>,
+    /// `q3map_dinurdoWater salt|fresh`: what kind of water this is, over what the map's shape says.
+    pub water_kind: Option<WaterKind>,
     pub cull: String,
     /// Classic id Tech 3 portal/mirror surface. The renderer can use this as
     /// an authored planar-reflection mask instead of guessing from gloss.
@@ -591,6 +593,10 @@ pub struct Shader {
     pub stages: Vec<Stage>,
     pub unsupported: Vec<String>,
 }
+
+/// Sea water, or that of rivers, lakes and ponds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum WaterKind { Salt, Fresh }
 
 /// One `q3map_dinurdoPromoted` line. `system` is lowercase; `target` is the
 /// authored replacement shader name, or None to hide the surface.
@@ -1577,6 +1583,13 @@ fn parse_shader_directive(
         "q3map_dinurdosnowdepth" => {
             shader.snow_depth = args.first().and_then(|value| value.parse::<f32>().ok())
                 .filter(|value| value.is_finite() && *value > 0.0);
+        }
+        "q3map_dinurdowater" => {
+            shader.water_kind = match first.to_ascii_lowercase().as_str() {
+                "salt" => Some(WaterKind::Salt),
+                "fresh" => Some(WaterKind::Fresh),
+                _ => return Err("expected q3map_dinurdoWater salt|fresh".into()),
+            };
         }
         "q3map_dinurdopromoted" if !first.is_empty() => {
             // A second token other than `none`/`-` is the

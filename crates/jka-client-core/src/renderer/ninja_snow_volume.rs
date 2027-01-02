@@ -72,6 +72,19 @@ fn shift_hue(rgb: [f32; 3], target: [f32; 3], weight: f32) -> [f32; 3] {
 /// Sky light of the clouds, a little under sunlit snow in ffa3's yard, by eye.
 const CHEAP_AMBIENT: f32 = 0.7;
 
+/// What exposed ground turns into while it snows: `r_snowGround`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::renderer) enum SnowSurface {
+    #[default]
+    Map,
+    Ninja,
+    /// wobble-fx's snow (`deep_snow.slang`).
+    Wobble,
+}
+impl SnowSurface {
+    pub(in crate::renderer) fn from_cvar(value: u8) -> Self { match value { 0 => Self::Map, 1 => Self::Ninja, _ => Self::Wobble } }
+}
+
 #[derive(Default)]
 pub(in crate::renderer) struct NinjaSnowVolumeState {
     /// Snow, or Sand while JKA sand weather is on. The fields below hold that
@@ -82,8 +95,10 @@ pub(in crate::renderer) struct NinjaSnowVolumeState {
     pub(in crate::renderer) ground_fog_density: f32,
     /// `r_dustDensity`, for the smoke sprites.
     pub(in crate::renderer) smoke_dust_look: crate::ui::SmokeDustLook,
-    /// `r_snowGround`: exposed ground takes MI_Snow_Composite while snowing.
-    pub(in crate::renderer) ground: bool,
+    /// `r_snowGround`: what exposed ground turns into while it snows.
+    pub(in crate::renderer) ground: SnowSurface,
+    /// `r_deepSnowMaterial`: snow with real depth is Fluid Ninja's, not the map's own picture.
+    pub(in crate::renderer) deep_material: bool,
     /// `r_snowWeatherLight`: 0 map light, 1 weather light.
     pub(in crate::renderer) weather_light: u8,
     /// `r_snowSkyContribution` 0..1: how far weather light follows the sky light a surface gets.
@@ -147,7 +162,7 @@ impl Renderer {
     /// JKA snow weather paints exposed ground (`r_snowGround`). Also read by the
     /// map install, so the first world variant already has the receiver.
     pub(in crate::renderer) fn weather_snow_ground_wanted(&self) -> bool {
-        jka_ninja::INCLUDED && self.ninja_snow_volume.ground
+        jka_ninja::INCLUDED && self.ninja_snow_volume.ground != SnowSurface::Map
             && self.weather.snow.enabled && self.weather.snow.density_scale > 0.001
     }
 
@@ -241,7 +256,7 @@ impl Renderer {
 
     /// The smoke sprites (snow, sand and acid rain) and the ground fog (snow and sand).
     fn prepare_snow_clouds(&mut self, draw_world: bool, camera: Vec3, player: Option<Vec3>, under_ocean: bool) -> bool {
-        use super::snow_clouds::{CloudLight, GroundFog, MapLightSource, Smoke};
+        use super::snow_clouds::{CloudLight, FogFloor, GroundFog, MapLightSource, Smoke};
         let snowing = self.weather.snow.enabled && self.weather.snow.density_scale > 0.001;
         let acid = (self.weather.rain.enabled && self.weather.rain.acid() && self.weather.rain.acid_fumes)
             .then(|| acid_vapour(self.weather.rain.tint));
@@ -283,7 +298,7 @@ impl Renderer {
         };
         // Ground in weather light is lit by the weather, and so are the clouds over it. Relit, that is the map's
         // light in the weather's hue, which follows the time of day.
-        let weather_light = self.ninja_snow_volume.ground && self.ninja_snow_volume.weather_light != 0;
+        let weather_light = self.ninja_snow_volume.ground != SnowSurface::Map && self.ninja_snow_volume.weather_light != 0;
         let weather = self.entity_weather_light().filter(|_| weather_light);
         let linear = self.dynamic_model_renderer.classic_light_linear;
         let look = self.ninja_snow_volume.smoke_dust_look;
@@ -316,9 +331,14 @@ impl Renderer {
         if fog {
             let lightmapped = map_light.filter(|_| self.lightmaps_hold_the_light()).and(self.world.as_ref())
                 .and_then(|world| world.static_ao_source.as_ref()).map(|source| &source.lightmap_triangles);
+            let on = FogFloor {
+                field,
+                snow: self.deep_snow.is_some().then_some(self.world.as_ref()).flatten().map(|world| Arc::clone(&world.deep_snow_ground)),
+                snowing: self.surface_deformation.weather_ground() && !self.surface_deformation.weather_sand(),
+            };
             let state = &mut self.ninja_snow_volume;
-            if state.ground_fog.as_ref().is_none_or(|fog| !fog.is_for(key, &field)) {
-                state.ground_fog = Some(GroundFog::new(&self.device, &self.queue, key, field));
+            if state.ground_fog.as_ref().is_none_or(|fog| !fog.is_for(key, &on)) {
+                state.ground_fog = Some(GroundFog::new(&self.device, &self.queue, key, on));
             }
             if let Some(fog) = &mut state.ground_fog {
                 let actors = self.river_ninja_entities.as_deref().map(Vec::as_slice).unwrap_or(&[]);
@@ -385,7 +405,7 @@ impl Renderer {
         let state = &mut self.ninja_snow_volume;
         if state.map.as_ref().is_none_or(|old| !Arc::ptr_eq(old, &source)) {
             *state = NinjaSnowVolumeState {
-                level: state.level, placement: state.placement, ground: state.ground,
+                level: state.level, placement: state.placement, ground: state.ground, deep_material: state.deep_material,
                 weather_light: state.weather_light, sky_contribution: state.sky_contribution, ground_color: state.ground_color, melt: state.melt,
                 slope_drift: state.slope_drift, ground_fog_density: state.ground_fog_density, smoke_dust_look: state.smoke_dust_look,
                 cloud_color: state.cloud_color, light: state.light, ..Default::default()
@@ -395,14 +415,16 @@ impl Renderer {
         let level = state.level;
         let ground = self.weather_snow_ground_wanted();
         self.set_weather_snow_level(level);
+        self.set_weather_snow_crust(ground && level == SnowLevel::Snow && self.ninja_snow_volume.ground == SnowSurface::Wobble);
         // Snow ground: the composite receiver on exposed ground, with its Stage 2
         // sim. Exposure is the weather occlusion field the rain shelter rule uses.
         self.set_weather_snow_ground(ground);
+        self.sync_deep_snow_material();
         // The weather surface uniform carries the occlusion field and the snow
         // light inputs; snowing without rain does not refresh it per frame.
         if ground { self.ensure_weather_occlusion(); }
         self.update_snow_melt(ground, camera_position);
-        let key = if ground {
+        let key = if ground || self.surface_deformation.deep_snow() {
             let sun = self.snow_sun();
             crate::pipeline_jobs::hash_config(&(
                 self.weather.rain.occlusion_ready(),
@@ -413,7 +435,8 @@ impl Renderer {
                 (self.snow_ground_sky_rgb8(), self.weather_sun_cut().to_bits()),
                 self.ninja_snow_volume.ground_color.map(f32::to_bits),
                 (self.snow_light_key(), level, self.ninja_snow_volume.melt,
-                    self.shadow_resources.snow_melt_view != self.shadow_resources.snow_melt_fallback),
+                    self.shadow_resources.snow_melt_view != self.shadow_resources.snow_melt_fallback,
+                    self.flat_snow_look().map(f32::to_bits)),
             )).max(1)
         } else { 0 };
         if key != self.ninja_snow_volume.ground_uniform {

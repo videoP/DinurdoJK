@@ -97,6 +97,7 @@ pub struct WeatherSurfaceUniform {
     pub wake_b: [[f32; 4]; WAKE_MAX_EVENTS],
     /// Hue of the water on the ground (acid rain), and how much of it, else zero.
     pub water_tint: [f32; 4],
+    pub snow_look: [f32; 4],
 }
 
 /// Frame environment the surface shaders need besides the rain state itself.
@@ -120,6 +121,8 @@ pub struct WeatherSurfaceEnvironment<'a> {
     pub snow_color_rgb8: u32,
     /// `r_snowMelt` while the melt mask is bound, else 0 (occlusion_size.z bits 1/2).
     pub snow_melt: u8,
+    /// Glow, glints, the sun's share of the map's light, units per metre; 0 without snow weather.
+    pub snow_look: [f32; 4],
 }
 
 #[repr(C)]
@@ -988,6 +991,7 @@ impl RainSystem {
                 } else {
                     [0.0; 4]
                 },
+                snow_look: environment.snow_look,
             }),
         );
     }

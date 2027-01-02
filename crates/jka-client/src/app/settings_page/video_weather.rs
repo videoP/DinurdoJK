@@ -8,7 +8,7 @@ use crate::app::App;
 use crate::blue_water_environment::Settings as Sky;
 use crate::ui as u;
 use crate::ui::kit::Tone;
-use crate::ui::{FootprintMode, VideoSettings};
+use crate::ui::VideoSettings;
 use crate::world_effects::WeatherType;
 
 fn percent(value: f32) -> String {
@@ -23,13 +23,7 @@ fn reset_env(row: usize) -> VideoId {
     VideoId::Reset(R::Environment(row))
 }
 
-/// Low end of the slider: 0 means "map default" to the renderer.
-const MIN_FOG_STRENGTH: f32 = 0.05;
 const KNOT: f32 = 0.514_444 * crate::ocean::OCEAN_UNITS_PER_METER;
-const FOOTPRINTS: [FootprintMode; 5] = [
-    FootprintMode::Off, FootprintMode::TwoD, FootprintMode::ThreeD, FootprintMode::Ninja, FootprintMode::NinjaComposite,
-];
-const FOOTPRINT_LABELS: [&str; 5] = ["Off", "2D stamp", "3D + 2D stamp", "Ninja", "Ninja composite"];
 
 impl App {
     pub(super) fn weather_rows(&self, rows: &mut Rows) -> (String, String) {
@@ -47,14 +41,26 @@ impl App {
         self.wind_rows(rows, &d);
 
         rows.section("Fog");
-        // 0 is the map's own density; unlocked, a multiple of it.
-        let locked = v.fog_strength <= 0.001;
-        let strength = if locked { 1.0 } else { v.fog_strength };
-        rows.slider(act(|app, value| if let Value::Number(n) = value { app.set_fog_strength(n.max(MIN_FOG_STRENGTH)) }),
+        if v.fog_mode == u::FogMode::Off {
+            rows.note("Fog mode is Off (Environment quality), so these do nothing.", Tone::Faint);
+        }
+        // An offset from the map's fog, with 0 (locked) in the middle.
+        let offset = v.fog_strength;
+        let locked = offset.abs() <= 0.001;
+        rows.slider(act(|app, value| if let Value::Number(n) = value { app.set_fog_strength(n) }),
             "Fog strength",
-            "Locked, fog keeps the map's own density. Unlock to scale it relative to the map's; on a map with no fog of its own, unlocked adds fog.",
-            "r_fogStrength", strength, MIN_FOG_STRENGTH, u::MAX_FOG_STRENGTH, 0.05);
-        rows.display_last(&if locked { "Map default".to_owned() } else { format!("{strength:.2}\u{d7}") });
+            "Locked, fog is the map's own. Left of the middle thins the map's fog, down to none. Right of the middle adds fog on top, on any map.",
+            "r_fogStrength", offset, u::MIN_FOG_STRENGTH, u::MAX_FOG_STRENGTH, 0.05);
+        rows.segmented_last(0.0);
+        rows.display_last(&if locked {
+            "Map default".to_owned()
+        } else if offset > 0.0 {
+            format!("+{offset:.2} added")
+        } else if offset <= u::MIN_FOG_STRENGTH + 0.001 {
+            "No map fog".to_owned()
+        } else {
+            format!("Map {}", percent(1.0 + offset))
+        });
         rows.lock_last(act(|app, value| if let Value::Bool(on) = value { app.set_fog_strength(if on { 0.0 } else { 1.0 }) }), locked);
         rows.color(act(|app, value| if let Value::Color(rgb) = value { app.set_fog_color(true, rgb) }),
             "Fog color",
@@ -128,7 +134,7 @@ impl App {
                 ("0", "Off"), ("1", "Capillary"), ("2", "Damped"), ("3", "Spring"),
             ];
             rows.cvar_choice("Rain ripples",
-                "Raindrops disturb map water, Lakes and Tidewater. Choose capillary waves, damped waves or spring oscillations. Independent of Rain splashes and player wakes.",
+                "Raindrops disturb water of every quality but Fluid Ninja. Choose capillary waves, damped waves or spring oscillations. Independent of Rain splashes and player wakes.",
                 "r_rainWaterRipples", &RIPPLES, &v.rain_water_ripples.to_string());
             rows.reset_by(RIPPLES[d.rain_water_ripples as usize].1,
                 act(|app, _| app.set_rain_water_ripples(VideoSettings::default().rain_water_ripples)));
@@ -142,12 +148,12 @@ impl App {
             rows.reset_by(&percent(d.rain_streaks), act(|app, _| app.set_baked_field(|v| v.rain_streaks = VideoSettings::default().rain_streaks)));
             rows.slider(act(|app, value| if let Value::Number(n) = value { app.set_puddle_scatter(n) }),
                 "Scattered puddles", "Puddles on large level ground. How readily rain collects on plazas and roads; enclosed basins flood regardless.",
-                "", v.puddle_scatter, 0.0, 1.0, 0.01);
+                "r_puddleScatter", v.puddle_scatter, 0.0, 1.0, 0.01);
             rows.display_last(&percent(v.puddle_scatter));
             rows.reset_by(&percent(d.puddle_scatter), reset_env(u::ENV_ROW_PUDDLE_SCATTER));
             rows.slider(act(|app, value| if let Value::Number(n) = value { app.set_rain_grade(n) }),
                 "Rain color grade", "Wet-weather grade that fades in with rain. Cooler shadows, warmer highlights and richer neon; 0% leaves the picture untouched.",
-                "", v.rain_grade, 0.0, 1.0, 0.01);
+                "r_rainGrade", v.rain_grade, 0.0, 1.0, 0.01);
             rows.display_last(&percent(v.rain_grade));
             rows.reset_by(&percent(d.rain_grade), reset_env(u::ENV_ROW_RAIN_GRADE));
             self.thunderstorm_rows(rows, &d);
@@ -254,7 +260,7 @@ impl App {
         rows.slider(act(|app, value| if let Value::Number(n) = value { app.set_weather_wind_speed(n * KNOT) }),
             if forced { "Wind (forced by JAPRO)" } else { "Wind" },
             "Base wind speed in knots. Locked, it follows the weather (r_we); under the map's own weather, it is the map's wind if it sends one. Unlock to set your own. A jaPRO map with its own wind (misc_dynamic_weather) overrides both.",
-            "", speed, 0.0, 250.0, 1.0);
+            "r_weatherWind", speed, 0.0, 250.0, 1.0);
         rows.display_last(&format!("{speed:.0} kt"));
         if forced {
             rows.disable_last(true);
@@ -266,15 +272,15 @@ impl App {
         if locked { return; }
         let direction = wind.direction.rem_euclid(360.0);
         rows.slider(act(|app, value| if let Value::Number(n) = value { app.set_weather_wind_direction(n) }),
-            "Wind direction", "Compass heading the wind blows toward. In degrees.", "", direction, 0.0, 360.0, 1.0);
+            "Wind direction", "Compass heading the wind blows toward. In degrees.", "r_weatherWind", direction, 0.0, 360.0, 1.0);
         rows.display_last(&format!("{direction:.0}°"));
         rows.reset_by(&format!("{:.0}°", d.weather_wind.direction.rem_euclid(360.0)), reset_env(u::ENV_ROW_WEATHER_WIND_DIRECTION));
         rows.slider(act(|app, value| if let Value::Number(n) = value { app.set_weather_gust_strength(n) }),
-            "Gust strength", "Continuous speed variation of the wind.", "", wind.gust, 0.0, 1.0, 0.01);
+            "Gust strength", "Continuous speed variation of the wind.", "r_weatherWind", wind.gust, 0.0, 1.0, 0.01);
         rows.display_last(&percent(wind.gust));
         rows.reset_by(&percent(d.weather_wind.gust), reset_env(u::ENV_ROW_WEATHER_GUST_STRENGTH));
         rows.slider(act(|app, value| if let Value::Number(n) = value { app.set_weather_direction_variation(n) }),
-            "Direction variation", "Maximum angular wandering of the wind.", "", wind.shift, 0.0, 180.0, 1.0);
+            "Direction variation", "Maximum angular wandering of the wind.", "r_weatherWind", wind.shift, 0.0, 180.0, 1.0);
         rows.display_last(&format!("{:.0}°", wind.shift));
         rows.reset_by(&format!("{:.0}°", d.weather_wind.shift), reset_env(u::ENV_ROW_WEATHER_DIRECTION_VARIATION));
     }
@@ -355,12 +361,11 @@ impl App {
                 }));
             });
         }
-        rows.cvar_switch("Snow ground",
-            "Ground open to the sky becomes Fluid Ninja snow while it snows; it fades softly into the map texture under cover. Needs the Ninja build.",
-            "r_snowGround", v.snow_ground);
-        rows.reset_by(on_off(d.snow_ground), act(|app, _| app.set_baked_field(|v| v.snow_ground = VideoSettings::default().snow_ground)));
-        if !v.snow_ground { return; }
-        rows.subsettings(|rows| {
+        let deep = crate::scene::deep_snow::enabled();
+        // Only Fluid Ninja snow has a color of its own.
+        let ninja = v.snow_ground == 1 || v.deep_snow_material != 0 && deep;
+        if v.snow_ground == 0 && !ninja { return; }
+        if ninja {
             rows.color(act(|app, value| if let Value::Color(rgb) = value {
                     app.set_baked_field(|v| v.snow_ground_color = rgb);
                     app.publish_ui();
@@ -371,28 +376,28 @@ impl App {
                 app.set_baked_field(|v| v.snow_ground_color = u::SNOW_GROUND_COLOR_DEFAULT);
                 app.publish_ui();
             }));
-            rows.cvar_choice("Snow light",
-                "Map light keeps the map's own light. Weather light gives it the snow sky color (Snow weather light above) and dims the sun by the snow amount. Relighting adds its own sun on top.",
-                "r_snowWeatherLight", &[("0", "Map light"), ("1", "Weather light")],
-                &v.snow_weather_light.to_string());
-            rows.reset_by("Weather light", act(|app, _| app.set_baked_field(|v| v.snow_weather_light = 1)));
-            if v.snow_weather_light != 0 {
-                rows.subsettings(|rows| {
-                    rows.slider(act(|app, value| if let Value::Number(n) = value {
-                            app.set_baked_field(|v| v.snow_sky_contribution = n.clamp(0.0, 1.0));
-                        }), "Sky contribution",
-                        "How far Weather light follows the sky light reaching each surface. 100%: rooms keep the map's own light. 0%: the whole map is tinted alike.",
-                        "r_snowSkyContribution", v.snow_sky_contribution, 0.0, 1.0, 0.01);
-                    rows.display_last(&percent(v.snow_sky_contribution));
-                    rows.reset_by(&percent(d.snow_sky_contribution), act(|app, _| app.set_baked_field(|v| v.snow_sky_contribution = VideoSettings::default().snow_sky_contribution)));
-                });
-            }
-            rows.cvar_choice("Heat melts snow",
-                "Snow near lava, light-emitting surfaces, small glowing lights and lit lightsabers melts. A saber melts it only while it is there, and what it melted fills in again within three minutes. Clear only removes it; Slush & water adds a raised rim, a wet edge and puddles.",
-                "r_snowMelt", &[("0", "Off"), ("1", "Clear only"), ("2", "Slush & water")],
-                &v.snow_melt.to_string());
-            rows.reset_by("Slush & water", act(|app, _| app.set_baked_field(|v| v.snow_melt = VideoSettings::default().snow_melt)));
-        });
+        }
+        rows.cvar_choice("Snow light",
+            "Map light keeps the map's own light. Weather light gives it the snow sky color (Snow weather light above) and dims the sun by the snow amount. Relighting adds its own sun on top.",
+            "r_snowWeatherLight", &[("0", "Map light"), ("1", "Weather light")],
+            &v.snow_weather_light.to_string());
+        rows.reset_by("Weather light", act(|app, _| app.set_baked_field(|v| v.snow_weather_light = 1)));
+        if v.snow_weather_light != 0 {
+            rows.subsettings(|rows| {
+                rows.slider(act(|app, value| if let Value::Number(n) = value {
+                        app.set_baked_field(|v| v.snow_sky_contribution = n.clamp(0.0, 1.0));
+                    }), "Sky contribution",
+                    "How far Weather light follows the sky light reaching each surface. 100%: rooms keep the map's own light. 0%: the whole map is tinted alike.",
+                    "r_snowSkyContribution", v.snow_sky_contribution, 0.0, 1.0, 0.01);
+                rows.display_last(&percent(v.snow_sky_contribution));
+                rows.reset_by(&percent(d.snow_sky_contribution), act(|app, _| app.set_baked_field(|v| v.snow_sky_contribution = VideoSettings::default().snow_sky_contribution)));
+            });
+        }
+        rows.cvar_choice("Heat melts snow",
+            "Snow near lava, light-emitting surfaces, small glowing lights and lit lightsabers melts. A saber melts it only while it is there, and what it melted fills in again within three minutes. Clear only removes it; Slush & water adds a raised rim, a wet edge and puddles.",
+            "r_snowMelt", &[("0", "Off"), ("1", "Clear only"), ("2", "Slush & water")],
+            &v.snow_melt.to_string());
+        rows.reset_by("Slush & water", act(|app, _| app.set_baked_field(|v| v.snow_melt = VideoSettings::default().snow_melt)));
     }
 
     /// The ground fog, one density for snow and sand.
@@ -517,18 +522,5 @@ impl App {
                 });
             }
         });
-    }
-
-    /// Footprints, on the Surface page.
-    pub(super) fn footprint_row(&self, rows: &mut Rows, d: &VideoSettings) {
-        let current = FOOTPRINTS.iter().position(|m| *m == self.video.footprints).unwrap_or(2);
-        rows.dropdown(act(|app, value| if let Value::Index(k) = value {
-                app.set_environment_quality_segment(u::ENV_ROW_FOOTPRINTS, k);
-            }),
-            "Footprints",
-            "Tracks left in snow and sand. The 2D stamp is a decal; 3D also displaces local snow so prints have real depth.",
-            "r_footprints", &FOOTPRINT_LABELS, current);
-        rows.reset_by(FOOTPRINT_LABELS[FOOTPRINTS.iter().position(|m| *m == d.footprints).unwrap_or(2)],
-            reset_env(u::ENV_ROW_FOOTPRINTS));
     }
 }

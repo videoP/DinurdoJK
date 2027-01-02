@@ -43,6 +43,7 @@ impl App {
             body_shape: video.body_shape_params(),
             breast_size: video.jiggle_breast_size,
             glute_size: video.jiggle_glute_size,
+            glute_crease: video.jiggle_glute_crease,
             breast_shape: video.jiggle_breast_shape,
         }
     }

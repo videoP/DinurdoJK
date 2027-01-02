@@ -289,6 +289,7 @@ pub(in crate::scene) fn prepare_map_document_with_assets_options(
     let (library, library_debug) = materials::shared_shader_library(assets, &mut warnings, jobs, options.pbr_materials)?;
     let mut textures = Textures::new();
     textures.set_pbr_companions(options.pbr_materials);
+    textures.set_relief_heights(options.relief_heights);
     let mut material_lookup = BTreeMap::<String, usize>::new();
     let mut map_materials = Vec::<MapMaterial>::new();
     let mut groups = BTreeMap::<MapGroupKey, MapGeometry>::new();
@@ -651,12 +652,13 @@ pub(in crate::scene) fn prepare_map_document_with_assets_options(
     Ok(PreparedMap {
         deep_snow: Arc::default(),
         river_plans: Arc::default(),
+        water_bodies: Arc::default(),
         river_promotion_mode: 0,
         river_debug: Arc::default(),
         patch_draws: Vec::new(),
         inline_patch_draws: Vec::new(),
         coastal_bathymetry: None,
-        stock_fish_water: None,
+        fish_water: None,
         world_flares: Vec::new(),
         shader_library: library,
         shader_vfs: None,

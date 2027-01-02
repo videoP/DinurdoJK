@@ -72,7 +72,7 @@ impl App {
             }),
             "Vision mode",
             "Thermal or photographic infrared. Modes Predator to Heat debug show estimated heat. Photo IR is a reflected-light, monochrome near-IR approximation (the Dune: Part Two look): vegetation and skin lighten, water and sky darken, and scene shadows remain. RGB textures cannot provide measured IR reflectance. Each active mode uses its own lazy shaders; Off has no vision-specific work.",
-            "", &VISION, usize::from(v.thermal_vision).min(VISION.len() - 1));
+            "r_thermalVision", &VISION, usize::from(v.thermal_vision).min(VISION.len() - 1));
 
         rows.section("Stylized look");
         let look = v.stylize;
@@ -236,14 +236,14 @@ impl App {
             }),
             "CRT style",
             "Which Lottes filter runs. Lottes Fast is the optimized 2/8-tap CRTS port. Lottes is Timothy Lottes' original full 42-fetch filter with its built-in bloom and upstream defaults.",
-            "", &CRT_STYLE_LABELS, position(&CRT_STYLES, &v.crt_style, 0));
+            "r_crtStyle", &CRT_STYLE_LABELS, position(&CRT_STYLES, &v.crt_style, 0));
         rows.reset_by(CRT_STYLE_LABELS[position(&CRT_STYLES, &d.crt_style, 0)], vreset(u::VIDEO_ROW_CRT_STYLE));
         rows.choice(act(|app, value| if let Value::Index(k) = value {
                 if let Some(&reference) = CRT_REFERENCES.get(k) { app.set_crt_reference(reference) }
             }),
             "Reference resolution",
             "Virtual source resolution of the CRT reconstruction. Does not lower the renderer's actual resolution.",
-            "", &CRT_REFERENCE_LABELS, position(&CRT_REFERENCES, &v.crt_reference, 0));
+            "r_crtReference", &CRT_REFERENCE_LABELS, position(&CRT_REFERENCES, &v.crt_reference, 0));
         rows.reset_by(CRT_REFERENCE_LABELS[position(&CRT_REFERENCES, &d.crt_reference, 0)], vreset(u::VIDEO_ROW_CRT_REFERENCE));
         if v.crt_style != CrtStyle::LottesFast {
             return;
@@ -253,39 +253,39 @@ impl App {
             }),
             "Quality",
             "crt-lottes-fast reconstruction path. The real 2-tap path or the normal 8-fetch path.",
-            "", &CRT_QUALITY_LABELS, position(&CRT_QUALITIES, &v.crt_quality, 0));
+            "r_crtQuality", &CRT_QUALITY_LABELS, position(&CRT_QUALITIES, &v.crt_quality, 0));
         rows.reset_by(CRT_QUALITY_LABELS[position(&CRT_QUALITIES, &d.crt_quality, 0)], vreset(u::VIDEO_ROW_CRT_QUALITY));
         rows.choice(act(|app, value| if let Value::Index(k) = value {
                 if let Some(&mask) = CRT_MASKS.get(k) { app.set_crt_mask(mask) }
             }),
             "Phosphor mask",
             "Lottes mask layout. Grille lite is the brighter default; Shadow uses a staggered RGB mask.",
-            "", &CRT_MASK_LABELS, position(&CRT_MASKS, &v.crt_mask, 0));
+            "r_crtMask", &CRT_MASK_LABELS, position(&CRT_MASKS, &v.crt_mask, 0));
         rows.reset_by(CRT_MASK_LABELS[position(&CRT_MASKS, &d.crt_mask, 0)], vreset(u::VIDEO_ROW_CRT_MASK));
         rows.slider(act(|app, value| if let Value::Number(n) = value { app.set_crt_scanline(n) }),
             "Scanline strength", "Scanline thinness and contrast. As in the original Lottes filter.",
-            "", v.crt_scanline, 0.0, 1.0, 0.01);
+            "r_crtScanline", v.crt_scanline, 0.0, 1.0, 0.01);
         rows.display_last(&percent(v.crt_scanline));
         rows.reset_by(&percent(d.crt_scanline), vreset(u::VIDEO_ROW_CRT_SCANLINE));
         if v.crt_quality == CrtQuality::Quality {
             rows.slider(act(|app, value| if let Value::Number(n) = value { app.set_crt_sharpness(n) }),
                 "Horizontal sharpness", "Gaussian reconstruction sharpness of the 8-tap path. Higher is tighter and sharper.",
-                "", v.crt_sharpness, 1.0, 6.0, 0.1);
+                "r_crtSharpness", v.crt_sharpness, 1.0, 6.0, 0.1);
             rows.reset_by(&format!("{:.1}", d.crt_sharpness), vreset(u::VIDEO_ROW_CRT_SHARPNESS));
         }
         rows.slider(act(|app, value| if let Value::Number(n) = value { app.set_crt_mask_intensity(n) }),
             "Mask strength", "Strength of the RGB phosphor mask. Zero makes the selected mask effectively neutral.",
-            "", v.crt_mask_intensity, 0.0, 1.0, 0.01);
+            "r_crtMaskIntensity", v.crt_mask_intensity, 0.0, 1.0, 0.01);
         rows.display_last(&percent(v.crt_mask_intensity));
         rows.reset_by(&percent(d.crt_mask_intensity), vreset(u::VIDEO_ROW_CRT_MASK_INTENSITY));
         rows.slider(act(|app, value| if let Value::Number(n) = value { app.set_crt_curvature(n) }),
             "Curvature", "Curves the virtual CRT glass. Zero keeps the image flat.",
-            "", v.crt_curvature, 0.0, 0.25, 0.005);
+            "r_crtCurvature", v.crt_curvature, 0.0, 0.25, 0.005);
         rows.display_last(&format!("{:.3}", v.crt_curvature));
         rows.reset_by(&format!("{:.3}", d.crt_curvature), vreset(u::VIDEO_ROW_CRT_CURVATURE));
         rows.slider(act(|app, value| if let Value::Number(n) = value { app.set_crt_corner(n) }),
             "Corner rounding", "Softens the visible CRT corners. Lottes' CORNER parameter.",
-            "", v.crt_corner, 0.0, 11.0, 0.1);
+            "r_crtCorner", v.crt_corner, 0.0, 11.0, 0.1);
         rows.reset_by(&format!("{:.1}", d.crt_corner), vreset(u::VIDEO_ROW_CRT_CORNER));
     }
 }

@@ -6,7 +6,7 @@ use crate::console::cvars::CvarScalar;
 video_scalar_cvars! { SCALAR_DEFINITIONS, commit_ocean_settings;
     APP_R_MARINEFISH {
         name: "r_marineFish", default: "0", range: "0..4",
-        description: "Wildlife in suitable BSP water with any water renderer. 0 turns wildlife off and 1 gives the standard population. Changes apply live to whole schools.",
+        description: "Wildlife in suitable BSP water with any water quality. 0 turns wildlife off and 1 gives the standard population. Changes apply live to whole schools.",
         kind: CvarType::Float { min: 0.0, max: 4.0 }, field: ocean_settings.marine_fish, archive: 38200
     }
     APP_R_MARINEFISHSHADOWS {
@@ -16,7 +16,7 @@ video_scalar_cvars! { SCALAR_DEFINITIONS, commit_ocean_settings;
     }
     APP_R_WATERREFLECTEDLIGHT {
         name: "r_waterReflectedLight", default: "1",
-        range: "0..8", description: "Light reflected by map water onto the walls, ceilings and models above it, as moving caustics. Works with stock water and every water renderer. Under open sky it is the sun (the map's, or the relit sun or moon) and 1 is water's physical reflectance at its angle. Roofed water, and all water on a map without a sun, reflects the lightgrid's light instead (else _minlight), stronger than real. 0 off. Applies live.",
+        range: "0..8", description: "Light reflected by map water onto the walls, ceilings and models above it, as moving caustics. Works with stock water and every water renderer. Under open sky it is the sun (the map's, or the relit sun or moon) and 2 is water's physical reflectance at its angle. Roofed water, and all water on a map without a sun, reflects the lightgrid's light instead (else _minlight), stronger than real. 0 off. Applies live.",
         kind: CvarType::Float { min: 0.0, max: 8.0 }, field: ocean_settings.reflected_light, archive: 39245
     }
     APP_R_WATERGLOW {
@@ -25,7 +25,7 @@ video_scalar_cvars! { SCALAR_DEFINITIONS, commit_ocean_settings;
         kind: CvarType::Float { min: 0.0, max: 2.0 }, field: ocean_settings.night_glow, archive: 39291
     }
     APP_R_WATERREFLECTEDLIGHTREACH {
-        name: "r_waterReflectedLightReach", default: "20",
+        name: "r_waterReflectedLightReach", default: "8",
         range: "2..60", description: "How high above the water reflected light reaches, in metres (r_waterReflectedLight). Applies live.",
         kind: CvarType::Float { min: 2.0, max: 60.0 }, field: ocean_settings.reflected_light_reach, archive: 39246
     }
@@ -331,22 +331,22 @@ video_scalar_cvars! { SCALAR_DEFINITIONS, commit_ocean_settings;
     }
     APP_R_LAKEWAVEHEIGHT {
         name: "r_lakeWaveHeight", default: "0.17",
-        range: "0..1", description: "Lakes / ponds: how far the waves reach above and below the still water, in metres. Above the default, taller waves are also longer and faster. Lakes only; the ocean has r_blueWaterHeight. With source shader hints on, each pool's shader scales it, up to 1. 0 is flat. Applies live.",
+        range: "0..1", description: "Lakes, and all water at r_oceanType 4: how far the waves reach above and below the still water, in metres. Above the default, taller waves are also longer and faster. Lakes only; the ocean has r_blueWaterHeight. With source shader hints on, each pool's shader scales it, up to 1. 0 is flat. Applies live.",
         kind: CvarType::Float { min: 0.0, max: 1.0 }, field: ocean_settings.lake.wave_height, archive: 39280
     }
     APP_R_LAKEWINDFOAM {
         name: "r_lakeWindFoam", default: "1",
-        range: "0..2", description: "Lakes / ponds: amount of foam the wind draws out into long thin lines that drift downwind, as on the Tidewater ocean. They start at about 5 m/s (10 knots) of wind and thicken into a gale. 0 off. Applies live.",
+        range: "0..2", description: "Lakes, and all water at r_oceanType 4: amount of foam the wind draws out into long thin lines that drift downwind, as on the Tidewater ocean. They start at about 5 m/s (10 knots) of wind and thicken into a gale. 0 off. Applies live.",
         kind: CvarType::Float { min: 0.0, max: 2.0 }, field: ocean_settings.lake.wind_foam, archive: 39285
     }
     APP_R_LAKESPRAY {
         name: "r_lakeSpray", default: "1",
-        range: "0..2", description: "Lakes / ponds: amount of spray (GPU drops) the wind tears off the water within 32 m of the camera. It starts at 5 m/s (10 knots) of wind and is full at 13 m/s (25 knots). None on flat lakes (r_lakeWaveHeight 0). 0 off, no cost. Applies live.",
+        range: "0..2", description: "Lakes, and all water at r_oceanType 4: amount of spray (GPU drops) the wind tears off the water within 32 m of the camera. It starts at 5 m/s (10 knots) of wind and is full at 13 m/s (25 knots). None on flat lakes (r_lakeWaveHeight 0). 0 off, no cost. Applies live.",
         kind: CvarType::Float { min: 0.0, max: 2.0 }, field: ocean_settings.lake.spray, archive: 39286
     }
     APP_R_RIVERS {
         name: "r_rivers", default: "0",
-        range: "0|1|2", description: "Who draws the map's own rivers. 0 the map's water. 1 Source: the lakes' water running the way the map's shader was painted to, with waves and foam carried along; nothing is simulated, so it is cheap. 2 Fluid Ninja: a simulated river that takes over once its flow has settled. A river belongs to the river renderer, not to r_ocean. r_riverDetection picks the rivers. Reload the map to apply.",
+        range: "0|1|2", description: "Who draws the map's own rivers. 0 the map's water. 1 Standard: the lakes' water running the way the map's shader was painted to, with waves and foam carried along; nothing is simulated, so it is cheap. 2 Fluid Ninja: a simulated river that takes over once its flow has settled. A river belongs to the river renderer, not to r_ocean. r_riverDetection picks the rivers. Reload the map to apply.",
         kind: CvarType::Int { min: 0, max: 2 }, field: ocean_settings.river.mode, archive: 39287
     }
     APP_R_RIVERDETECTION {
@@ -356,12 +356,17 @@ video_scalar_cvars! { SCALAR_DEFINITIONS, commit_ocean_settings;
     }
     APP_R_RIVERWAVES {
         name: "r_riverWaves", default: "0.07",
-        range: "0..0.5", description: "Source rivers (r_rivers 1): height in metres of the waves that run downstream. Fast rivers get up to half as much again, slow ones down to half. Calm at the banks. 0 is flat. Applies live.",
+        range: "0..0.5", description: "Standard rivers (r_rivers 1): height in metres of the waves that run downstream. Fast rivers get up to half as much again, slow ones down to half. Calm at the banks. 0 is flat. Applies live.",
         kind: CvarType::Float { min: 0.0, max: 0.5 }, field: ocean_settings.river.waves, archive: 39289
+    }
+    APP_R_RIVERMOVERS {
+        name: "r_riverMovers", default: "1", range: "0|1",
+        description: "Fluid Ninja rivers (r_rivers 2): wheels and other moving parts of the map push the water they turn in. The river then keeps simulating while one moves in view. 0 off. Applies live.",
+        kind: CvarType::Bool, field: ocean_settings.river.movers, archive: 39292
     }
     APP_R_RIVERFOAM {
         name: "r_riverFoam", default: "1",
-        range: "0..2", description: "Source rivers (r_rivers 1): amount of foam the water carries downstream, most on steep parts, at the banks and around rocks; it fades in where the river starts and out where it ends. 0 off. Applies live.",
+        range: "0..2", description: "Standard rivers (r_rivers 1): amount of foam the water carries downstream, most on steep parts, at the banks and around rocks; it fades in where the river starts and out where it ends. 0 off. Applies live.",
         kind: CvarType::Float { min: 0.0, max: 2.0 }, field: ocean_settings.river.foam, archive: 39290
     }
     APP_R_TIDEWATERAUTOSEA {
@@ -668,7 +673,7 @@ app_cvars! {
     }
     APP_R_OCEANTYPE {
         runtime: CvarDef::new("r_oceanType", "4", "0..5",
-            "Water promotion: 0 stock JKA, 3 Fluid Ninja ocean (2 is an alias; needs the private Ninja assets), 4 lakes/ponds (Source water), 5 Tidewater ocean with optional ShoreBreak surf. Switching is live. On a map loaded with 0, the water surfaces are built in the background first.",
+            "Water quality: 0 Vanilla (stock JKA), 4 Standard (noise waves on all water), 5 High (Tidewater FFT waves and surf on oceans, Standard on lakes), 3 Fluid Ninja (2 is an alias; needs the private Ninja assets). Water that reaches the sky is an ocean; a shader's q3map_dinurdoWater salt or fresh overrides that. Switching is live. On a map loaded with 0, the water surfaces are built in the background first.",
             CvarType::Int { min: 0, max: 5 }, CvarFlags::ARCHIVE, LatchScope::None,
             |app: &App| CvarValue::Int(i32::from(app.ocean_type())),
             |app, value| {
@@ -872,12 +877,11 @@ app_cvars! {
                 fn cvar_set_r_ocean(&mut self, name: &str, value: &str) -> Result<(), String> {
                     {
                         self.video.ocean = Self::parse_cvar_bool(name, value)?;
+                        let lake_wakes = self.lake_wakes_wanted();
                         if let Some(session) = self.game_session.as_mut() {
                             session.ocean_ninja_enabled = jka_ninja::INCLUDED && self.video.ocean && self.video.ocean_settings.ninja_wake_requested();
                             session.ocean_interaction_enabled = self.video.ocean && self.video.ocean_settings.interaction && self.video.water_wake == 2;
-                            session.lake_wakes_enabled = self.video.water_wake == 2 && self.video.ocean
-                                && self.video.ocean_settings.backend == 3
-                                && self.video.ocean_settings.interaction && self.video.ocean_settings.interaction_strength > 0.0;
+                            session.lake_wakes_enabled = lake_wakes;
                         }
                         // OFF releases the ocean resources immediately. For ON, `sync_ocean`
                         // has the pools built if this world was loaded without them.

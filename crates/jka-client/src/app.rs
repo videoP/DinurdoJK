@@ -1157,6 +1157,8 @@ pub struct App {
     ocean_settings_open: bool,
     authored_oceans: Vec<crate::ocean::authoring::AuthoredOcean>,
     map_authored_oceans: Vec<crate::ocean::authoring::AuthoredOcean>,
+    /// Which of the map's waters are sea and which are fresh.
+    map_water_bodies: std::sync::Arc<crate::ocean::water_kind::WaterBodies>,
     /// The map's jaPRO whirlpools (`misc_sailing_current type vortex`) and the
     /// client-only ones placed with `spawnvortex`; both drawn as Fluid Ninja funnels.
     map_vortices: Vec<jka_movement::SailingVortex>,

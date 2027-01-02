@@ -3662,23 +3662,85 @@ app_cvars! {
         ]
     }
 
-    APP_R_HMM {
-        runtime: CvarDef::new("r_hmm", "0", "0..2", "Heightmap meshing (Tesseract HMM, streamed near the camera): 0 off, 1 authored height maps (_nh alpha, or _height/_disp/_displacement/_h), 2 also generates height from the diffuse texture. Opaque single-image BSP faces and meshes; patches excluded. Applies on map load or vid_restart.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::MapLoadOrVidRestart,
-            |app| CvarValue::String(app.video.hmm.mode.to_string()),
-            |app, value| App::cvar_set_r_hmm(app, APP_R_HMM.entry.name, &value.to_string()))
-            .with_text_setter(App::cvar_set_r_hmm, Some(|name, value| (value.trim().parse::<u8>().ok().filter(|v| *v <= 2).ok_or_else(|| format!("{name}: expected 0, 1 or 2"))).map(|v| v.to_string()))),
+    APP_R_RELIEF {
+        runtime: CvarDef::new("r_relief", "1", "0..2", "Texture relief on map surfaces: 0 off, 1 parallax (shifts the texture inside the surface), 2 mesh (Tesseract HMM: real displaced triangles near the camera, on opaque single-image BSP faces and meshes; patches excluded). Works with and without r_pbr. Mesh, and parallax whose height maps are not loaded yet, apply on map load or vid_restart; everything else is live.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
+            |app| CvarValue::String(app.video.relief.to_string()),
+            |app, value| App::cvar_set_r_relief(app, APP_R_RELIEF.entry.name, &value.to_string()))
+            .with_text_setter(App::cvar_set_r_relief, None)
+            .with_restart_requirement(App::relief_restart_required),
         config: CvarBinding {
-            load_video: Some(|settings, _name, value, _context| { if let Some(v) = value.parse::<u8>().ok().filter(|v| *v <= 2) { settings.hmm.mode = v; } }),
-            apply_latched: Some(|settings, value| { if let Some(v) = value.parse::<u8>().ok().filter(|v| *v <= 2) { settings.hmm.mode = v; } }),
-            archive: Some((38180, |state| state.video.hmm.mode.to_string())),
+            load_video: Some(|settings, _name, value, _context| {
+                if let Some(v) = value.trim().parse::<u8>().ok().filter(|v| *v <= 2) {
+                    settings.relief = v;
+                    settings.sync_relief_mode();
+                }
+            }),
+            archive: Some((56030, |state| state.video.relief.to_string())),
             ..CvarBinding::NONE
         },
         implementations: [impl App {
-            fn cvar_set_r_hmm(&mut self, name: &str, value: &str) -> Result<(), String> {
-                let v = (value.trim().parse::<u8>().ok().filter(|v| *v <= 2).ok_or_else(|| format!("{name}: expected 0, 1 or 2")))?;
-                self.video.hmm.mode = v;
+            fn cvar_set_r_relief(&mut self, name: &str, value: &str) -> Result<(), String> {
+                self.video.relief = value.trim().parse::<u8>().ok().filter(|v| *v <= 2)
+                    .ok_or_else(|| format!("{name}: expected 0, 1 or 2"))?;
+                self.video.sync_relief_mode();
+                self.sync_relief();
                 self.mark_config_dirty();
-                if self.map_prepare_restart_required() { self.console_status = "HMM: RUN VID_RESTART TO REBUILD WORLD GEOMETRY".into(); }
+                if self.relief_restart_required() {
+                    self.console_status = "TEXTURE RELIEF: PRESS APPLY VIDEO SETTINGS OR RUN VID_RESTART".into();
+                }
+                self.publish_ui();
+                Ok(())
+            }
+        }]
+    }
+
+    APP_R_RELIEFSOURCE {
+        runtime: CvarDef::new("r_reliefSource", "0", "0..1", "Heights used by r_relief: 0 authored height maps (_nh alpha, or _height/_disp/_displacement/_h), 1 also makes heights from the texture where a surface has none. Applies on map load or vid_restart.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
+            |app| CvarValue::String(app.video.relief_source.to_string()),
+            |app, value| App::cvar_set_r_reliefsource(app, APP_R_RELIEFSOURCE.entry.name, &value.to_string()))
+            .with_text_setter(App::cvar_set_r_reliefsource, None)
+            .with_restart_requirement(App::relief_restart_required),
+        config: CvarBinding {
+            load_video: Some(|settings, _name, value, _context| {
+                if let Some(v) = value.trim().parse::<u8>().ok().filter(|v| *v <= 1) {
+                    settings.relief_source = v;
+                    settings.sync_relief_mode();
+                }
+            }),
+            archive: Some((56031, |state| state.video.relief_source.to_string())),
+            ..CvarBinding::NONE
+        },
+        implementations: [impl App {
+            fn cvar_set_r_reliefsource(&mut self, name: &str, value: &str) -> Result<(), String> {
+                self.video.relief_source = value.trim().parse::<u8>().ok().filter(|v| *v <= 1)
+                    .ok_or_else(|| format!("{name}: expected 0 or 1"))?;
+                self.video.sync_relief_mode();
+                self.sync_relief();
+                self.mark_config_dirty();
+                if self.relief_restart_required() {
+                    self.console_status = "TEXTURE RELIEF: PRESS APPLY VIDEO SETTINGS OR RUN VID_RESTART".into();
+                }
+                self.publish_ui();
+                Ok(())
+            }
+        }]
+    }
+
+    APP_R_PARALLAXSCALE {
+        runtime: CvarDef::new("r_parallaxScale", "1", "0..4", "Depth of parallax relief (r_relief 1): multiplies the shader's parallaxDepth, or the default depth 0.04. 0 is flat. Updates live.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
+            |app| CvarValue::String(app.video.parallax_scale.to_string()),
+            |app, value| App::cvar_set_r_parallaxscale(app, APP_R_PARALLAXSCALE.entry.name, &value.to_string()))
+            .with_text_setter(App::cvar_set_r_parallaxscale, None),
+        config: CvarBinding {
+            load_video: Some(|settings, _name, value, _context| { if let Some(v) = value.parse::<f32>().ok().filter(|v| v.is_finite()) { settings.parallax_scale = v.clamp(0.0, 4.0); } }),
+            archive: Some((56032, |state| state.video.parallax_scale.to_string())),
+            ..CvarBinding::NONE
+        },
+        implementations: [impl App {
+            fn cvar_set_r_parallaxscale(&mut self, name: &str, value: &str) -> Result<(), String> {
+                self.video.parallax_scale = App::parse_cvar_finite(name, value)?.clamp(0.0, 4.0);
+                self.mark_config_dirty();
+                self.sync_relief();
                 self.publish_ui();
                 Ok(())
             }
@@ -3812,22 +3874,20 @@ app_cvars! {
     }
 
     APP_R_HMMGLOBALSCALE {
-        runtime: CvarDef::new("r_hmmGlobalScale", "1", "0..8", "Upstream hmmglobalscale: multiplies the material relief (scale 0.06, bias -0.03 of world units per texture repeat). Applies on map load or vid_restart.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::MapLoadOrVidRestart,
-            |app| CvarValue::String(f32::from_bits(app.video.hmm.global_scale_bits).to_string()),
+        runtime: CvarDef::new("r_hmmGlobalScale", "1", "0..8", "Strength of mesh relief (r_relief 2), upstream hmmglobalscale: multiplies the material relief (scale 0.06, bias -0.03 of world units per texture repeat). Updates live; nearby meshes are rebuilt in the background.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
+            |app| CvarValue::String(app.video.hmm_scale.to_string()),
             |app, value| App::cvar_set_r_hmmglobalscale(app, APP_R_HMMGLOBALSCALE.entry.name, &value.to_string()))
-            .with_text_setter(App::cvar_set_r_hmmglobalscale, Some(|name, value| (App::parse_cvar_finite(name, value).map(|v| v.clamp(0.0, 8.0))).map(|v| v.to_string()))),
+            .with_text_setter(App::cvar_set_r_hmmglobalscale, None),
         config: CvarBinding {
-            load_video: Some(|settings, _name, value, _context| { if let Some(v) = value.parse::<f32>().ok().filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 8.0)) { settings.hmm.global_scale_bits = v.to_bits(); } }),
-            apply_latched: Some(|settings, value| { if let Some(v) = value.parse::<f32>().ok().filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 8.0)) { settings.hmm.global_scale_bits = v.to_bits(); } }),
-            archive: Some((38181, |state| f32::from_bits(state.video.hmm.global_scale_bits).to_string())),
+            load_video: Some(|settings, _name, value, _context| { if let Some(v) = value.parse::<f32>().ok().filter(|v| v.is_finite()) { settings.hmm_scale = v.clamp(0.0, 8.0); } }),
+            archive: Some((38181, |state| state.video.hmm_scale.to_string())),
             ..CvarBinding::NONE
         },
         implementations: [impl App {
             fn cvar_set_r_hmmglobalscale(&mut self, name: &str, value: &str) -> Result<(), String> {
-                let v = (App::parse_cvar_finite(name, value).map(|v| v.clamp(0.0, 8.0)))?;
-                self.video.hmm.global_scale_bits = v.to_bits();
+                self.video.hmm_scale = App::parse_cvar_finite(name, value)?.clamp(0.0, 8.0);
                 self.mark_config_dirty();
-                if self.map_prepare_restart_required() { self.console_status = "HMM: RUN VID_RESTART TO REBUILD WORLD GEOMETRY".into(); }
+                self.sync_relief();
                 self.publish_ui();
                 Ok(())
             }
@@ -3881,7 +3941,7 @@ app_cvars! {
     }
 
     APP_R_HMMHEIGHTFROMNORMAL {
-        runtime: CvarDef::new("r_hmmHeightFromNormal", "0", "0..1", "With r_hmm 2, a material that has an authored tangent-space normal map (its normalMap, or a _normal/_norm/_n companion) but no authored height gets its relief integrated from that normal map instead of embossed from the diffuse image. Authored heights still win; with no usable authored normal the diffuse-derived height is used. Amplitude follows r_hmmGlobalScale and r_hmmMaterialScale. Applies on map load or vid_restart.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::MapLoadOrVidRestart,
+        runtime: CvarDef::new("r_hmmHeightFromNormal", "0", "0..1", "With r_reliefSource 1, a material that has an authored tangent-space normal map (its normalMap, or a _normal/_norm/_n companion) but no authored height gets its relief integrated from that normal map instead of embossed from the diffuse image. Authored heights still win; with no usable authored normal the diffuse-derived height is used. Amplitude follows r_hmmGlobalScale and r_hmmMaterialScale. Applies on map load or vid_restart.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::MapLoadOrVidRestart,
             |app| CvarValue::String(u8::from(app.video.hmm.height_from_normal).to_string()),
             |app, value| App::cvar_set_r_hmmheightfromnormal(app, APP_R_HMMHEIGHTFROMNORMAL.entry.name, &value.to_string()))
             .with_text_setter(App::cvar_set_r_hmmheightfromnormal, Some(|name, value| (value.trim().parse::<u8>().ok().filter(|v| *v <= 1).ok_or_else(|| format!("{name}: expected 0 or 1"))).map(|v| v.to_string()))),
@@ -3939,7 +3999,7 @@ app_cvars! {
             fn cvar_set_r_hmmdistance(&mut self, name: &str, value: &str) -> Result<(), String> {
                 self.video.hmm_distance = (App::parse_cvar_finite(name, value).map(|v| v.clamp(0.0, 1_000_000.0)))?;
                 self.mark_config_dirty();
-                self.render_command(RenderCommand::SetHmmFade { distance: self.video.hmm_distance, fade: self.video.hmm_fade_distance });
+                self.sync_relief();
                 self.publish_ui();
                 Ok(())
             }
@@ -3960,7 +4020,7 @@ app_cvars! {
             fn cvar_set_r_hmmfadedistance(&mut self, name: &str, value: &str) -> Result<(), String> {
                 self.video.hmm_fade_distance = (App::parse_cvar_finite(name, value).map(|v| v.clamp(0.0, 1_000_000.0)))?;
                 self.mark_config_dirty();
-                self.render_command(RenderCommand::SetHmmFade { distance: self.video.hmm_distance, fade: self.video.hmm_fade_distance });
+                self.sync_relief();
                 self.publish_ui();
                 Ok(())
             }
@@ -3971,8 +4031,8 @@ app_cvars! {
         runtime: CvarDef::new(
                 "r_genNormalMaps",
                 "",
-                "0..1",
-                "Generate fallback normal maps from diffuse textures when authored normals are absent.",
+                "0..2",
+                "Generate fallback normal maps from diffuse textures when authored normals are absent: 0 off, 1 Rend2, 2 VisionJK (smoothed, strength by surface type). Needs r_pbr 1. Applies on map load or vid_restart.",
                 CvarType::String,
                 CvarFlags::ARCHIVE,
                 LatchScope::MapLoadOrVidRestart,
@@ -3984,33 +4044,41 @@ app_cvars! {
             .with_text_setter(
                 App::cvar_set_r_gennormalmaps,
                 Some(|name, value| {
-                    App::parse_cvar_bool(name, value).map(|enabled| u8::from(enabled).to_string())
+                    App::parse_gen_normal_maps(name, value).map(|mode| mode.to_string())
                 }),
             ),
         config: CvarBinding {
-                load_video: Some(|settings, _name, value, _context| {
+                load_video: Some(|settings, name, value, _context| {
                     {
-                        settings.gen_normal_maps = parse_bool(value).unwrap_or(settings.gen_normal_maps)
+                        settings.gen_normal_maps = App::parse_gen_normal_maps(name, value).unwrap_or(settings.gen_normal_maps)
                     }
                 }),
                 apply_latched: Some(|settings, value| {
                     settings.gen_normal_maps =
-                        App::parse_console_bool(value).unwrap_or(settings.gen_normal_maps)
+                        App::parse_gen_normal_maps("r_genNormalMaps", value).unwrap_or(settings.gen_normal_maps)
                 }),
                 archive: Some((138, |state| {
                     let settings = state.video;
-                    format!("{}", u8::from(settings.gen_normal_maps))
+                    settings.gen_normal_maps.to_string()
                 })),
                 ..CvarBinding::NONE
             },
         implementations: [
             impl App {
                 fn cvar_get_r_gennormalmaps(&self) -> String {
-                    bool_value(self.video.gen_normal_maps)
+                    self.video.gen_normal_maps.to_string()
+                }
+                /// 0 to 2, or the on/off words it took as a switch.
+                fn parse_gen_normal_maps(name: &str, value: &str) -> Result<u8, String> {
+                    match value.trim().parse::<u8>() {
+                        Ok(mode) if mode <= 2 => Ok(mode),
+                        Ok(_) => Err(format!("{name}: expected 0, 1 or 2")),
+                        Err(_) => Self::parse_cvar_bool(name, value).map(u8::from),
+                    }
                 }
                 fn cvar_set_r_gennormalmaps(&mut self, name: &str, value: &str) -> Result<(), String> {
                     {
-                        self.video.gen_normal_maps = Self::parse_cvar_bool(name, value)?;
+                        self.video.gen_normal_maps = Self::parse_gen_normal_maps(name, value)?;
                         self.mark_config_dirty();
                         if self.map_prepare_restart_required() {
                             self.console_status =
@@ -6170,16 +6238,16 @@ app_cvars! {
         runtime: CvarDef::new(
                 "r_materialMapDebug",
                 "0",
-                "0|1|2",
-                "Show BSP material inputs on the surfaces. 0 off, 1 normal RGB, 2 parallax height. Magenta indicates a missing map. Requires PBR companions loaded with the map. Live and session only.",
-                CvarType::Int { min: 0, max: 2 },
+                "0|1|2|3",
+                "Show BSP material inputs on the surfaces. 0 off, 1 normal map RGB, 2 height map, 3 the direction each surface faces with its normal map applied (red X, green Y, blue up). Magenta in 1 and 2 indicates a missing map. Normal maps load with r_pbr 1, height maps also with r_relief 1. Live and session only.",
+                CvarType::Int { min: 0, max: 3 },
                 CvarFlags::NONE,
                 LatchScope::None,
                 |app| CvarValue::Int(i32::from(app.video.material_map_debug)),
                 |app, value| {
                     app.video.material_map_debug = value.to_string().parse::<u8>()
-                        .ok().filter(|mode| *mode <= 2)
-                        .ok_or_else(|| "r_materialMapDebug expects 0, 1 or 2".to_string())?;
+                        .ok().filter(|mode| *mode <= 3)
+                        .ok_or_else(|| "r_materialMapDebug expects 0, 1, 2 or 3".to_string())?;
                     app.render_command(RenderCommand::SetMaterialMapDebug(app.video.material_map_debug));
                     Ok(())
                 },
@@ -6338,35 +6406,6 @@ app_cvars! {
                     {
                         self.video.merge_test = Self::parse_cvar_bool(name, value)?;
                         self.render_command(RenderCommand::SetMergeTest(self.video.merge_test));
-                        self.publish_ui();
-                    }
-                    Ok(())
-                }
-            }
-        ]
-    }
-
-    APP_R_POM {
-        runtime: CvarDef::new("r_pom", "", "0..1", "Parallax occlusion mapping when r_pbr is on; 0 keeps PBR shading without POM height sampling. Session-only.", CvarType::String, CvarFlags::NONE, LatchScope::None,
-         |app| CvarValue::String(App::cvar_get_r_pom(app)),
-         |app, value| App::cvar_set_r_pom(app, APP_R_POM.entry.name, &value.to_string())
-        ).with_text_setter(App::cvar_set_r_pom, None),
-        config: CvarBinding {
-                default: Some(|state| {
-                    bool_value(state.video.pom)
-                 }),
-                ..CvarBinding::NONE
-            },
-        implementations: [
-            impl App {
-                fn cvar_get_r_pom(&self) -> String {
-                    bool_value(self.video.pom)
-                }
-                fn cvar_set_r_pom(&mut self, name: &str, value: &str) -> Result<(), String> {
-                    {
-                        // Session-only (not config-dirty): parallax occlusion with r_pbr.
-                        self.video.pom = Self::parse_cvar_bool(name, value)?;
-                        self.render_command(RenderCommand::SetPom(self.video.pom));
                         self.publish_ui();
                     }
                     Ok(())
@@ -6696,7 +6735,7 @@ app_cvars! {
     }
 
     APP_R_SHOWTRIS {
-        runtime: CvarDef::new("r_showtris", "", "0..2047", "Wireframe category bitmask: 1 map, 2 players, 4 entities, 8 effects, 16 grass, 32 ocean, 64 deformation, 128 river, 256 lava, 512 coral reef, 1024 fish.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None, |app| CvarValue::String(App::cvar_get_r_showtris(app)), |app, value| App::cvar_set_r_showtris(app, APP_R_SHOWTRIS.entry.name, &value.to_string())).with_text_setter(App::cvar_set_r_showtris, None),
+        runtime: CvarDef::new("r_showtris", "", "0..8191", "Wireframe category bitmask: 1 map, 2 players, 4 entities, 8 effects, 16 grass, 32 ocean, 64 deformation, 128 river, 256 lava, 512 coral reef, 1024 fish, 2048 deep snow, 4096 mesh relief only.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None, |app| CvarValue::String(App::cvar_get_r_showtris(app)), |app, value| App::cvar_set_r_showtris(app, APP_R_SHOWTRIS.entry.name, &value.to_string())).with_text_setter(App::cvar_set_r_showtris, None),
         config: CvarBinding {
                 load_video: Some(|settings, _name, value, _context| {
                     if let Ok(mask) = value.trim().parse::<u32>() {

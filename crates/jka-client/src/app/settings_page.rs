@@ -50,8 +50,11 @@ mod video_post;
 pub(in crate::app) use video_post::{CRT_MASKS, CRT_QUALITIES, CRT_REFERENCES, CRT_SCOPES, CRT_STYLES, GLOWS};
 mod video_relighting;
 mod video_river;
+mod video_sea_life;
 mod video_sky;
 mod video_surface;
+mod video_underwater;
+mod video_water_quality;
 mod video_weather;
 mod vote;
 
@@ -814,6 +817,8 @@ enum SettingsScroll {
 
 #[derive(Default)]
 pub(in crate::app) struct SettingsPageUi {
+    /// The fluid editor shows its advanced source rows.
+    fluid_advanced: bool,
     active: bool,
     pointer: [f32; 2],
     hover: Option<Hit>,

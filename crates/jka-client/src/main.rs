@@ -611,6 +611,7 @@ fn main() -> std::process::ExitCode {
                     );
                 }
                 println!("  FFT ocean surfaces: {promoted}");
+                for line in ocean::water_kind::describe(&map.water_bodies) { println!("{line}"); }
                 for warning in &map.warnings {
                     if map.map_file_stats.is_some() {
                         println!("Warning: {warning}");

@@ -915,12 +915,66 @@ fn size_blend(keys: &[f32; SIZE_KEYS], value: f32) -> Option<Vec<(usize, f32)>> 
     Some(vec![(high - 1, 1.0 - t), (high, t)])
 }
 
-/// Breast size and shape and glute size as a field over bind-pose positions. Every surface that
+/// A narrow groove along the rear midline. Bind-pose +Y points back.
+struct GluteCrease {
+    width: f32,
+    rear: f32,
+    height: f32,
+    depth: f32,
+    pinch: f32,
+}
+
+impl GluteCrease {
+    fn new([half_width, rear, height]: [f32; 3], amount: f32) -> Option<Self> {
+        if ![half_width, rear, height, amount].iter().all(|v| v.is_finite()) || half_width <= 0.0 || amount <= 0.0 {
+            return None;
+        }
+        // Bound the scale in case a wide garment determines the hip landmark.
+        let width = half_width.clamp(4.5, 8.0);
+        let amount = amount.min(1.0);
+        // Bring the sides together early, then let the slider deepen the fold.
+        // Leave some space at full strength so the center stays rounded.
+        let pinch = 0.84 * amount * (2.0 - amount);
+        Some(Self { width, rear, height, depth: 0.23 * width * amount, pinch })
+    }
+
+    fn displacement(&self, [x, y, z]: [f32; 3]) -> [f32; 3] {
+        // Draw a wider band of the inner sides toward the midline than we
+        // tuck forward. This carries the rounded surface into a steep fold.
+        // The sideways pull is odd in x and the depth is even, so both sides
+        // meet with a common tangent and neither crosses the center.
+        let lateral = x / (0.5 * self.width);
+        let band = (1.0 - lateral * lateral).max(0.0);
+        let inward = -x * self.pinch * band.powi(3);
+        let forward = -self.depth * band.powi(10);
+        let vertical = (z - self.height) / (0.78 * self.width);
+        let ends = (1.0 - vertical * vertical).max(0.0).powi(2);
+        mul([inward, forward, 0.0], ends * self.rear_share(y))
+    }
+
+    fn rear_share(&self, y: f32) -> f32 {
+        // Ease off inside an existing groove. At full strength the maximum
+        // slope (1.5 * 0.23 / 0.43) stays below one, preserving layer order.
+        let t = ((y - self.rear + 0.52 * self.width) / (0.43 * self.width)).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    }
+
+    /// Where the fold needs a fine mesh, 1 along its middle to 0 at its rim.
+    fn detail(&self, [x, y, z]: [f32; 3]) -> f32 {
+        let lateral = x / (0.5 * self.width);
+        let vertical = (z - self.height) / (0.78 * self.width);
+        (1.0 - lateral * lateral).max(0.0).powi(3) * (1.0 - vertical * vertical).max(0.0) * self.rear_share(y)
+    }
+}
+
+/// Breast and glute shapes as a field over bind-pose positions. Every surface that
 /// passes through it moves together, so seams, hems and belts stay closed.
+#[derive(Default)]
 pub struct SizeField {
     breast: Option<SizePatch>,
     breast_shape: Option<SizePatch>,
     glute: Option<SizePatch>,
+    crease: Option<GluteCrease>,
 }
 impl SizeField {
     /// `breast_shape` is 0..1 around the authored 0.5. `None` when no slider
@@ -931,12 +985,14 @@ impl SizeField {
         breast_size: f32,
         breast_shape: f32,
         glute_size: f32,
+        glute_crease: f32,
     ) -> Result<Option<Self>, String> {
         let breast_shape = (breast_shape - 0.5) * 2.0;
         let breast_spot = landmarks.breast.filter(|_| breast_size != 0.0 || breast_shape != 0.0);
         let glute_spot = landmarks.glute.filter(|_| glute_size != 0.0);
+        let crease = landmarks.glute.and_then(|spot| GluteCrease::new(spot, glute_crease));
         if breast_spot.is_none() && glute_spot.is_none() {
-            return Ok(None);
+            return Ok(crease.map(|crease| Self { crease: Some(crease), ..Self::default() }));
         }
         let shapes = shapes()?;
         let glutes = if female { &shapes.female_glute } else { &shapes.male_glute };
@@ -946,13 +1002,37 @@ impl SizeField {
         let breast = on_breast(&shapes.female_breast, breast_size);
         let breast_shape = on_breast(&shapes.female_breast_shape, breast_shape);
         let glute = glute_spot.and_then(|spot| SizePatch::new(glutes, spot, glutes.half_width, glute_size));
-        let any = breast.is_some() || breast_shape.is_some() || glute.is_some();
-        Ok(any.then_some(Self { breast, breast_shape, glute }))
+        let any = breast.is_some() || breast_shape.is_some() || glute.is_some() || crease.is_some();
+        Ok(any.then_some(Self { breast, breast_shape, glute, crease }))
     }
 
     /// `breast_share` and `glute_share` (0..1) say how much a vertex belongs to
     /// the chest and the hips; nearby hands have neither.
     pub fn displacement(
+        &self,
+        position: [f32; 3],
+        breast_share: f32,
+        glute_share: f32,
+        near: &mut Vec<(f32, u32)>,
+    ) -> [f32; 3] {
+        let mut out = self.resized(position, breast_share, glute_share, near);
+        if let Some(crease) = self.crease.as_ref().filter(|_| glute_share > 0.0) {
+            // Pinch from the resized lateral position. Keep the rear and
+            // height masks anchored to the original hip landmarks.
+            let [x, y, z] = position;
+            out = add(out, mul(crease.displacement([x + out[0], y, z]), glute_share));
+        }
+        out
+    }
+
+    /// 0..1: how much the narrow crease needs a fine mesh here.
+    pub fn crease_detail(&self, position: [f32; 3], glute_share: f32, near: &mut Vec<(f32, u32)>) -> f32 {
+        let Some(crease) = self.crease.as_ref().filter(|_| glute_share > 0.0) else { return 0.0 };
+        let [x, y, z] = position;
+        crease.detail([x + self.resized(position, 0.0, glute_share, near)[0], y, z]) * glute_share
+    }
+
+    fn resized(
         &self,
         position: [f32; 3],
         breast_share: f32,
@@ -1163,21 +1243,49 @@ mod tests {
     }
 
     #[test]
+    fn glute_crease_only_tucks_the_rear_midline() {
+        let landmarks = SizeLandmarks { breast: None, glute: Some([6.0, 4.0, 36.0]) };
+        let field = |amount| SizeField::new(true, landmarks, 0.0, 0.5, 0.0, amount).unwrap();
+        assert!(field(0.0).is_none());
+        let full = field(1.0).unwrap();
+        let shift = |p, share| full.displacement(p, 0.0, share, &mut Vec::new());
+        let center = [0.0, 4.0, 36.0];
+        let [x, y, z] = shift(center, 1.0);
+        assert!(x == 0.0 && y < -1.0 && z == 0.0);
+        assert_eq!(shift(center, 0.0), [0.0; 3]);
+        // At half depth the sides should already be close to the center.
+        let [dx, dy, dz] = shift([0.75, 4.0, 36.0], 1.0);
+        assert!((dy / y - 0.5).abs() < 0.05);
+        assert!(0.75 + dx > 0.0 && 0.75 + dx < 0.3);
+        assert_eq!(shift([-0.75, 4.0, 36.0], 1.0), [-dx, dy, dz]);
+        let mut previous = 0.0;
+        for i in 1..=30 {
+            let x = i as f32 * 0.1;
+            let moved = x + shift([x, 4.0, 36.0], 1.0)[0];
+            assert!(moved > previous);
+            previous = moved;
+        }
+        for p in [[0.0, -4.0, 36.0], [3.0, 4.0, 36.0], [0.0, 4.0, 41.0], [0.0, 4.0, 31.0]] {
+            assert_eq!(shift(p, 1.0), [0.0; 3]);
+        }
+    }
+
+    #[test]
     fn shipped_shapes_move_the_front_and_the_back() {
         let landmarks = SizeLandmarks { breast: Some([3.0, -4.0, 52.0]), glute: Some([6.0, 4.0, 36.0]) };
         let mut near = Vec::new();
-        let field = SizeField::new(true, landmarks, 3.0, 0.5, 4.0).unwrap().unwrap();
+        let field = SizeField::new(true, landmarks, 3.0, 0.5, 4.0, 0.0).unwrap().unwrap();
         assert!(field.displacement([3.0, -4.0, 52.0], 1.0, 1.0, &mut near)[1] < -0.5);
         assert!(field.displacement([3.0, 4.0, 36.0], 1.0, 1.0, &mut near)[1] > 0.5);
         assert_eq!(field.displacement([3.0, -4.0, 52.0], 0.0, 0.0, &mut near), [0.0; 3]);
         assert_eq!(field.displacement([0.0, 0.0, 5.0], 1.0, 1.0, &mut near), [0.0; 3]);
-        let lifted = SizeField::new(true, landmarks, 0.0, 1.0, 0.0).unwrap().unwrap();
-        let droopy = SizeField::new(true, landmarks, 0.0, 0.0, 0.0).unwrap().unwrap();
+        let lifted = SizeField::new(true, landmarks, 0.0, 1.0, 0.0, 0.0).unwrap().unwrap();
+        let droopy = SizeField::new(true, landmarks, 0.0, 0.0, 0.0, 0.0).unwrap().unwrap();
         let mut rise = |field: &SizeField| field.displacement([3.0, -4.0, 52.0], 1.0, 1.0, &mut near)[2];
         assert!(rise(&lifted) > 0.0 && rise(&droopy) < 0.0);
         // Male bodies take the same breast patch.
-        let male = SizeField::new(false, landmarks, 3.0, 0.5, 0.0).unwrap().unwrap();
+        let male = SizeField::new(false, landmarks, 3.0, 0.5, 0.0, 0.0).unwrap().unwrap();
         assert!(male.displacement([3.0, -4.0, 52.0], 1.0, 1.0, &mut near)[1] < -0.5);
-        assert!(SizeField::new(false, landmarks, 0.0, 0.5, 2.0).unwrap().is_some());
+        assert!(SizeField::new(false, landmarks, 0.0, 0.5, 2.0, 0.0).unwrap().is_some());
     }
 }

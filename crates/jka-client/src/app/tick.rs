@@ -287,12 +287,14 @@ impl App {
             .is_some_and(|session| session.local && session.phase == SessionPhase::Playing);
         let mut deformation_stamps = Vec::new();
         let mut local_movement_error = None;
-        if local_is_playing
-            && matches!(self.overlay, OverlayMode::None | OverlayMode::DevRadial | OverlayMode::EmoteRadial | OverlayMode::ForceRadial)
-            // Scripted headless captures have no cursor to grab. Their local
-            // game clock still needs to advance for time-dependent effects.
-            && (self.captured || super::lifecycle::headless())
-        {
+        // As on a remote server, the world goes on behind a menu, the console
+        // and Alt+Tab: water, fire, movers and weather run on this clock. Only
+        // the player's input stops, as in the remote command path.
+        if local_is_playing && !self.front_end && self.loading.is_none() {
+            let playing = matches!(self.overlay, OverlayMode::None | OverlayMode::DevRadial | OverlayMode::EmoteRadial | OverlayMode::ForceRadial)
+                // Scripted headless captures have no cursor to grab.
+                && (self.captured || super::lifecycle::headless());
+            let (no_buttons, no_keys) = (std::collections::HashSet::new(), std::collections::HashSet::new());
             // Local play originates the same CL_CreateCmd action payload as
             // remote play. The old offline path only forwarded attack/alt
             // while noclip was enabled, so normal +attack never reached Pmove.
@@ -310,10 +312,10 @@ impl App {
             // keep its existing path separate from network-command pacing.
             self.tick_japro_flipkick();
             let command_buttons = crate::net::CommandButtons {
-                active: &self.live_buttons,
-                forced_moveup: self.japro_flipkick_moveup,
+                active: if playing { &self.live_buttons } else { &no_buttons },
+                forced_moveup: playing && self.japro_flipkick_moveup,
                 idrive: self.network.idrive,
-                any_key: !self.keys.is_empty() || !self.mouse_buttons_down.is_empty(),
+                any_key: playing && (!self.keys.is_empty() || !self.mouse_buttons_down.is_empty()),
                 talking: false,
             };
             let local_cmd = crate::net::movement_cmd(&self.live_input.create_cmd(&command_buttons));
@@ -321,7 +323,7 @@ impl App {
             if let Some(server) = &mut self.local_server {
                 server.set_idrive(self.network.idrive);
                 server.set_mouse_input_settings(self.mouse_input);
-                match server.update(dt, &self.movement_keys, (0.0, 0.0), local_cmd) {
+                match server.update(dt, if playing { &self.movement_keys } else { &no_keys }, (0.0, 0.0), local_cmd) {
                     Ok(stamps) => deformation_stamps = stamps,
                     Err(error) => local_movement_error = Some(error),
                 }
@@ -856,7 +858,6 @@ impl App {
             Ok(prepared) => {
                 let map = std::sync::Arc::make_mut(&mut cache.map);
                 map.coastal_bathymetry = prepared.coastal;
-                map.stock_fish_water = None;
                 let has_ocean = super::map_loading::prepared_map_has_ocean_surface(map);
                 cache.prepare_options.ocean = true;
                 self.latest_prepare_options.ocean = true;

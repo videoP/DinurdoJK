@@ -153,6 +153,52 @@ uint2 candidate_mask(float3 p, uint2 mask) {
     }
     return candidate;
 }
+// Deep snow (renderer/deep_snow.rs): the first part of bsp/djk_shared/deep_snow.slang's DeepSnowParams, its heights and
+// light near the player, and its heights further out.
+struct SnowParams { float4 window; float4 map; float4 sun; float4 eye; float4 look; float4 sunlight; float4 sky_up; float4 sky_side; float4 sky_lean; };
+[[vk::binding(19,0)]] ConstantBuffer<SnowParams> snow_params;
+[[vk::binding(20,0)]] Texture2D<float4> snow_heights;
+[[vk::binding(21,0)]] Texture2D<float4> snow_light;
+[[vk::binding(22,0)]] Texture2D<float4> snow_wide_heights;
+// on: this is deep snow; top: where the sun's map has it, units; open: how much sun the snow itself leaves here.
+struct SnowSpot { bool on; float top; float open; };
+SnowSpot snow_spot(float3 p) {
+    SnowSpot o;
+    o.on=false;o.top=p.y;o.open=1.0;
+    if (snow_params.map.z<0.5) {return o;}
+    let units=snow_params.window.w;
+    let y=p.y/units;
+    let away=abs(p.xz-snow_params.window.xy);
+    let edge=max(away.x,away.y);
+    if (edge<snow_params.window.z*0.93) {
+        let n=int(snow_params.map.x);
+        let cell=p.xz/snow_params.map.y;
+        // Surface, and without the tracks.
+        let h=snow_heights.Load(int3((int2(floor(cell))%n+n)%n,0)).rg;
+        if (h.y<-5000.0 || y<min(h.x,h.y)-0.15 || y>max(h.x,h.y)+0.15) {return o;}
+        o.on=true;
+        o.top=max(p.y,h.y*units);
+        uint w,hh;snow_light.GetDimensions(w,hh);
+        let m=int(w);
+        o.open=snow_light.Load(int3((int2(floor(cell*float(m)/float(n)))%m+m)%m,0)).r;
+    } else if (edge<snow_params.look.z*0.97) {
+        let n=int(snow_params.sky_side.w);
+        let h=snow_wide_heights.Load(int3((int2(floor(p.xz/units/snow_params.look.w))%n+n)%n,0)).r;
+        o.on=abs(y-h)<0.3;
+    }
+    return o;
+}
+float snow_bright(float3 c) { return dot(c,float3(0.2126,0.7152,0.0722)); }
+float3 snow_picture(float3 x) { let p=pow(max(x,float3(0.0)),float3(1.38));return min(float3(1.0),1.05*p/(p+0.42)); }
+// What is left of level snow's light once something hides the sun: the blue of the sky, as deep_snow_baked has it.
+float3 snow_shade() {
+    let white=float3(0.91,0.94,0.97);
+    let sky=snow_params.sky_up.rgb;
+    let least=snow_params.sky_lean.w;
+    var tint=snow_picture(white*sky)/max(snow_picture(white*(sky+snow_params.sunlight.rgb*max(snow_params.sun.y,0.0))),float3(1e-3));
+    tint=max(lerp(float3(snow_bright(tint)),tint,snow_params.look.x),float3(0.0));
+    return lerp(float3(1.0),tint,(1.0-max(least,snow_params.sky_up.w))/max(1.0-least,0.05));
+}
 // Static authored-sun visibility of the receiver, from the map-wide cached
 // shadow + sky-admission layer (same test as the world shader's
 // original_sun_visibility, 5 taps). 1 when no map is available.
@@ -256,6 +302,10 @@ float2 evaluate_maps(int2 q, float3 p, Receiver receiver, uint2 candidate) {
     let sample_p=p+n*(model ? 0.5 : 0.0);
     var map_dark=0.0;var penumbra=0.0;
     var cap=0.0;var remaining=1.0;
+    SnowSpot snow;snow.on=false;snow.top=p.y;snow.open=1.0;
+    if (!model) {snow=snow_spot(p);}
+    // The sun's map has the snow without its tracks, which would be in its shade.
+    let sun_p=snow.on ? float3(p.x,snow.top+4.0,p.z) : p;
     for(uint word=0u;word<2u;word++) {
         var bits=candidate[word];
         while (bits!=0u) {
@@ -263,7 +313,9 @@ float2 evaluate_maps(int2 q, float3 p, Receiver receiver, uint2 candidate) {
             let index=word*32u+bit;
             let g=groups[index];
             let slots=group_maps[index];
-            cap=max(cap,g.params.y);
+            // On snow the sun's shade is whole, and snow_shade knows how dark that is.
+            let most=snow.on ? 1.0 : g.params.y;
+            cap=max(cap,most);
             for(uint k=0u;k<g.span.w;k++) {
                 let light=g.lights[k];float3 dir;float reach,att;
                 if (!light_ray(g,light,p,dir,reach,att)) {continue;}
@@ -271,12 +323,15 @@ float2 evaluate_maps(int2 q, float3 p, Receiver receiver, uint2 candidate) {
                 if (facing<=0.0) {continue;}
                 var weight=light.params.x*att;
                 var fade_start=0.65;
+                if (snow.on && light.source.w!=1.0 && light.source.w<3.0 && dot(dir,snow_params.sun.xyz)>0.98) {
+                    weight=min(g.params.y/0.8125,1.0)*snow.open;
+                }
                 if (light.source.w>=3.0) {
                     // Lightgrid light beside a detected sun: only where that sun is blocked.
-                    if (camera.sun.w>=0.5) {weight*=1.0-receiver_sun(p,n);}
+                    if (camera.sun.w>=0.5) {weight*=1.0-receiver_sun(sun_p,n);}
                 } else if (light.source.w>=2.0) {
                     let mapped=camera.sun.w>=0.5 && dot(camera.sun.xyz,dir)>0.98;
-                    if (mapped) {weight*=receiver_sun(p,n);}
+                    if (mapped) {weight*=receiver_sun(sun_p,n);}
                     else if (camera.screen.z>0.5) {continue;}
                 }
                 if (weight<=0.001) {continue;}
@@ -287,7 +342,7 @@ float2 evaluate_maps(int2 q, float3 p, Receiver receiver, uint2 candidate) {
                 if (hit.x>0.0) {
                     let dark=hit.x*facing*weight*(1.0-smoothstep(reach*fade_start,reach,hit.y));
                     map_dark+=dark;
-                    remaining*=1.0-clamp(dark/max(g.params.y,1e-4),0.0,1.0);
+                    remaining*=1.0-clamp(dark/max(most,1e-4),0.0,1.0);
                     penumbra+=dark*max(hit.z,hit.y*t.params.w);
                 }
             }
@@ -464,6 +519,11 @@ float composite_receiver(int2 q, float2 pos, Receiver r, uint2 mask) {
     // Missing tap: the hard (ungathered) result at full resolution.
     return 1.0-clamp(evaluate_maps(q,p,r,candidate).x,0.0,1.0);
 }
+// How much of its light full shade takes from a receiver.
+float3 receiver_loses(int2 q, Receiver r) {
+    if (r.kind==1u || !snow_spot(world_pos(q,r.depth)).on) {return float3(1.0);}
+    return float3(1.0)-snow_shade();
+}
 [shader("fragment")]
 float4 fs_composite(float4 pos : SV_Position) : SV_Target0 {
     let q=int2(pos.xy);let mask=tile_mask(q);
@@ -483,16 +543,17 @@ float4 fs_composite(float4 pos : SV_Position) : SV_Target0 {
     }
     let r=receiver_at(q,2u);
     if (r.depth<=0.0) {discard;}
-    var darkness=(1.0-composite_receiver(q,pos.xy,r,mask))*r.coverage;
+    let darkness=(1.0-composite_receiver(q,pos.xy,r,mask))*r.coverage;
+    var left=float3(1.0)-darkness*receiver_loses(q,r);
     // On an MSAA silhouette, shade both receiver classes independently.
     // Applying to resolved color is still a coverage-weighted approximation.
     if (SAMPLE_COUNT>1u && r.coverage<1.0) {
         let other=receiver_at(q,1u-r.kind);
         if (other.depth>0.0) {
-            darkness+=(1.0-composite_receiver(q,pos.xy,other,mask))*other.coverage;
+            left-=(1.0-composite_receiver(q,pos.xy,other,mask))*other.coverage*receiver_loses(q,other);
         }
     }
-    let shade=clamp(1.0-darkness,0.0,1.0);
-    if (shade>=0.999) {discard;}
-    return float4(float3(shade),1.0);
+    let shade=clamp(left,float3(0.0),float3(1.0));
+    if (all(shade>=float3(0.999))) {discard;}
+    return float4(shade,1.0);
 }

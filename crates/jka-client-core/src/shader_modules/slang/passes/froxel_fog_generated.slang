@@ -471,6 +471,8 @@ if ((gid.x >= FROXEL_X || gid.y >= FROXEL_Y)) {
     
     
     let authored_depth = max(settings.fog_params.w, 0.0);
+    // r_fogStrength above 0: our own fog on top of the map's.
+    let added_density = max(settings.weather_wind.z, 0.0);
     let camera_forward = world_ray(float2(0.5, 0.5));
     let ray_forward_scale = max(dot(ray, camera_forward), 0.0);
     
@@ -518,6 +520,15 @@ if ((gid.x >= FROXEL_X || gid.y >= FROXEL_Y)) {
                 sky_fog_extinction = density_or_authored_scale * min(height_profile, 2.5)
                     * wind_density * segment_length;
             }
+        }
+
+        if ((added_density > 1.0e-7)) {
+            let height_profile = exp(-(world.y + height_offset) * 0.00032);
+            let wind_density = fog_wind_density(world);
+            fog_extinction += added_density * clamp(height_profile, 0.20, 2.5)
+                * wind_density * segment_length;
+            sky_fog_extinction += added_density * min(height_profile, 2.5)
+                * wind_density * segment_length;
         }
 
         let local_fog = local_fog_segment(ray, previous_depth, current_depth);

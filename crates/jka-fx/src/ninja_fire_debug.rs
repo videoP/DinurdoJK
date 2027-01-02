@@ -217,8 +217,14 @@ static FLICKER: AtomicBool = AtomicBool::new(true);
 static AIRFLOW_RESPONSE: AtomicBool = AtomicBool::new(false);
 static EMBERS: AtomicBool = AtomicBool::new(false);
 static HEAT_HAZE: AtomicBool = AtomicBool::new(false);
+/// cg_forceRageStyle 1: any player can burst into Bloodlust flames.
+static RAGE_FLAMES: AtomicBool = AtomicBool::new(false);
 static PLAYER_ID: AtomicU64 = AtomicU64::new(0);
 static PLAYER_EFFECT: AtomicU8 = AtomicU8::new(0);
+
+/// The renderer keeps the Bloodlust flames ready while this is on.
+pub fn rage_flames() -> bool { jka_ninja::INCLUDED && RAGE_FLAMES.load(Ordering::Relaxed) }
+pub fn set_rage_flames(on: bool) { RAGE_FLAMES.store(on, Ordering::Relaxed); }
 
 pub fn player_effect() -> PlayerEffect {
     PlayerEffect::from_index(PLAYER_EFFECT.load(Ordering::Relaxed))

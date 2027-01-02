@@ -13,7 +13,7 @@ use crate::ui::PlanarReflectionDebugMode;
 
 const LEVELS: [(&str, &str); 4] = [("0", "Off"), ("1", "Basic"), ("2", "Verbose"), ("3", "Trace")];
 const CULL_LABELS: [&str; 4] = ["Off", "Counters only", "Hi-Z only", "Rejection reasons"];
-const WIREFRAME: [(u32, &str, &str); 11] = [
+const WIREFRAME: [(u32, &str, &str); 13] = [
     (u::wireframe::MAP, "Wireframe: map", "BSP/map triangles (excluding promoted ocean clipmaps)."),
     (u::wireframe::PLAYERS, "Wireframe: players", "Player Ghoul2/MD3 geometry, including GPU-skinned surfaces."),
     (u::wireframe::ENTITIES, "Wireframe: entities", "Items, vehicles, model entities and inline BSP brush movers."),
@@ -25,6 +25,8 @@ const WIREFRAME: [(u32, &str, &str); 11] = [
     (u::wireframe::REEF, "Wireframe: coral reef", "Actual visible coral and sponge triangles at their selected LOD, after sway and deformation."),
     (u::wireframe::FISH, "Wireframe: fish", "Animated marine fish triangles, using the same instances and LOD as the shaded pass."),
     (u::wireframe::DEFORMATION, "Wireframe: surface deformation", "3D Snowflow/footprint shell geometry after deformation."),
+    (u::wireframe::SNOW, "Wireframe: deep snow", "The snow mesh around the player, with its tracks and detail levels."),
+    (u::wireframe::RELIEF, "Wireframe: mesh relief", "Only the triangles of Texture Relief set to Mesh, without the rest of the map."),
 ];
 
 impl App {
@@ -44,6 +46,15 @@ impl App {
                 "Inspect the acoustic mesh and simulation rays. Opens a separate window for the current map.",
                 "Open viewer", false, self.game_session.is_some());
         }
+        rows.cvar_dropdown("Material map view",
+            "Shows one kind of texture data on the map instead of the normal picture. Not saved between sessions.",
+            "r_materialMapDebug", &[("0", "Off"), ("3", "Surface normals"), ("1", "Normal maps"), ("2", "Height maps")],
+            &v.material_map_debug.to_string());
+        rows.append_help(&super::video::modes(&[
+            ("Surface normals", "The direction each surface faces, bumps included: blue is up, red and green are sideways."),
+            ("Normal maps", "The normal map itself. Magenta means the surface has none. Needs PBR."),
+            ("Height maps", "The height used for relief. Magenta means the surface has none."),
+        ]));
         rows.cvar_choice("Renderer verbose output",
             "Renderer-only diagnostic gate. Like the classic JKA renderer cvar: allocation/pipeline/material diagnostics without cgame/client developer spew. Developer output at the same level also enables these lines.",
             "r_verbose", &LEVELS, &v.renderer_verbose.to_string());
@@ -91,26 +102,27 @@ impl App {
                     app.render_command(crate::renderer::RenderCommand::SetWireframeMask(app.video.wireframe_mask));
                     app.mark_config_dirty();
                 }, bit),
-                label, help, "", v.wireframe_mask & bit != 0);
+                label, help, "r_showtris", v.wireframe_mask & bit != 0);
+            rows.set_default(Some(Value::Bool(false)));
             rows.disable_last(!supported);
         }
 
         rows.section("Debug volumes & culling");
         rows.switch(step(u::VIDEO_ROW_DRAW_TRIGGERS, usize::from(v.draw_triggers)), "Draw triggers",
             "Every trigger_* volume as a coloured brush. Push green, teleport purple, hurt red, multiple blue, once cyan, other yellow. Built once per map and drawn from static buffers in two draws: free while off. Not saved between sessions.",
-            "", v.draw_triggers);
+            "r_drawTriggers", v.draw_triggers);
         rows.reset_by(on_off(d.draw_triggers), vreset(u::VIDEO_ROW_DRAW_TRIGGERS));
         rows.switch(step(u::VIDEO_ROW_DRAW_CLIP_BRUSHES, usize::from(v.draw_clip_brushes)), "Draw clip brushes",
             "Invisible collision brushes. Player clip orange, shot clip magenta, monster/bot clip yellow. Static buffers, two draws, no cost while off. Not saved between sessions.",
-            "", v.draw_clip_brushes);
+            "r_drawClipBrushes", v.draw_clip_brushes);
         rows.reset_by(on_off(d.draw_clip_brushes), vreset(u::VIDEO_ROW_DRAW_CLIP_BRUSHES));
         rows.switch(step(u::VIDEO_ROW_DRAW_SLICKS, usize::from(v.draw_slicks)), "Draw slicks",
             "Highlight brush faces marked SURF_SLICK in ice blue. Available offline or on cheats-enabled servers. Resets when you quit.",
-            "", v.draw_slicks);
+            "r_drawSlicks", v.draw_slicks);
         rows.reset_by(on_off(d.draw_slicks), vreset(u::VIDEO_ROW_DRAW_SLICKS));
         rows.switch(step(u::VIDEO_ROW_DRAW_ENTITIES, usize::from(v.draw_entities)), "Draw entities",
             "NetRadiant-style entity overlay. A colored box and classname label above every map entity, colored by category, with lines to its target/targetname links. Rebuilt every tick while on. Not saved between sessions.",
-            "", v.draw_entities);
+            "r_drawEntities", v.draw_entities);
         rows.reset_by(on_off(d.draw_entities), vreset(u::VIDEO_ROW_DRAW_ENTITIES));
         rows.choice(step(u::VIDEO_ROW_CULL_DEBUG, v.cull_debug.index()), "Cull rejection debug",
             "Why geometry was culled. Counters only keeps the scene unobstructed. Hi-Z only shows magenta dots for GPU wall occlusion; Rejection reasons also shows frustum, PVS and area rejections. Dots never accumulate into a solid fill.",
@@ -142,11 +154,12 @@ impl App {
                     app.mark_config_dirty();
                     app.publish_ui();
                 }, u32::from(bit)),
-                &format!("Overlay: {label} ({bit})"), tip, "", fps & bit != 0);
+                &format!("Overlay: {label} ({bit})"), tip, "cg_drawFPS", fps & bit != 0);
+            rows.set_default(Some(Value::Bool(d.draw_fps & bit != 0)));
         }
         rows.switch(step(u::VIDEO_ROW_PERF_TRACE, usize::from(v.perf_trace)), "Perf console trace",
             "Per-frame timing lines in the console and log. Noisy, and it costs frame time itself.",
-            "", v.perf_trace);
+            "r_perfTrace", v.perf_trace);
         rows.reset_by(on_off(d.perf_trace), vreset(u::VIDEO_ROW_PERF_TRACE));
         rows.switch(step(u::VIDEO_ROW_GPU_TIMINGS, usize::from(v.gpu_timings)), "GPU timestamps",
             "Real per-pass GPU durations. Overlay sections that show GPU times turn this on by themselves; use this switch for the console trace and captures. Session-only; starts off after restart.",
@@ -192,13 +205,13 @@ impl App {
         rows.section("Reflection debug");
         rows.switch(step(u::VIDEO_ROW_PLANAR_REFLECTIONS, usize::from(v.reflection_debug)), "Reflection resolver debug",
             "Shows each surface's reflection source. Magenta = planar, green = valid SSR hit, blue = cubemap/probe fallback, gray = SSR-eligible surface with no valid hit, black = no enhanced reflection path.",
-            "", v.reflection_debug);
+            "r_reflectionDebug", v.reflection_debug);
         rows.reset_by(on_off(d.reflection_debug), vreset(u::VIDEO_ROW_PLANAR_REFLECTIONS));
         let planar: Vec<&str> = PlanarReflectionDebugMode::ALL.iter().map(|mode| mode.label()).collect();
         let current = PlanarReflectionDebugMode::ALL.iter().position(|m| *m == v.planar_reflection_debug).unwrap_or(0);
         rows.dropdown(step(u::VIDEO_ROW_PLANAR_REFLECTION_DEBUG, current), "Planar reflection debug",
             "Planar-pass diagnostics. Candidates, selected plane, render target, applied sample or binding test.",
-            "", &planar, current);
+            "r_planardebug", &planar, current);
         rows.reset_by(d.planar_reflection_debug.label(), vreset(u::VIDEO_ROW_PLANAR_REFLECTION_DEBUG));
 
         ("Debug & tools".to_owned(), "Renderer diagnostics and instrumentation.".to_owned())

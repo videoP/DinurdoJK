@@ -12,8 +12,8 @@ pub const VOLUMETRIC_FOG_DEFAULT_COLOR: [f32; 3] = [0.16, 0.205, 0.265];
 const SNOW_FOG_STRENGTH: f32 = 0.375;
 /// Top of both settings.
 pub const SNOW_FOG_MAX: f32 = 4.0;
-/// Legacy fog on a map without authored fog, linear RGB.
-const MANUAL_FOG_COLOR: [f32; 3] = [0.55, 0.62, 0.70];
+/// Added legacy fog on a map without global fog, display-space like `fogparms`.
+const ADDED_FOG_COLOR: [f32; 3] = [0.767, 0.809, 0.854];
 pub const FROXEL_X: u32 = 80;
 pub const FROXEL_Y: u32 = 45;
 pub const FROXEL_Z: u32 = 48;
@@ -104,11 +104,10 @@ pub struct SurfaceFogUniform {
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct LegacyFogControl {
-    // x: enabled. y: 0 means authored MAP at 1.0x; on maps with fog, a
-    // non-zero value is a multiplier of that authored curve. z says the map
-    // has authored fog at all. Without map fog, y remains the manual strength.
+    // x: map fog enabled. y: scale of the authored curve, 1 as authored.
+    // z: the map has authored fog. w: r_drawfog.
     values: [f32; 4],
-    // x: volume count. yzw: linear RGB float bits of the no-map-fog colour.
+    // x: volume count. yzw: unused.
     local_fog_count: [u32; 4],
     local_fogs: [LocalFogVolume; MAX_LOCAL_FOG_VOLUMES],
 }
@@ -131,6 +130,8 @@ pub struct FroxelResources {
 
 pub struct FogSystem {
     pub mode: FogMode,
+    /// `r_fogStrength`, an offset from the map's fog: 0 the map as authored,
+    /// down to -1 thins it away, above 0 adds that much fog of our own on top.
     pub strength: f32,
     /// `r_fogColor` while it replaces the map's fog colours, display-space like
     /// authored `fogparms`. Distances stay the map's.
@@ -254,8 +255,27 @@ impl FogSystem {
         &self.legacy_control_buffer
     }
 
+    /// The map has fog of its own and it is not thinned away.
+    fn map_fog_active(&self) -> bool {
+        map_fog_scale(self.strength) > 0.0 && (self.map_fog.is_some() || self.local_fog_count > 0)
+    }
+
+    /// Legacy map fog in the world shaders. Added fog is not part of it.
     pub fn legacy_effective(&self) -> bool {
-        self.mode.is_legacy() && (self.strength > 0.001 || self.map_fog.is_some() || self.local_fog_count > 0)
+        self.mode.is_legacy() && self.map_fog_active()
+    }
+
+    /// Added fog in the Legacy modes, drawn from the scene depth on every map:
+    /// display-space colour and strength.
+    pub fn legacy_added_fog(&self) -> Option<([f32; 3], f32)> {
+        let added = added_fog(self.strength);
+        if !self.mode.is_legacy() || added <= 0.0 {
+            return None;
+        }
+        let color = self.custom_color
+            .or(self.global_fog.map(|fog| fog.color))
+            .unwrap_or(ADDED_FOG_COLOR);
+        Some((color, added))
     }
 
     pub fn legacy_drawfog_value(&self) -> u8 {
@@ -300,7 +320,6 @@ impl FogSystem {
         let geometry = !fog_is_global || !global_post_eligible;
         match self.legacy_drawfog_value() {
             1 => geometry,
-            // Legacy 2 without authored fog is the manual in-stage fog.
             2 => self.map_fog.is_some() && geometry,
             _ => false,
         }
@@ -321,7 +340,7 @@ impl FogSystem {
         Some((
             self.custom_color.unwrap_or(fog.color),
             fog.depth_for_opaque,
-            authored_fog_strength_scale(self.strength),
+            map_fog_scale(self.strength),
             self.mode == FogMode::LegacyDrawFog2,
         ))
     }
@@ -331,29 +350,6 @@ impl FogSystem {
     /// distanceCull far plane show fog instead of stale contents.
     pub fn has_global_fog(&self) -> bool {
         self.global_fog.is_some() && self.snow_fog.is_none()
-    }
-
-    /// Manual Legacy fog for geometry that is not a BSP material stage.
-    /// Procedural grass supplements this with its source surface's local fog slot.
-    /// Returned as (linear RGB + depthForOpaque, [mode, scale, 0, 0]) with
-    /// mode 2 = manual. Mirrors bsp.wgsl legacy_fog_color_amount so this
-    /// geometry and BSP at the same depth match.
-    ///
-    /// Authored fog returns None in both Legacy modes: global fog is applied by
-    /// the fullscreen pass from the scene depth (entities are in it; grass
-    /// takes its ground's). Entities inside a local brush are fogged by
-    /// `legacy_entity_local_fog` (TaystJK R_ComputeFogNum / R_GComputeFogNum).
-    pub fn legacy_self_fog(&self) -> Option<([f32; 4], [f32; 4])> {
-        if self.legacy_drawfog_value() == 0
-            || self.map_fog.is_some()
-            || self.local_fog_count > 0
-        {
-            return None;
-        }
-        // No authored fog: the strength slider is the manual Legacy fog, the
-        // same neutral colour and 1024-unit curve BSP uses in both Legacy modes.
-        let [r, g, b] = self.custom_linear_or(MANUAL_FOG_COLOR);
-        Some(([r, g, b, 1024.0], [2.0, self.strength, 0.0, 0.0]))
     }
 
     /// TaystJK `R_ComputeFogNum` / `R_GComputeFogNum`: entities inside a local
@@ -371,13 +367,12 @@ impl FogSystem {
             packed[index * 3 + 1] = volume.maxs;
             packed[index * 3 + 2] = volume.color_depth;
         }
-        Some((authored_fog_strength_scale(self.strength), self.local_fog_count, packed))
+        Some((map_fog_scale(self.strength), self.local_fog_count, packed))
     }
 
-    /// Strength multiplier used by local BSP fog redraws. A zero UI value is
-    /// the authored MAP baseline, i.e. 1.0x, not "disabled".
+    /// Scale of the local BSP fog redraws, 1 as authored.
     pub fn legacy_local_fog_scale(&self) -> f32 {
-        authored_fog_strength_scale(self.strength)
+        map_fog_scale(self.strength)
     }
 
     pub fn legacy_global_fog_active(&self) -> bool {
@@ -386,58 +381,44 @@ impl FogSystem {
 
     pub fn volumetric_effective(&self) -> bool {
         self.mode == FogMode::Volumetric
-            && (self.strength > 0.001
-                || (self.snow_fog.is_none() && (self.map_fog.is_some() || self.local_fog_count > 0)))
+            && (added_fog(self.strength) > 0.0 || (self.snow_fog.is_none() && self.map_fog_active()))
     }
 
-    pub fn volumetric_density_color(&self) -> (f32, [f32; 3], f32, f32) {
+    /// (x, colour, y, depth, added density). With `depth` above zero x scales the
+    /// map's global EXP2 fog, else x is a uniform density (weather fog only).
+    /// y scales the local brush fogs. The added density is our own fog on top.
+    pub fn volumetric_density_color(&self) -> (f32, [f32; 3], f32, f32, f32) {
         // Rain can run the shared froxel pass even when the user's ordinary fog
         // mode is OFF/LEGACY. In that case the base fog contribution must stay
         // zero so rain does not accidentally promote authored map fog.
         if self.mode != FogMode::Volumetric {
-            return (0.0, VOLUMETRIC_FOG_DEFAULT_COLOR, 0.00032, 0.0);
+            return (0.0, VOLUMETRIC_FOG_DEFAULT_COLOR, 0.0, 0.0, 0.0);
         }
         if let Some(color) = self.snow_fog {
-            return (VOLUMETRIC_FOG_BASE_DENSITY * self.strength, color, 0.00032, 0.0);
+            return (VOLUMETRIC_FOG_BASE_DENSITY * self.strength, color, 0.00032, 0.0, 0.0);
         }
-        if let Some(map_fog) = self.global_fog {
-            return (
-                // Only genuine BSP global fog uses the fullscreen EXP2 law.
-                // Local brushes are clipped independently per froxel below.
-                // For authored fog this field is a scale, not a Beer-Lambert
-                // density. MAP (the zero sentinel) and an explicit 1.0x must
-                // produce exactly the same curve and color.
-                authored_fog_strength_scale(self.strength),
-                self.custom_linear_or(legacy_authored_fog_color(map_fog.color)),
-                // Slot y is unused by global MAP EXP2, but carries the local
-                // brush strength when a map has both global and local fog.
-                authored_fog_strength_scale(self.strength),
-                map_fog.depth_for_opaque,
-            );
-        }
-        if self.map_fog.is_some() || self.local_fog_count > 0 {
-            // Local brush fog must never become a global fullscreen density.
-            return (0.0, VOLUMETRIC_FOG_DEFAULT_COLOR, authored_fog_strength_scale(self.strength), 0.0);
-        }
-        if self.strength > 0.001 {
-            return (
-                VOLUMETRIC_FOG_BASE_DENSITY * self.strength,
-                self.custom_linear_or(VOLUMETRIC_FOG_DEFAULT_COLOR),
-                0.00032,
-                0.0,
-            );
-        }
-        (0.0, VOLUMETRIC_FOG_DEFAULT_COLOR, 0.00032, 0.0)
+        let scale = map_fog_scale(self.strength);
+        // Only genuine BSP global fog uses the fullscreen EXP2 law. Local
+        // brushes are clipped independently per froxel.
+        let global = self.global_fog.filter(|_| scale > 0.0);
+        let color = self.custom_linear_or(self.global_fog
+            .map_or(VOLUMETRIC_FOG_DEFAULT_COLOR, |fog| legacy_authored_fog_color(fog.color)));
+        (
+            global.map_or(0.0, |_| scale),
+            color,
+            scale,
+            global.map_or(0.0, |fog| fog.depth_for_opaque),
+            VOLUMETRIC_FOG_BASE_DENSITY * added_fog(self.strength),
+        )
     }
 
     pub fn write_legacy_control(&self, queue: &wgpu::Queue) {
-        let [r, g, b] = self.custom_linear_or(MANUAL_FOG_COLOR).map(f32::to_bits);
         let fog_control = LegacyFogControl {
-            local_fog_count: [self.local_fog_count as u32, r, g, b],
+            local_fog_count: [self.local_fog_count as u32, 0, 0, 0],
             local_fogs: self.local_fogs(),
             values: [
                 if self.legacy_effective() { 1.0 } else { 0.0 },
-                self.strength,
+                map_fog_scale(self.strength),
                 if self.map_fog.is_some() || self.local_fog_count > 0 { 1.0 } else { 0.0 },
                 f32::from(self.legacy_drawfog_value()),
             ],
@@ -561,15 +542,16 @@ where
         })
 }
 
-fn authored_fog_strength_scale(setting: f32) -> f32 {
-    // Zero is the UI/config sentinel for unmodified MAP fog. Once the user
-    // moves the slider, the value is a true multiplier of the authored curve,
-    // so 1.0x is intentionally identical to MAP.
-    if setting > 0.001 {
-        setting
-    } else {
-        1.0
-    }
+/// How much of the map's own fog an `r_fogStrength` offset keeps.
+fn map_fog_scale(offset: f32) -> f32 {
+    let scale = (1.0 + offset.min(0.0)).clamp(0.0, 1.0);
+    // The shaders read a scale this small as "not set", which means 1.
+    if scale > 0.001 { scale } else { 0.0 }
+}
+
+/// Fog of our own that an `r_fogStrength` offset adds.
+fn added_fog(offset: f32) -> f32 {
+    if offset > 0.001 { offset } else { 0.0 }
 }
 
 fn create_froxel_resources(device: &wgpu::Device) -> FroxelResources {
@@ -715,11 +697,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn authored_map_fog_zero_sentinel_and_one_x_match() {
-        assert!((authored_fog_strength_scale(0.0) - 1.0).abs() < 1e-6);
-        assert!((authored_fog_strength_scale(1.0) - 1.0).abs() < 1e-6);
-        assert!((authored_fog_strength_scale(0.5) - 0.5).abs() < 1e-6);
-        assert!((authored_fog_strength_scale(2.0) - 2.0).abs() < 1e-6);
+    fn fog_offset_thins_map_fog_below_zero_and_adds_above() {
+        assert_eq!((map_fog_scale(0.0), added_fog(0.0)), (1.0, 0.0));
+        assert_eq!((map_fog_scale(-0.5), added_fog(-0.5)), (0.5, 0.0));
+        assert_eq!((map_fog_scale(-1.0), added_fog(-1.0)), (0.0, 0.0));
+        assert_eq!((map_fog_scale(2.0), added_fog(2.0)), (1.0, 2.0));
     }
 
     #[test]

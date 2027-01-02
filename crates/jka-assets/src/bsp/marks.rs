@@ -44,6 +44,8 @@ struct MarkTriangle {
     min_facing: f32,
     /// Compiled model soup receives blobs, but retains the stock weapon-mark exclusion.
     blob_only: bool,
+    /// The ground under deep snow: receives weapon marks, and nothing that lies on the snow.
+    under_snow: bool,
     /// Authored UV and BSP shader for *local* burn-color lookup; none for
     /// synthetic/test geometry which has no material attached.
     base_uv: Option<[[f32; 2]; 3]>,
@@ -160,7 +162,7 @@ fn bounds_of(points: &[[f32; 3]]) -> ([f32; 3], [f32; 3]) {
 impl MarkTriangle {
     fn new(points: [[f32; 3]; 3], normal: [f32; 3], min_facing: f32) -> Self {
         let (mins, maxs) = bounds_of(&points);
-        Self { points, mins, maxs, normal, min_facing, blob_only: false, base_uv: None, shader: usize::MAX }
+        Self { points, mins, maxs, normal, min_facing, blob_only: false, under_snow: false, base_uv: None, shader: usize::MAX }
     }
 }
 
@@ -424,6 +426,28 @@ impl MarkSurfaces {
             .min_by(|a, b| (a - z).abs().total_cmp(&(b - z).abs()))
     }
 
+    /// Deep snow is drawn above the map's ground, and what it covers comes to light where it is dug or melted away.
+    /// Weapon marks belong on that ground; blobs, rings and blood stay on the snow. `ground` gives the height under
+    /// a raised corner of a BSP shader. Call it before `set_color_textures`.
+    pub fn split_snow(&mut self, ground: impl Fn(usize, [f32; 3]) -> Option<f32>) {
+        let mut triangles = std::mem::take(&mut self.triangles);
+        for index in 0..triangles.len() {
+            let top = triangles[index];
+            if top.blob_only { continue; }
+            let [Some(a), Some(b), Some(c)] = top.points.map(|p| ground(top.shader, p).map(|z| [p[0], p[1], z])) else { continue };
+            let points = [a, b, c];
+            let mut normal = normalize(cross(sub(b, a), sub(c, a)));
+            if dot(normal, top.normal) < 0.0 { normal = normal.map(|v| -v); }
+            let under = MarkTriangle { blob_only: false, under_snow: true, base_uv: top.base_uv, shader: top.shader,
+                ..MarkTriangle::new(points, normal, top.min_facing) };
+            triangles[index].blob_only = true;
+            triangles.push(under);
+        }
+        let liquid = std::mem::take(&mut self.liquid);
+        *self = Self::from_triangles(triangles);
+        self.liquid = liquid;
+    }
+
     fn from_triangles(triangles: Vec<MarkTriangle>) -> Self {
         let mut cells = Vec::new();
         let mut large = Vec::new();
@@ -529,6 +553,7 @@ impl MarkSurfaces {
         for &index in out.candidates.iter() {
             let triangle = &self.triangles[index as usize];
             if (triangle.blob_only && !include_blob_only)
+                || (triangle.under_snow && include_blob_only)
                 || dot(triangle.normal, dir) > -triangle.min_facing
                 || (0..3).any(|axis| triangle.maxs[axis] < mins[axis] || triangle.mins[axis] > maxs[axis])
             {
@@ -587,7 +612,7 @@ impl MarkSurfaces {
         ids.dedup();
         ids.into_iter().filter_map(|id| {
             let t = &self.triangles[id as usize];
-            (0..3).all(|i| point[i] >= t.mins[i] - 2.0 && point[i] <= t.maxs[i] + 2.0).then_some(id as usize)
+            (!t.under_snow && (0..3).all(|i| point[i] >= t.mins[i] - 2.0 && point[i] <= t.maxs[i] + 2.0)).then_some(id as usize)
         }).collect()
     }
 

@@ -14,8 +14,12 @@
 // colliders, so only the bodies' footprints are rewritten: restore the
 // previous footprints' collider values, save the new ones, stamp.
 // JKA players are axis-aligned boxes (their collision hull), so only the box
-// branch of the primitive query is needed. Velocity scale (the menu's
-// "Deformation strength", 1 = native) multiplies the element velocity.
+// branch of the primitive query is needed.
+//
+// Deviation: centre.w is the AreaFraction stamped inside the box, and the
+// velocity arrives scaled (river_tiles.rs, `body_push`). 1 is native: the body
+// is a wall. A player below strength 1 is a partial collider that only drags
+// the water, so a river no longer piles up against it.
 //
 // river_collisions_sparse.slang and river_collisions_dense.slang supply
 // cell_index and water_at for the tile pool and for one dense rectangle.
@@ -124,16 +128,20 @@ void stamp_bodies(uint3 id : SV_DispatchThreadID) {
 
     var distance = 9999999.0;
     var velocity = float2(0.0);
+    var solidity = 0.0;
     for (var b = 0u; b < collisions.counts.x; b++) {
         let body = collisions.bodies[b];
         let d = box_distance(position - body.centre.xyz, body.extent.xyz);
         if (d < distance) {
             distance = d;
             velocity = body.velocity.xy;
+            solidity = body.centre.w;
         }
     }
 
-    if (distance > 0.0) { return; }
+    if (distance > 0.0 || solidity <= 0.0) { return; }
     let base = geometry[i];
-    geometry[i] = float4(base.x, 1.0, velocity * collisions.stepping.y);
+    // A partial body must not open the bed's own walls.
+    if (solidity < 1.0 && base.y >= 1.0 - 1e-5) { return; }
+    geometry[i] = float4(base.x, solidity, velocity);
 }

@@ -233,6 +233,7 @@ pub struct PromotedOcean {
     pub index: usize,
     pub name: String,
     pub surface: super::OceanSurface,
+    pub kind: super::water_kind::WaterKind,
     pub heuristic: WaveHeuristic,
     /// Colour and clarity of the authored shader.
     pub water: Option<SourceWater>,
@@ -568,6 +569,7 @@ pub(super) mod tests {
                 minimum: [0.0, 0.0],
                 maximum: [1024.0, 1024.0],
             },
+            kind: super::super::water_kind::WaterKind::Salt,
             heuristic: wave_heuristic(variation, None),
             water: Some(SourceWater { color: [0.01, 0.03, 0.07], through: [0.4; 3] }),
             roughness: Some(0.4),

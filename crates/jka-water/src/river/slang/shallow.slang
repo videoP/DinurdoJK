@@ -124,10 +124,17 @@ void source_and_sink(uint3 id : SV_DispatchThreadID) {
             // info.y is the resting depth. times.y (r_riverPromotionFlow) scales how far
             // a source lifts and a drain lowers it, and how fast.
             let target_depth = clamp(info.y + (info.x - geo.x - info.y) * boundary.times.y, 0.0, params.limits.z);
-            let limit = abs(info.z) * boundary.times.x * boundary.times.y;
+            // origin.w: how much of their rate the sources pour (river_solve.rs, `Inflow`).
+            let limit = abs(info.z) * boundary.times.x * boundary.times.y * djk_select(1.0, boundary.origin.w, info.z > 0.0);
             let delta = djk_select(-min(max(depth - target_depth, 0.0), limit), min(max(target_depth - depth, 0.0), limit), info.z > 0.0);
             water.y = max(depth + delta, 0.0);
             water.x = geo.x + water.y;
+        }
+        // r_riverMovers: a brush that fills info.w of this column and moves at geo.zw (river_movers.slang) drags
+        // the water along, harder the faster it passes: quadratic drag over about a metre, a blade's width.
+        if (info.w > 0.0 && geo.y < 1.0 - 1e-5 && water.y > 1e-5) {
+            let pull = info.w * length(geo.zw - water.zw) / 100.0 * boundary.times.x;
+            water.zw = lerp(water.zw, geo.zw, float2(pull / (1.0 + pull)));
         }
         write_water(at, water);
         return;

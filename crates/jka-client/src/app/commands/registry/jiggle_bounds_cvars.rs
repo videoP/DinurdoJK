@@ -92,6 +92,11 @@ jiggle_float_cvars! {
         "Foot size with the soles kept on the ground.",
         10465
     );
+    SETTINGS_R_BODYHEAD, APP_R_BODYHEAD => (
+        "r_bodyHead", body_head, "0.5", "0..1", 0.0, 1.0,
+        "Head size; 0.5 is the model's own. Short bodies take less of the larger sizes, and Age below 0.5 ignores it.",
+        10474
+    );
     SETTINGS_R_FACENOSESIZE, APP_R_FACENOSESIZE => (
         "r_faceNoseSize", face_shape[0], "0.5", "0..1", 0.0, 1.0,
         "Nose size relative to the original face.",
@@ -187,6 +192,11 @@ jiggle_float_cvars! {
         "Glute size; 0 is the model's own.",
         10427
     );
+    SETTINGS_R_JIGGLEGLUTECREASE, APP_R_JIGGLEGLUTECREASE => (
+        "r_jiggleGluteCrease", jiggle_glute_crease, "0.4", "0..1", 0.0, 1.0,
+        "Rear center seam on your local model. 0 keeps the original fit, 1 gives the tightest fit.",
+        10452
+    );
     SETTINGS_R_JIGGLEBREASTAMOUNT, APP_R_JIGGLEBREASTAMOUNT => (
         "r_jiggleBreastAmount", jiggle_breast_amount, "1", "0..2", 0.0, 2.0,
         "How far the breast jiggle moves: 0 none, 1 natural.",
@@ -224,7 +234,7 @@ jiggle_float_cvars! {
     );
     SETTINGS_R_JIGGLEMOVEKICK, APP_R_JIGGLEMOVEKICK => (
         "r_jiggleMoveKick", jiggle_move_kick, "1", "0..1", 0.0, 1.0,
-        "Jiggle from movement: 1 only when speed changes, 0 the steady drag of plain KawaiiPhysics.",
+        "Jiggle from movement: 1 only when speed changes, plus footsteps on the glutes and raised arms on the breasts. 0 the steady drag of plain KawaiiPhysics.",
         10451
     );
 }

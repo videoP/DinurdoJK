@@ -341,6 +341,11 @@ float3 weather_snow_melt(SamplerState linear_sampler, float3 world, bool walk, o
         let step = 8.02 * weather_melt_ramp(mask, 0.80, 0.836) * (1.0 - weather_melt_ramp(mask, 0.92, 0.956));
         relief = float4(slope * (WEATHER_SNOW_DEPTH * near * sink), slope * (WEATHER_MELT_LIP * near * step));
     }
+    return weather_melt_curves(mask);
+}
+
+// What `weather_snow_melt` returns, from the mask alone.
+float3 weather_melt_curves(float mask) {
     let bare = 0.009 * weather_melt_ramp(mask, 0.005, 0.079) + 0.925 * weather_melt_ramp(mask, 0.079, 0.298)
         + 0.017 * weather_melt_ramp(mask, 0.298, 0.48) + 0.049 * weather_melt_ramp(mask, 0.48, 1.0);
     let tint = weather_melt_ramp(mask, 0.005, 0.079) - weather_melt_ramp(mask, 0.298, 0.48);

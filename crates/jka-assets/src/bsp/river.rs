@@ -290,6 +290,16 @@ struct SolidBrushSide {
 fn for_each_solid_brush(
     bsp: &Bsp,
     model: usize,
+    visit: impl FnMut(&[SolidBrushSide], [f32; 3], [f32; 3]),
+) -> Result<(), String> {
+    for_each_brush(bsp, model, is_solid, visit)
+}
+
+/// The brushes whose contents are `wanted`.
+fn for_each_brush(
+    bsp: &Bsp,
+    model: usize,
+    wanted: fn(u32) -> bool,
     mut visit: impl FnMut(&[SolidBrushSide], [f32; 3], [f32; 3]),
 ) -> Result<(), String> {
     use super::{brush_side_polygon, SURF_SKY};
@@ -300,7 +310,7 @@ fn for_each_solid_brush(
     for id in brushes {
         let brush = bsp.brushes.get(id).ok_or("invalid world brush index")?;
         let contents = bsp.shaders.get(brush.shader).ok_or("invalid brush shader")?.contents;
-        if !is_solid(contents) {
+        if !wanted(contents) {
             continue;
         }
         sides.clear();
@@ -540,8 +550,18 @@ impl SolidBrush {
 /// BSP model `model`'s solid brushes (0 = world; inline models in model
 /// space), for Flow gas collision.
 pub fn solid_brushes(bsp: &Bsp, model: usize) -> Result<Vec<SolidBrush>, String> {
+    convex_brushes(bsp, model, is_solid)
+}
+
+/// The world's water volumes. Unlike its drawn water surfaces, they are whole: the map compiler
+/// drops every face that lies against a solid brush.
+pub fn water_brushes(bsp: &Bsp) -> Result<Vec<SolidBrush>, String> {
+    convex_brushes(bsp, 0, |contents| contents & super::bathymetry::CONTENTS_WATER != 0)
+}
+
+fn convex_brushes(bsp: &Bsp, model: usize, wanted: fn(u32) -> bool) -> Result<Vec<SolidBrush>, String> {
     let mut out = Vec::new();
-    for_each_solid_brush(bsp, model, |sides, mins, maxs| {
+    for_each_brush(bsp, model, wanted, |sides, mins, maxs| {
         if (0..3).all(|a| mins[a] < maxs[a]) {
             out.push(SolidBrush { planes: sides.iter().map(|side| (side.normal, side.distance)).collect(), mins, maxs });
         }

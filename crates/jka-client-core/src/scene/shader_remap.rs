@@ -237,8 +237,10 @@ fn rebuild_batches(
         if let Some(Some(target)) = world_override {
             if let Some(material) = replacements.get(target) {
                 let start = out.len();
-                let bed = (first.seabed || first.deep_snow).then(|| SurfaceMaterial {
-                    seabed: first.seabed || material.seabed, deep_snow: first.deep_snow, ..material.clone()
+                let bed = (first.seabed || first.deep_snow).then(|| {
+                    let mut bed = SurfaceMaterial { seabed: first.seabed || material.seabed, deep_snow: first.deep_snow, ..material.clone() };
+                    if first.deep_snow && first.surface_material == jka_assets::bsp::MATERIAL_SNOW as u8 { bed.drop_parallax(); }
+                    bed
                 });
                 append_material_batches(
                     &mut out,
@@ -420,6 +422,7 @@ fn resolve_remap_targets(
     assets.set_pbr_asset_overrides(options.asset_overrides_pbr_only && options.pbr_materials);
     let mut textures = Textures::new();
     textures.set_pbr_companions(options.pbr_materials);
+    textures.set_relief_heights(options.relief_heights);
     let texture_base = map.textures.len();
     let mut replacements = BTreeMap::<String, SurfaceMaterial>::new();
 

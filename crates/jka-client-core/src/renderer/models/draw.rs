@@ -400,6 +400,13 @@ impl DynamicModelRenderer {
         self.resident_fx_requested_modes = 0;
         self.skin_draws.clear();
         self.skin_instance_entities.clear();
+        // Built with the map when blood is on. A build without the Ninja blood has no such
+        // switch and prepares it at the first wound.
+        if super::skin_gore::wanted() || surfaces.iter().any(|surface|
+            surface.ghoul2_gpu.as_ref().is_some_and(|skin| skin.skin_gore.is_some()))
+        {
+            self.prepare_skin_gore(jobs, device, queue);
+        }
         if let Some(gore) = self.skin_gore_gpu.as_mut() { gore.begin_frame(); }
         if self.rebuild_texture_keys { self.texture_keys.clear(); }
         self.ghoul2_input_instances = 0;
@@ -499,18 +506,7 @@ impl DynamicModelRenderer {
             let mut gore_has_probe = false;
             let skin_gore = surface.ghoul2_gpu.as_ref().and_then(|skin| skin.skin_gore.as_ref().map(|gore| (skin, gore)));
             if let Some((skin, gore)) = skin_gore {
-                if self.skin_gore_gpu.is_none() {
-                    self.skin_gore_gpu = super::skin_gore::SkinGoreGpu::new(device, queue,
-                        &self.camera_layout, &self.texture_layout, &self.skin_layout, &self.lighting_layout);
-                }
                 if let Some(gpu) = self.skin_gore_gpu.as_mut() {
-                    if gpu.pipeline.is_none() {
-                        gpu.pipeline = Some(super::pipelines::create_ghoul2_skin_gore_pipeline(
-                            device, &gpu.pipeline_layout, &self.skin_shader,
-                            self.fx_sprite_surface_format, self.fx_sprite_samples,
-                            self.legacy_fog_compiled, self.model_wet_compiled,
-                        ));
-                    }
                     let origin_key = skin.origin.map(f32::to_bits);
                     let probe = if let Some((_, probe)) = gore_probe_memo.filter(|(key, _)| *key == origin_key) {
                         probe
@@ -633,6 +629,7 @@ impl DynamicModelRenderer {
                     &mut skin_uniforms[sequence], skin, classic_light, bone_base, 0, gore_has_probe, source_material,
                     self.entity_water.get(&surface.entity_num), self.deform_seconds,
                 );
+                skin_uniforms[sequence].params[3] |= super::prepare::volume_lit_bit(surface, self.entity_ambient_lighting);
                 let texture_binding_id = if self.ghoul2_batch_draws == Ghoul2BatchMode::Off {
                     0
                 } else if self.rebuild_texture_keys {

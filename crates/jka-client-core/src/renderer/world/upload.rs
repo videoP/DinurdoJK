@@ -282,7 +282,8 @@ pub(in crate::renderer) fn build_world(
         inline_models: inline_model_sources,
         mark_surfaces,
         water_brush_bounds,
-        stock_fish_water,
+        water_bodies,
+        fish_water,
         collision,
         thermal_liquids,
         ..
@@ -794,7 +795,7 @@ pub(in crate::renderer) fn build_world(
     let ocean = if build_ocean_meshes {
         OceanPools::build(&vertices, &coarse_sources, &full_sources, &texture_data,
             &mut |index| texture_data.get(index).map_or([1.0; 4], crate::ocean::appearance::texture_mean),
-            &lightmap_data, &water_brush_bounds)
+            &lightmap_data, &water_brush_bounds, &water_bodies)
     } else { OceanPools::default() };
     upload_timings.promoted_oceans = ocean.promoted.clone();
     segments.lap("ocean meshes");
@@ -940,7 +941,7 @@ pub(in crate::renderer) fn build_world(
     }
     segments.lap("sun vertex map");
     let vertex_gpu_started = Instant::now();
-    // Streamed HMM relief (r_hmm != 0 only) keeps its vertex pool after the
+    // Streamed HMM relief (r_relief 2 only) keeps its vertex pool after the
     // world vertices, in the same buffer, so every pass draws it unchanged.
     let hmm_layout = hmm.as_ref().and_then(|_| super::hmm::HmmPoolLayout::new(device, indexed_builder.vertices.len()));
     let vertex_buffer = match &hmm_layout {
@@ -986,7 +987,8 @@ pub(in crate::renderer) fn build_world(
     let deep_snow_weather = crate::renderer::deep_snow::weather_vertices(
         &coarse_sources, &indexed_builder.source_to_index, &indexed_builder.vertices, &map.deep_snow.ground);
     let deep_snow_ground = Arc::new(crate::renderer::deep_snow::MapGround::new(&coarse_sources, &indexed_builder.source_to_index,
-        &indexed_builder.vertices, &indexed_builder.legacy_dlight_surface_ids, &map.deep_snow.ground));
+        &indexed_builder.vertices, &indexed_builder.legacy_dlight_surface_ids, &map.deep_snow.ground,
+        crate::renderer::deep_snow::light_levels(&coarse_sources, &indexed_builder.source_to_index, &indexed_builder.vertices, &lightmap_data)));
     let static_index_count=indexed_builder.indices.len();
     let mut patch_lod = super::patch_lod::WorldPatchLod::prepare(
         &mut indexed_builder, &patch_draws, &inline_patch_draws,
@@ -2404,6 +2406,7 @@ pub(in crate::renderer) fn build_world(
     // share the same shadow-cubemap fixture identity.
     let lamp_shadow_group_by_light = crate::renderer::lighting::local_shadows::static_lamp_shadow_groups(&dynamic_lights);
     let light_count = u32::try_from(dynamic_lights.len()).unwrap_or(0);
+    let has_height_maps = coarse_batches.iter().any(|batch: &WorldBatch| batch.source.height_texture.is_some());
     let shadow_slot_by_light = vec![0_u32; dynamic_lights.len()];
     // Static map lights occupy the prefix; transient CGame/FX lights use the
     // remaining slots at runtime without reallocating this storage buffer.
@@ -2822,7 +2825,8 @@ pub(in crate::renderer) fn build_world(
             sky_covers_background,
             has_sky: coarse_batches.iter().any(|batch| batch.source.pipeline.class == crate::renderer::DrawClass::Sky),
             // With pools, wildlife uses the promoted water and its shore bake.
-            stock_fish_water: stock_fish_water.filter(|_| !build_ocean_meshes),
+            fish_water,
+            water_bodies,
             water_cubemaps: Default::default(),
             ocean_surfaces: ocean.surfaces,
             ocean_bottoms: ocean.bottoms,
@@ -2901,6 +2905,7 @@ pub(in crate::renderer) fn build_world(
             reflection_probes,
             froxel_bind_group: None,
             light_count,
+            has_height_maps,
             local_shadows,
             sun,
             authored_sky_light,
@@ -2989,7 +2994,7 @@ pub(in crate::renderer) fn build_world(
             Err(error) => eprintln!("[RC] map hit table unavailable: {error}"),
         }
     }
-    // Find the draws that contain streamed HMM surfaces (no-op without r_hmm).
+    // Find the draws that contain streamed HMM surfaces (no-op without mesh relief).
     super::hmm::rebind(queue, &mut world);
     (world, upload_timings)
 }

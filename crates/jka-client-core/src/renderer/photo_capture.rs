@@ -72,7 +72,7 @@ impl CaptureSceneState {
         Self {
             post: primary.scene_post_effects,
             exposure,
-            ocean_settings: primary.ocean_settings,
+            ocean_settings: primary.asked_ocean_settings(),
             ocean_enabled: primary.ocean_enabled,
             ocean_sky_mode: if primary.ocean_sky_extend { if primary.ocean_sky_infinite { 2 } else { 1 } } else { 0 },
             ocean_sky_fill: primary.ocean_sky_fill,

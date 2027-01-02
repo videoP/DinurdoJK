@@ -103,6 +103,11 @@ float river_foam(VertexOut input, float depth) {
     let coverage = saturate(amount * (0.24 + 0.1 * patches + 0.16 * broad + 0.25 * edge + 0.3 * saturate(input.bank.y)));
     if (coverage < 0.05) { return 0.0; }
 
+    // Far off the pattern averages out: what it covers there on average, without reading it.
+    let footprint = max(length(dx), length(dy)) * (11.1 / RIVER_FOAM_TILE_M);
+    let average = 0.82 * smoothstep(0.1, 0.8, coverage);
+    if (footprint >= 1.2) { return average; }
+
     // The finer layer runs a little slower, so the lace keeps breaking up and closing.
     // The coarse one would show its tile as rows of equal patches, so slow noise moves from one part of it to another.
     let shift = (textureSampleLevel(jka_lake_noise, jka_lake_repeat,
@@ -111,19 +116,27 @@ float river_foam(VertexOut input, float depth) {
     let tile = p / RIVER_FOAM_TILE_M;
     let tx = dx / RIVER_FOAM_TILE_M;
     let ty = dy / RIVER_FOAM_TILE_M;
-    let p1 = lerp(twWindFoamMap.SampleGrad(smpAnisoRepeat, tile + river_foam_part(part), tx, ty),
-        twWindFoamMap.SampleGrad(smpAnisoRepeat, tile + river_foam_part(part + 1.0), tx, ty), smoothstep(0.3, 0.7, shift - part));
-    let fine = 2.37 / RIVER_FOAM_TILE_M;
-    let at = (stream - drift * 0.94) * fine;
-    let gx = dx * fine;
-    let gy = dy * fine;
-    let p2 = twWindFoamMap.SampleGrad(smpAnisoRepeat, float2(at.x * 0.8 - at.y * 0.6, at.x * 0.6 + at.y * 0.8) + float2(0.31, 0.77),
-        float2(gx.x * 0.8 - gx.y * 0.6, gx.x * 0.6 + gx.y * 0.8), float2(gy.x * 0.8 - gy.y * 0.6, gy.x * 0.6 + gy.y * 0.8)).x;
-    let pattern = p1.x * 0.62 + p2 * 0.38;
-    let footprint = max(length(dx), length(dy)) * (11.1 / RIVER_FOAM_TILE_M);
+    // Two parts blend only around the middle of a step; elsewhere one read is the whole answer.
+    let blend = smoothstep(0.3, 0.7, shift - part);
+    float2 p1 = float2(0.0);
+    if (blend < 1.0) { p1 = twWindFoamMap.SampleGrad(smpAnisoRepeat, tile + river_foam_part(part), tx, ty).xy; }
+    if (blend > 0.0) {
+        let next = twWindFoamMap.SampleGrad(smpAnisoRepeat, tile + river_foam_part(part + 1.0), tx, ty).xy;
+        p1 = blend < 1.0 ? lerp(p1, next, blend) : next;
+    }
     let threshold = 1.05 - coverage * 1.1;
     let soft = 0.06 + footprint * 0.1;
-    let detail = smoothstep(threshold - soft, threshold + soft, pattern) * (p1.y * 0.25 + 0.8);
-    // Far off the pattern averages out: what it covers there on average.
-    return lerp(detail, 0.82 * smoothstep(0.1, 0.8, coverage), smoothstep(0.15, 1.2, footprint));
+    // The finer layer only counts where it could still lift the pattern to the threshold.
+    float detail = 0.0;
+    if (p1.x * 0.62 + 0.38 > threshold - soft) {
+        let fine = 2.37 / RIVER_FOAM_TILE_M;
+        let at = (stream - drift * 0.94) * fine;
+        let gx = dx * fine;
+        let gy = dy * fine;
+        let p2 = twWindFoamMap.SampleGrad(smpAnisoRepeat, float2(at.x * 0.8 - at.y * 0.6, at.x * 0.6 + at.y * 0.8) + float2(0.31, 0.77),
+            float2(gx.x * 0.8 - gx.y * 0.6, gx.x * 0.6 + gx.y * 0.8), float2(gy.x * 0.8 - gy.y * 0.6, gy.x * 0.6 + gy.y * 0.8)).x;
+        let pattern = p1.x * 0.62 + p2 * 0.38;
+        detail = smoothstep(threshold - soft, threshold + soft, pattern) * (p1.y * 0.25 + 0.8);
+    }
+    return lerp(detail, average, smoothstep(0.15, 1.2, footprint));
 }

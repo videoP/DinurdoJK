@@ -10,9 +10,20 @@ float3 jiggle_offset(SkinDraw draw, uint region) {
     }
 }
 
-// Ghoul2GpuVertex::pack_jiggle_slope.
+// Ghoul2GpuVertex::set_jiggle_slope.
 float3 jiggle_slope(uint packed_slope) {
-    return float3(int3(uint3(packed_slope << 22u, packed_slope << 12u, packed_slope << 2u)) >> 22) / 511.0;
+    return float3(int3(uint3(packed_slope << 23u, packed_slope << 14u, packed_slope << 5u)) >> 23) / 255.0;
+}
+
+// Ghoul2GpuVertex::set_fold, as the part of the surroundings a body fold leaves open. 1 = no fold.
+float fold_open(uint packed_slope) {
+    return 1.0 - float(packed_slope >> 27u) / 31.0;
+}
+
+// What a fold leaves of light at this cosine: the cone of micro_shadow.slang, not at full
+// strength, since light also bounces between the walls.
+float fold_direct(float open, float incoming) {
+    return lerp(1.0, saturate(incoming + 2.0 * open * open - 1.0), 0.7);
 }
 
 // Normal of a surface displaced by `offset` times a weight with this slope.

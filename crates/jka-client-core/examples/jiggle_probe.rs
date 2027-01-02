@@ -4,7 +4,7 @@
 #[path = "../../jka-client-game/src/cgame/jiggle.rs"]
 mod jiggle;
 
-use jiggle::{JiggleProfile, JiggleSystem, JiggleTuning};
+use jiggle::{Gait, JiggleProfile, JiggleSystem, JiggleTuning};
 use jka_assets::{
     body_shape::{procedural, shapes, BodyShapeParams},
     ghoul2::*,
@@ -80,7 +80,7 @@ fn probe(
         let mut glm = original.clone();
         let params = BodyShapeParams { weight: if fat { 1.0 } else { 0.5 }, ..Default::default() };
         let female = matches!(model, "jedi_hf" | "jedi_zf" | "source_juliet");
-        let pivots = procedural::apply(&mut glm, gla, female, params, native, procedural::FaceSource::Skeleton, &|_| true)?
+        let pivots = procedural::apply(&mut glm, gla, female, params, native, procedural::FaceSource::Skeleton, &|_| true, &mut [])?
             .or_else(|| native.map(|v| v.to_vec()));
         let profile = if source {
             JiggleProfile::auto_source_humanoid(&glm, gla, pivots.as_deref(), params.stomach_softness())
@@ -153,10 +153,11 @@ fn probe(
                         axis,
                         [travel, 0.0, travel],
                         time,
+                        Gait::default(),
                     );
                 }
                 let snapshot =
-                    system.simulate_snapshot(1, model, &profile, &pose, axis, [3.0, 0.0, 3.0], 51);
+                    system.simulate_snapshot(1, model, &profile, &pose, axis, [3.0, 0.0, 3.0], 51, Gait::default());
                 let motion = snapshot.offsets[stomach.unwrap()];
                 assert!(motion.iter().all(|v| v.is_finite()));
                 assert!(

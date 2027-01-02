@@ -1,11 +1,12 @@
-// BSP global fog (brushNum -1) read from the depth the world pass already wrote.
-// Same curves as post.slang legacy_global_fog_amount; blended over the scene as
-// mix(scene, color, alpha). Sky vertices sit on the far plane (depth 0): no fog.
+// Fullscreen fog read from the depth the world pass already wrote: BSP global
+// fog (brushNum -1), with the curves of post.slang legacy_global_fog_amount, or
+// r_fogStrength's added fog. Blended over the scene as mix(scene, color, alpha).
+// Sky vertices sit on the far plane (depth 0): no fog.
 
 struct Params {
     float4 inverse_w_row; // last row of inverse(view_proj)
     float4 color_depth;   // rgb in the target's blend domain, w depthForOpaque
-    float4 curve;         // x strength scale, y 1 = GL_EXP2 (r_drawfog 2), zw 2 / target size
+    float4 curve;         // x strength scale, y 0 table, 1 GL_EXP2 (r_drawfog 2), 2 added; zw 2 / size
 };
 
 [[vk::binding(0, 0)]] ConstantBuffer<Params> params;
@@ -35,7 +36,9 @@ float4 fog(float2 position, float depth) {
     float forward = 1.0 / max(dot(params.inverse_w_row, float4(ndc, depth, 1.0)), 1e-9);
     float normalized = forward / params.color_depth.w * params.curve.x;
     float alpha;
-    if (params.curve.y > 0.5) {
+    if (params.curve.y > 1.5) {
+        alpha = clamp(1.0 - exp(-normalized * 0.26), 0.0, 1.0);
+    } else if (params.curve.y > 0.5) {
         alpha = clamp(1.0 - exp(-5.5412635 * normalized * normalized), 0.0, 1.0);
     } else {
         float texel = normalized * 32.0;

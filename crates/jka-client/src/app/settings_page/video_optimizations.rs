@@ -186,17 +186,69 @@ impl App {
         if v.ocean {
             self.ocean_optimization_rows(rows);
         }
+        self.river_optimization_rows(rows);
         ("Optimizations".to_owned(), "Speed-ups and A/B switches. No quality preset changes these.".to_owned())
+    }
+
+    /// River and placed-fluid A/B switches.
+    fn river_optimization_rows(&self, rows: &mut Rows) {
+        rows.section("River solver");
+        rows.cvar_switch("Spread solver over frames",
+            "Even solver cost per frame. Each 1/60 s solver frame's substeps run as their time comes due; off runs whole solver frames at once (a GPU spike every 1/60 s, the original). Same simulation either way.",
+            "r_riverSolverSpread", crate::river_runtime::solver_spread());
+
+        rows.section("Pourovers (A/B)");
+        rows.cvar_choice("Surface smoothing",
+            "Render-height smoothing over drops. Unreal default ramps the surface across drops, so it can dip under a ledge. Edge-preserving ignores neighbours beyond the height cutoff and keeps drops sharp. None and Blur are for comparison.",
+            "r_riverSmoothing", &[("2", "Unreal default"), ("1", "Edge-preserving"), ("3", "Blur"), ("0", "None")],
+            &crate::river_runtime::smoothing_method().to_string());
+        let cutoff = crate::river_runtime::smoothing_cutoff_cm() / jka_water::river::CENTIMETRES_PER_MAP_UNIT;
+        rows.cvar_slider("Smoothing height cutoff",
+            "Neighbour height difference that is ignored. Map units (Unreal SmoothingHeightCutoff; 200 = 5 m). Edge-preserving ignores neighbours this much higher or lower; Unreal default weights them fully at this difference. Small values with Edge-preserving keep pourovers crisp.",
+            "r_riverSmoothingCutoff", cutoff, 0.0, 1000.0, 1.0);
+        rows.set_default(Some(Value::Number(200.0)));
+        rows.cvar_switch("Bed clamp (pourover fix)",
+            "Water falls in front of ledges. Not an Unreal feature: keeps drawn water on or above the bed it covers and lifts mesh vertices on drops steeper than 45° to the upper water.",
+            "r_riverBedClamp", crate::river_runtime::bed_clamp());
+
+        rows.section("Near water mesh (A/B)");
+        let adaptive = jka_river::river_blocks::adaptive();
+        rows.cvar_switch("Adaptive water mesh (B)",
+            "Mesh detail from turbulence, not distance. Each 16x16-cell block gets its mesh from how turbulent its water is (surface bends, steps, flow speed): turbulent water keeps your tile resolution, calmer water uses fewer triangles. Never adds triangles; banks stay at least 4-cell; blocks hold detail briefly to avoid flicker.",
+            "r_riverAdaptiveMesh", adaptive);
+        rows.cvar_slider("Turbulence sensitivity",
+            "How much water keeps full resolution. Higher keeps more of the river at full tile resolution; lower uses the coarse meshes more.",
+            "r_riverMeshTurbulence", jka_river::river_blocks::sensitivity(), 0.0, 8.0, 0.01);
+        rows.disable_last(!adaptive);
+
+        rows.section("River detail (A/B)");
+        let lod = crate::river_runtime::material_lod();
+        rows.cvar_choice("Fragment detail (A/B)",
+            "Screen-space texture-footprint LOD. Fragment work only; no solver or mesh changes.",
+            "r_riverMaterialLOD", &[("0", "Original"), ("1", "Adaptive waves"), ("2", "Adaptive waves + foam")], &lod.to_string());
+        rows.cvar_slider("Cheap-path cutoff (mips)",
+            "Where the cheap path starts. Lower starts it on nearer water: 0 = all river pixels, 2 = default, 4 = original patch (far/grazing only). Watch for seams as you lower it.",
+            "r_riverMaterialLODCutoff", crate::river_runtime::material_lod_cutoff(), 0.0, 8.0, 0.25);
+        rows.disable_last(lod == 0);
     }
 
     fn ocean_optimization_rows(&self, rows: &mut Rows) {
         let o = &self.video.ocean_settings;
         let d = crate::ocean::OceanSettings::default();
         rows.section("Ocean");
+        rows.note("Restore defaults and Disable all above leave the ocean and river switches below as they are.", Tone::Faint);
         rows.switch(act(|app, value| if let Value::Bool(on) = value { app.edit_shared_ocean(|o| o.surface_pixels = on) }),
             "Render ocean surface pixels (A/B)",
             "Turns off all ocean surface draws. The simulation keeps running. For benchmarking.",
             "r_oceanSurfacePixels", o.surface_pixels);
         rows.set_default(Some(Value::Bool(d.surface_pixels)));
+        if o.backend != 4 { return; }
+        self.ab_row(rows, 16, "Faster caustics", "In waves over 0.6 m, draw the wide parts of the caustics at half size. Off draws them as upstream does.");
+        // The ShoreBreak bits have no surf to act on over a flat sea.
+        if o.waves.height > 0.0 {
+            self.ab_row(rows, 8192, "ShoreBreak lip LOD", "Fewer lip and curl triangles with distance. Off keeps full density everywhere.");
+            self.ab_row(rows, 16384, "ShoreBreak crest light LOD", "Fewer steps for the sunlight through breaking crests far away. Off keeps 8 everywhere.");
+            self.ab_row(rows, 32768, "ShoreBreak exit pass: shore only", "Draw the breaking-wave back faces only over the shore field. Off draws all water within 50 m.");
+        }
     }
 }

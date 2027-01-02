@@ -367,7 +367,7 @@ impl Renderer {
         self.rolling_fog.active = false;
         if !self.blue_water_environment.rolling_fog || !self.ocean_enabled { self.rolling_fog.clear(); return false; }
         let fog = &self.weather.fog;
-        if !wanted || fog.legacy_effective() || fog.has_global_fog() || fog.local_fog_count() != 0 { return false; }
+        if !wanted || fog.legacy_effective() || fog.legacy_added_fog().is_some() || fog.has_global_fog() || fog.local_fog_count() != 0 { return false; }
         self.ensure_weather_occlusion();
         let (Some(world), Some(source), Some(field)) =
             (self.world.as_ref(), self.upstream_shore_source.as_ref(), self.weather.rain.shared_field()) else { return false };

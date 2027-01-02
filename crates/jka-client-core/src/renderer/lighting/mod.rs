@@ -27,6 +27,7 @@ pub mod state;
 pub mod sun;
 pub mod upload;
 pub mod water_caustics;
+pub mod water_sun;
 pub mod seabed;
 
 // Staged RC compute core; renderer integration follows separately.

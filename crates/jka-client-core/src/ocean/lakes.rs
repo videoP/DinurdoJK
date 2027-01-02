@@ -1,6 +1,6 @@
 //! Promoted JKA footprints shaded as Source water on a gently displaced CDLOD mesh
 //! (a single flat quad at zero amplitude), without an ocean simulation.
-use super::{OceanGpu, OceanPvsTileMask, OCEAN_MAX_SURFACES, OCEAN_UNITS_PER_METER};
+use super::{water_kind::WaterKind, OceanGpu, OceanPvsTileMask, OCEAN_MAX_SURFACES, OCEAN_UNITS_PER_METER};
 use blue_water_gpu::{
     cdlod::{self, Cdlod, CdlodConfig, NodeBuffer, PatchBuffers},
     lakes::{LakeBindings, LakePipeline, LakeUniforms, LakeVariant, LOD_LEVELS},
@@ -47,6 +47,10 @@ impl LakeSettings {
 const METRES_PER_INCH: f32 = 0.0254;
 /// HL2's ripples (6.65 inches), in metres.
 const DEFAULT_WAVE_HEIGHT: f32 = 0.17;
+/// The sea's waves over a lake's, in height; longer with it (`wave_stretch`).
+pub const SEA_SWELL: f32 = 2.0;
+/// How much of the sea's wind foam a lake makes: its foam breaks up sooner.
+const LAKE_FOAM: f32 = 0.5;
 /// The same heights in inches, as map shaders give theirs.
 const DEFAULT_AMPLITUDE: f32 = DEFAULT_WAVE_HEIGHT / METRES_PER_INCH;
 /// Share of the lake wave height left under the r_waterFrozen slush.
@@ -62,7 +66,7 @@ impl super::OceanSettings {
 
 /// `lake_amplitude` of one pool, with its source hints.
 fn pool_amplitude(settings: &super::OceanSettings, source: &super::appearance::PromotedOcean) -> f32 {
-    let amplitude = settings.lake_amplitude();
+    let amplitude = settings.lake_amplitude() * if source.kind == WaterKind::Salt { SEA_SWELL } else { 1.0 };
     if !settings.tidewater.source_hints {
         return amplitude;
     }
@@ -190,6 +194,12 @@ pub(super) struct LakeRenderer {
     /// Fluid Ninja inputs for the lake wake, loaded on first use.
     ninja_assets: Option<NinjaLakeAssets>,
     ninja_assets_failed: bool,
+}
+
+impl LakeRenderer {
+    pub(super) fn set_sun_shadow(&mut self, queue: &wgpu::Queue, shadow: Option<&blue_water_gpu::lakes::SunShadow>) {
+        if self.pipeline.set_sun_shadow(queue, shadow) { self.bound = false; }
+    }
 }
 
 /// The Fluid Ninja lake inputs: Coast simulation images and flow map.
@@ -390,7 +400,7 @@ impl OceanGpu {
         &mut self,
         sources: &std::sync::Arc<Vec<super::interaction::ActorSample>>,
     ) {
-        if self.settings.backend == 3 {
+        if self.settings.backend == 3 || self.settings.lake_pools != 0 {
             self.lake_actors = std::sync::Arc::clone(sources);
         }
     }
@@ -778,7 +788,8 @@ impl OceanGpu {
                 && camera_water_surface <= crate::renderer::NO_WATER_SURFACE
                 && (extension.is_some() || beyond < blue_water_gpu::lakes::SPRAY_REACH_M * OCEAN_UNITS_PER_METER);
             uniforms.gale = [heading_cos, heading_sin, wind_mps, spray_amount];
-            uniforms.gale_foam = [foam_cover, foam_drift[0], foam_drift[1], self.water_glow];
+            let fresh = promoted.descriptor.kind == WaterKind::Fresh;
+            uniforms.gale_foam = [foam_cover * if fresh { LAKE_FOAM } else { 1.0 }, foam_drift[0], foam_drift[1], self.water_glow];
             if let Some(layer) = layers[index] {
                 uniforms.ripples = [
                     ripple_origin[0],
@@ -865,6 +876,9 @@ mod tests {
         assert!((settings.lake_amplitude() - DEFAULT_AMPLITUDE).abs() < 1e-4);
         let mut wavy = super::super::appearance::tests::pool(0, 0.8);
         wavy.source_deformation = Some(12.0);
+        let sea = pool_amplitude(&settings, &wavy);
+        wavy.kind = WaterKind::Fresh;
+        assert!(sea > pool_amplitude(&settings, &wavy));
         assert!(pool_amplitude(&settings, &wavy) > settings.lake_amplitude());
         settings.tidewater.source_hints = false;
         assert_eq!(pool_amplitude(&settings, &wavy), settings.lake_amplitude());
@@ -941,6 +955,9 @@ impl OceanGpu {
 }
 
 impl LakeRenderer {
+    /// A pool was in view when the lakes were last prepared.
+    pub(super) fn in_view(&self) -> bool { self.slots.iter().flatten().any(|slot| slot.ready) }
+
     pub fn triangles(&self, index: usize) -> Option<u64> {
         self.slots
             .get(index)?

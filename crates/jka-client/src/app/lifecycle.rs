@@ -766,7 +766,7 @@ impl ApplicationHandler<UserEvent> for App {
                 self.water_surface_status = status;
                 if status == crate::runtime::WaterSurfaceStatus::Failed {
                     self.push_console_line(
-                        "^1Water renderer unavailable:^7 its shaders could not be built. Stock water stays; see latest.log.".to_owned());
+                        "^1Water quality unavailable:^7 its shaders could not be built. Stock water stays; see latest.log.".to_owned());
                 }
                 self.egui_repaint_requested = true;
                 self.publish_ui();
@@ -1391,6 +1391,9 @@ impl ApplicationHandler<UserEvent> for App {
                     self.apply_relighting_celestial_time(self.video.relight_time);
                 }
                 self.map_authored_oceans = map.authored_oceans.clone();
+                self.map_water_bodies = Arc::clone(&map.water_bodies);
+                let lake_wakes = self.lake_wakes_wanted();
+                if let Some(session) = self.game_session.as_mut() { session.lake_wakes_enabled = lake_wakes; }
                 // jaPRO sailing prediction: this map's markers, then (in
                 // refresh_authored_oceans) the server's CS_SAILING_OCEANS state.
                 jka_movement::sailing_load(&map.sailing_spawns);

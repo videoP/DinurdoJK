@@ -1,7 +1,7 @@
 //! Diagnostics profiling.
 use crate::renderer::{mpsc, Receiver, TryRecvError};
 
-pub(in crate::renderer) const GPU_PASS_COUNT: usize = 78;
+pub(in crate::renderer) const GPU_PASS_COUNT: usize = 79;
 
 pub(in crate::renderer) const GPU_QUERY_COUNT: u32 = (GPU_PASS_COUNT * 2) as u32;
 
@@ -152,6 +152,8 @@ pub(in crate::renderer) enum GpuPass {
     AoRealtime = 76,
     // The model AO fields of r_ambientOcclusion 2..5, between World and Post. The reef's own are in World.
     AoFields = 77,
+    // Fluid Ninja's ground fluid and what is made from it. Submitted before the frame's own commands, so not in Frame.
+    GroundFluid = 78,
 }
 
 impl GpuPass {
@@ -240,6 +242,7 @@ impl GpuPass {
         Self::Aurora,
         Self::AoRealtime,
         Self::AoFields,
+        Self::GroundFluid,
     ];
 
     pub(in crate::renderer) fn label(self) -> &'static str {
@@ -271,6 +274,7 @@ impl GpuPass {
             Self::Aurora => "aurora",
             Self::AoRealtime => "ao_realtime",
             Self::AoFields => "ao_fields",
+            Self::GroundFluid => "ground_fluid",
             Self::RainDraw => "rain_draw",
             Self::RainLens => "rain_lens",
             Self::WeatherFog => "weather_fog",
@@ -659,6 +663,14 @@ impl GpuProfiler {
         };
         encoder.write_timestamp(&slot.query_set, dense_index);
         slot.active[pass_index] = slot.written[pass_index * 2] && slot.written[pass_index * 2 + 1];
+    }
+
+    /// For work that submits itself before the frame's encoder. Nothing when the profiler is off.
+    pub(in crate::renderer) fn write_submitted_timestamp(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, pass: GpuPass, end: bool) {
+        if !self.enabled() || self.current.is_none() { return; }
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("GPU profiler mark") });
+        self.write_encoder_timestamp(&mut encoder, pass, end);
+        queue.submit([encoder.finish()]);
     }
 
     pub(in crate::renderer) fn write_render_pass_timestamp(

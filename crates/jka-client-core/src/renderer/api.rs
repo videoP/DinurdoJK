@@ -317,7 +317,7 @@ impl PostEffects {
         if self.ninja_sand() {
             self.snow_drift = 2;
             self.snow_fog = sand.fog;
-            self.snow_ground = sand.ground;
+            self.snow_ground = u8::from(sand.ground);
             self.snow_weather_light = sand.weather_light;
             self.snow_sky_contribution = sand.sky_contribution;
             self.snow_ground_color = sand.color;
@@ -480,7 +480,9 @@ pub struct PostEffects {
     /// `r_snowFog`, see `VideoSettings::snow_fog`.
     pub snow_fog: f32,
     /// `r_snowGround`: exposed ground becomes the Fluid Ninja snow composite while snowing.
-    pub snow_ground: bool,
+    pub snow_ground: u8,
+    /// `r_deepSnowMaterial`, see `VideoSettings::deep_snow_material`.
+    pub deep_snow_material: u8,
     /// `r_snowWeatherLight` 0..1, see `VideoSettings::snow_weather_light`.
     pub snow_weather_light: u8,
     /// `r_snowSkyContribution`, see `VideoSettings::snow_sky_contribution`.
@@ -846,8 +848,9 @@ pub enum RenderCommand {
     SetLavaPromotion(bool),
     SetPom(bool),
     SetMergeTest(bool),
-    /// Live Tesseract hmmdistance / hmmfadedistance for baked HMM relief.
-    SetHmmFade { distance: f32, fade: f32 },
+    SetParallaxScale(f32),
+    /// Live Tesseract hmmdistance, hmmfadedistance and hmmglobalscale (`VideoSettings::hmm_relief`).
+    SetHmmRelief([f32; 3]),
     SetGpuTimings(bool),
     SetFxZeroAlphaDiscard(bool),
     /// A/B diagnostic for BSP `alphaGen vertex`, no WGSL runtime branch.

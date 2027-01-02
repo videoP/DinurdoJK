@@ -8,7 +8,7 @@ use crate::ninja_fire_debug::{
     CM_PER_MAP_UNIT, Emitter, EmitterSource, FireScene, PlayerEffect, PlayerLayer, PlayerPose,
     PROMOTED_SMOKE_PRESET,
 };
-use crate::renderer::{Camera, CloudForegroundBlade, Renderer, textures::GpuImage, MAX_CLOUD_FOREGROUND_BLADES};
+use crate::renderer::{pipeline_hash, Camera, CloudForegroundBlade, PipelineJobKey, Renderer, textures::GpuImage, MAX_CLOUD_FOREGROUND_BLADES};
 
 pub mod brush_collision;
 pub mod demo_bloom;
@@ -221,6 +221,10 @@ pub(in crate::renderer) struct NinjaFireState {
     lava_resident: bool,
     /// r_ninjaFireReactions is on: the presets of the player effects keep their GPU.
     reactions_resident: bool,
+    /// cg_forceRageStyle 1: the Bloodlust flames are built on a worker and stay resident.
+    rage_resident: bool,
+    /// The flame layer matched the last frame's target.
+    layer_ready: bool,
     /// A photo capture's renderer: it draws a copied scene and answers nothing.
     capture: bool,
 }
@@ -230,6 +234,18 @@ const REACTION_PRESETS: [FlamePreset; 6] = [
     FlamePreset::BurningMan, FlamePreset::SmokingMan, FlamePreset::BlueMan, FlamePreset::SmokingFist,
     FlamePreset::BurningMan3, FlamePreset::BurningMan3Smoke,
 ];
+
+/// The one preset of `PlayerEffect::Bloodlust`.
+const RAGE_PRESET: FlamePreset = FlamePreset::BurningMan3;
+/// Fields built ahead: the most players CGame sets on fire at once.
+const RAGE_FIELDS: usize = 2;
+
+/// What the worker hands over for the Bloodlust flames.
+struct RageMedia {
+    gpu: FlameGpu,
+    /// None: it already existed, or brush collision is off.
+    capture: Option<Result<CapturePipeline, String>>,
+}
 
 /// Fuel and light of one effect on the presented player.
 #[derive(Clone, Copy)]
@@ -314,6 +330,16 @@ struct FlameGpu {
     volume: Option<volume::SmokeVolume>,
     /// Adds the hot air over the flames to the heat haze, built on first use.
     haze: Option<wgpu::RenderPipeline>,
+}
+
+/// What a flame build reads of the renderer, so that a worker can build one.
+struct FlameBuild {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    base: std::path::PathBuf,
+    game: Option<std::path::PathBuf>,
+    fog_layout: wgpu::BindGroupLayout,
+    scene_format: wgpu::TextureFormat,
 }
 
 /// A pop field's GPU resources without its per-pop CPU state.
@@ -530,7 +556,9 @@ impl NinjaFireState {
             fire
         }).collect();
         // Lava fire pops run without a CGame fire scene: keep their clock and local post.
-        if scene.is_none() && !self.lava_bursts_armed && !self.lava_resident && !self.grass_resident && !self.reactions_resident {
+        if scene.is_none() && !self.lava_bursts_armed && !self.lava_resident && !self.grass_resident && !self.reactions_resident
+            && !self.rage_resident
+        {
             self.previous_ms = None;
             self.time = 0.0;
             self.local_post = None;
@@ -539,6 +567,15 @@ impl NinjaFireState {
         }
         self.scene = scene;
         self.clock_ms = time_ms;
+        self.sync_slots();
+    }
+
+    /// Takes the Bloodlust flames out of the current scene; `players` follows its order.
+    fn drop_rage_layers(&mut self) {
+        let Some(scene) = self.scene.as_mut() else { return };
+        if !scene.players.iter().any(|layer| layer.effect == PlayerEffect::Bloodlust) { return; }
+        scene.players.retain(|layer| layer.effect != PlayerEffect::Bloodlust);
+        self.players.retain(|fire| fire.effect != PlayerEffect::Bloodlust);
         self.sync_slots();
     }
 
@@ -583,7 +620,8 @@ impl NinjaFireState {
             // Between lava pops the pop preset keeps its GPU (pipeline, images): only
             // the per-pop fields come and go.
             let keep_gpu = (keep_lava_gpu && preset == LAVA_BURST_PRESET)
-                || (self.reactions_resident && REACTION_PRESETS.contains(&preset));
+                || (self.reactions_resident && REACTION_PRESETS.contains(&preset))
+                || (self.rage_resident && preset == RAGE_PRESET);
             // A kept pop GPU is released once it is no longer kept, even though
             // its pops (the preset's sources) already ended earlier.
             let released = !keep_gpu && first_id.is_none() && slot.gpu.is_some();
@@ -953,7 +991,7 @@ impl Renderer {
         }
         let result = (|| {
             if self.ninja_fire.slots[index].gpu.as_ref().is_none_or(|gpu| gpu.target != LOCAL_POST_TARGET) {
-                self.ninja_fire.slots[index].gpu = Some(FlameGpu::new(self, LOCAL_POST_TARGET, preset)?);
+                self.ninja_fire.slots[index].gpu = Some(FlameGpu::new(&self.flame_build(), LOCAL_POST_TARGET, preset)?);
             }
             let gpu = self.ninja_fire.slots[index].gpu.as_mut().expect("flame GPU initialized");
             // Same condition as the encode's ember pool for this preset.
@@ -985,9 +1023,14 @@ impl Renderer {
 
     /// Where grass or the player can burn, the flame layer is there before the first fire.
     pub(in crate::renderer) fn prewarm_fire_layer(&mut self, format: wgpu::TextureFormat) {
+        let target = self.ninja_fire_main_target(format);
         if self.ninja_fire.grass_resident || self.ninja_fire.reactions_resident {
-            self.ensure_ninja_fire_local_post(self.ninja_fire_main_target(format));
+            self.ensure_ninja_fire_local_post(target);
+        } else if self.ninja_fire.rage_resident {
+            self.poll_rage_layer(target, 0);
         }
+        let size = self.targets.render_size;
+        self.ninja_fire.layer_ready = self.ninja_fire.local_post.as_ref().is_some_and(|local| local.matches(target, size));
     }
 
     pub(in crate::renderer) fn encode_ninja_fire(
@@ -1083,7 +1126,7 @@ impl Renderer {
             let needs_gpu = slot.gpu.as_ref().is_none_or(|gpu| gpu.target != target);
             let result = (|| {
                 if needs_gpu {
-                    self.ninja_fire.slots[index].gpu = Some(FlameGpu::new(self, target, preset)?);
+                    self.ninja_fire.slots[index].gpu = Some(FlameGpu::new(&self.flame_build(), target, preset)?);
                 }
                 let gpu = self.ninja_fire.slots[index]
                     .gpu
@@ -1484,7 +1527,7 @@ impl Renderer {
                 slot.gpu.is_none() && !slot.failed
             });
             if let Some(preset) = missing {
-                match FlameGpu::new(self, LOCAL_POST_TARGET, preset) {
+                match FlameGpu::new(&self.flame_build(), LOCAL_POST_TARGET, preset) {
                     Ok(gpu) => self.ninja_fire.slots[preset as usize].gpu = Some(gpu),
                     Err(error) => {
                         log::warn!("[NINJA FIRE] {preset:?} disabled ({error})");
@@ -1493,7 +1536,120 @@ impl Renderer {
                 }
             }
         }
+        self.prepare_rage_flames();
         self.poll_ninja_jets();
+    }
+
+    fn flame_build(&self) -> FlameBuild {
+        FlameBuild {
+            device: self.device.clone(), queue: self.queue.clone(),
+            base: self.base.clone(), game: self.detail_texture_game.clone(),
+            fog_layout: self.weather.fog.resources.layout.clone(), scene_format: self.scene_format(),
+        }
+    }
+
+    /// Builds the Bloodlust flames and their layer while the map loads and keeps them between
+    /// Rages. Returns `(ready, failed, total)`; polled until they add up.
+    pub(in crate::renderer) fn poll_rage_media(&mut self) -> (u32, u32, u32) {
+        if self.ninja_fire.capture || !crate::ninja_fire_debug::rage_flames() { return (0, 0, 0); }
+        self.ninja_fire.rage_resident = true;
+        self.poll_rage_flames();
+        // The frame replaces the layer if its own target differs (`prewarm_fire_layer`).
+        if self.ninja_fire.local_post.is_none() {
+            self.poll_rage_layer(self.ninja_fire_main_target(self.scene_format()), 1);
+        } else {
+            self.pipeline_jobs.cancel_slot("ninja-rage-layer", 1);
+        }
+        let slot = &self.ninja_fire.slots[RAGE_PRESET as usize];
+        let ready = u32::from(slot.gpu.is_some()) + u32::from(self.ninja_fire.local_post.is_some());
+        let failed = u32::from(slot.gpu.is_none() && slot.failed)
+            + u32::from(self.ninja_fire.local_post.is_none() && self.ninja_fire.local_post_failed);
+        (ready, failed, 2)
+    }
+
+    /// The setting went off or the map is gone.
+    pub(in crate::renderer) fn release_rage_flames(&mut self) {
+        if !std::mem::take(&mut self.ninja_fire.rage_resident) { return; }
+        self.pipeline_jobs.cancel_slot("ninja-rage-flames", 0);
+        for slot in 0..2 { self.pipeline_jobs.cancel_slot("ninja-rage-layer", slot); }
+        self.ninja_fire.sync_slots();
+    }
+
+    /// Every frame: covers turning the style on in game. A Rage before the flames are
+    /// ready shows its veins without them.
+    fn prepare_rage_flames(&mut self) {
+        if !crate::ninja_fire_debug::rage_flames() { self.release_rage_flames(); return; }
+        if self.world.is_some() && self.ninja_fire.clock_ms.is_some() { self.ninja_fire.rage_resident = true; }
+        if !self.ninja_fire.rage_resident { return; }
+        self.poll_rage_flames();
+        let slot = &self.ninja_fire.slots[RAGE_PRESET as usize];
+        let ready = slot.failed || slot.gpu.is_some() && (self.ninja_fire.layer_ready || self.ninja_fire.local_post_failed);
+        if !ready { self.ninja_fire.drop_rage_layers(); }
+    }
+
+    fn poll_rage_flames(&mut self) {
+        let slot = &self.ninja_fire.slots[RAGE_PRESET as usize];
+        if slot.gpu.is_none() && !slot.failed {
+            let key = PipelineJobKey::new("ninja-rage-flames", 0, pipeline_hash(&(&self.base, &self.detail_texture_game)));
+            if let Some(result) = self.pipeline_jobs.take_ready::<Result<RageMedia, String>>(key) {
+                match result {
+                    Ok(media) => {
+                        self.ninja_fire.slots[RAGE_PRESET as usize].gpu = Some(media.gpu);
+                        match media.capture {
+                            Some(Ok(capture)) => { self.ninja_fire.capture_pipeline.get_or_insert(capture); }
+                            Some(Err(error)) => {
+                                log::warn!("[NINJA FIRE] Brush collision unavailable ({error})");
+                                self.ninja_fire.capture_failed = true;
+                            }
+                            None => {}
+                        }
+                    }
+                    Err(error) => {
+                        log::warn!("[NINJA FIRE] {RAGE_PRESET:?} disabled ({error})");
+                        self.ninja_fire.slots[RAGE_PRESET as usize].failed = true;
+                    }
+                }
+            } else if self.pipeline_jobs.is_failed(key) {
+                self.ninja_fire.slots[RAGE_PRESET as usize].failed = true;
+            } else if !self.pipeline_jobs.is_compiling(key) {
+                let build = self.flame_build();
+                let capture = crate::ninja_fire_debug::collision()
+                    && self.ninja_fire.capture_pipeline.is_none() && !self.ninja_fire.capture_failed;
+                self.pipeline_jobs.request(key, "Force Rage flames", move || {
+                    let mut gpu = FlameGpu::new(&build, LOCAL_POST_TARGET, RAGE_PRESET)?;
+                    for _ in 0..RAGE_FIELDS {
+                        gpu.spare.push(SpareField::new(&build.device, RAGE_PRESET, &gpu.simulation, &gpu.field_kernels)?);
+                    }
+                    Ok::<_, String>(RageMedia { gpu, capture: capture.then(|| CapturePipeline::new(&build.device)) })
+                });
+            }
+        }
+    }
+
+    /// The flame layer for `target`, built on a job thread. The load stage and the frame
+    /// use their own job `slot`, so that neither cancels the other's target. For the same
+    /// target they share whichever job started first.
+    fn poll_rage_layer(&mut self, target: FlameTarget, slot: u32) {
+        let size = self.targets.render_size;
+        if self.ninja_fire.local_post_failed
+            || self.ninja_fire.local_post.as_ref().is_some_and(|local| local.matches(target, size)) { return; }
+        let config = pipeline_hash(&(target, size));
+        let keys = [0, 1].map(|slot| PipelineJobKey::new("ninja-rage-layer", slot, config));
+        let jobs = &mut self.pipeline_jobs;
+        if let Some(result) = keys.into_iter().find_map(|key| jobs.take_ready::<Result<local_post::LocalPost, String>>(key)) {
+            match result {
+                Ok(local) => self.ninja_fire.local_post = Some(local),
+                Err(error) => {
+                    log::warn!("[NINJA FIRE] Local post disabled ({error})");
+                    self.ninja_fire.local_post_failed = true;
+                }
+            }
+        } else if keys.into_iter().any(|key| jobs.is_failed(key)) {
+            self.ninja_fire.local_post_failed = true;
+        } else if !keys.into_iter().any(|key| jobs.is_compiling(key)) {
+            let device = self.device.clone();
+            jobs.request(keys[slot as usize], "Force Rage flame layer", move || local_post::LocalPost::new(&device, target, size));
+        }
     }
 
     /// Builds what the scene's flame jets need, on job threads.
@@ -1587,13 +1743,13 @@ impl NinjaFireState {
 }
 
 impl FlameGpu {
-    fn new(renderer: &Renderer, target: FlameTarget, preset: FlamePreset) -> Result<Self, String> {
-        let device = &renderer.device;
+    fn new(build: &FlameBuild, target: FlameTarget, preset: FlamePreset) -> Result<Self, String> {
+        let device = &build.device;
         let desc =
             jka_ninja::flame_desc(preset).ok_or("Fluid Ninja is not included in this build")?;
         let mut search = super::AssetSearchPath::open_game(
-            &renderer.base,
-            renderer.detail_texture_game.as_deref(),
+            &build.base,
+            build.game.as_deref(),
         )
         .map_err(|error| error.to_string())?;
         let mut decode = |spec| super::textures::decode_ninja_fluid_image(&mut search, spec);
@@ -1609,14 +1765,14 @@ impl FlameGpu {
             Some(volume) => {
                 let material = jka_ninja::flame_volume_wgsl(preset).ok_or("Ninja flame volume material missing")?;
                 let noise = images.volume_noise.ok_or("Ninja flame volume noise missing")?;
-                let noise = super::ninja_hvol::image_view(&mut search, device, &renderer.queue, noise)?;
+                let noise = super::ninja_hvol::image_view(&mut search, device, &build.queue, noise)?;
                 let blue_noise = super::ninja_hvol::image_view(
-                    &mut search, device, &renderer.queue, jka_ninja::volume_blue_noise(),
+                    &mut search, device, &build.queue, jka_ninja::volume_blue_noise(),
                 )?;
                 let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
                 let memory = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
                 let smoke = volume::SmokeVolume::new(
-                    device, &renderer.weather.fog.resources.layout, renderer.scene_format(),
+                    device, &build.fog_layout, build.scene_format,
                     &material, noise, blue_noise, &desc, volume,
                 );
                 resolve_scopes(memory, validation)?;
@@ -1639,7 +1795,7 @@ impl FlameGpu {
         };
         let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let memory = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-        let upload = |image| super::textures::upload_texture(device, &renderer.queue, image);
+        let upload = |image| super::textures::upload_texture(device, &build.queue, image);
         let simulation = decoded.each_ref().map(|image| image.as_ref().map(upload));
         // Material branches without FlowMapTexture leave binding 2 dormant.
         let detail = detail_data

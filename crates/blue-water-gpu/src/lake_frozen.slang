@@ -26,7 +26,7 @@ float4 jka_lake_frozen(VertexOut input, float3 n, bool below) {
     let in_room = lake.room.z > 0.0;
     float3 sun;
     float3 sky;
-    jka_lake_light(xz, sun, sky);
+    jka_lake_light(input.world, sun, sky);
     twIceHost.time = lake.wind.z;
     twIceHost.drift = lake.ice.zw;
     twIceHost.sunColor = sun;

@@ -1871,6 +1871,7 @@ dependencies = [
  "sha2",
  "symphonia",
  "symphonia-adapter-libopus",
+ "windows",
  "windows-sys 0.61.2",
 ]
 

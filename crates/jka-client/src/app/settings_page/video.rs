@@ -17,14 +17,16 @@ const NATIVE_SECTIONS: &[VideoSection] = &[
     VideoSection::Effects, VideoSection::PostProcessing, VideoSection::Color, VideoSection::DebugTools,
     VideoSection::Physics, VideoSection::Sun, VideoSection::EnvironmentLooks,
     VideoSection::EnvironmentQuality, VideoSection::Weather, VideoSection::Surface,
-    VideoSection::Water, VideoSection::River,
+    VideoSection::Water, VideoSection::Underwater, VideoSection::SeaLife, VideoSection::LavaSlime,
+    VideoSection::FluidEditor,
     VideoSection::Glass, VideoSection::Optimizations,
 ];
 
 /// The rail: captioned groups, in the egui rail's order.
-const GROUPS: [(&str, &[(VideoSection, &str)]); 4] = [
+const GROUPS: [(&str, &[(VideoSection, &str)]); 5] = [
     ("Rendering", &VideoSection::RENDERING),
     ("Environment", &VideoSection::ENVIRONMENT),
+    ("Water", &VideoSection::WATER),
     ("Optimizations", &VideoSection::OPTIMIZATIONS),
     ("Debug", &VideoSection::DEBUG),
 ];
@@ -170,7 +172,10 @@ impl App {
             VideoSection::Weather => self.weather_rows(rows),
             VideoSection::Surface => self.surface_rows(rows),
             VideoSection::Water => self.ocean_rows(rows),
-            VideoSection::River => self.river_rows(rows),
+            VideoSection::Underwater => self.underwater_rows(rows),
+            VideoSection::SeaLife => self.sea_life_rows(rows),
+            VideoSection::LavaSlime => self.lava_slime_rows(rows),
+            VideoSection::FluidEditor => self.river_rows(rows),
             VideoSection::Glass => self.glass_rows(rows),
             VideoSection::Optimizations => self.optimization_rows(rows),
         }

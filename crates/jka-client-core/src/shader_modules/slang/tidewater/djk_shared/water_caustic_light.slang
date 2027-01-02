@@ -41,24 +41,39 @@ float3 waterLocalLight(WaterCaustics water, Texture2D<float4> field, float2 sour
     let size = int2(water.shape.xy);
     let cell = (source - water.field.xy) / water.field.z;
     if (any(cell < float2(0.0)) || any(cell >= water.shape.xy)) { return float3(0.0); }
-    // The same water, and no roof between it and the receiver.
-    let here = field.Load(int3(int2(cell), 0));
-    if (abs(here.y - level) > 4.0 || height > here.w) { return float3(0.0); }
     let corner = floor(cell - 0.5);
     let part = cell - 0.5 - corner;
     var sum = float3(0.0);
     for (int i = 0; i < 4; i += 1) {
         let step = int2(i & 1, i >> 1);
         let at = clamp(int2(corner) + step, int2(0), size - 1);
+        // The same water, and no roof between it and the receiver. Per texel, or the light stops at texel edges.
+        let here = field.Load(int3(at, 0));
+        let under_roof = saturate((here.w - height) / water.field.z);
+        if (abs(here.y - level) > 4.0 || under_roof <= 0.0) { continue; }
         let light = field.Load(int3(at.x, at.y + size.y, 0));
         if (light.w == 0.0 || (light.w < 0.0 && water.local.y < 0.5)) { continue; }
         let packed = abs(light.w) - 1.0;
         let high = floor(packed / 2048.0);
         let lean = float2(high, packed - high * 2048.0) / 2047.0 * 2.0 - 1.0;
         let weight = (step.x == 1 ? part.x : 1.0 - part.x) * (step.y == 1 ? part.y : 1.0 - part.y);
-        sum += light.rgb * (weight * max(1.0 + dot(lean, axis), 0.0));
+        sum += light.rgb * (weight * under_roof * max(1.0 + dot(lean, axis), 0.0));
     }
     return sum;
+}
+
+// Share of open water at `level` around `cell` (x of the field is empty under a roof), bilinear like the local light.
+float waterOpenShare(WaterCaustics water, Texture2D<float4> field, float2 cell, float level) {
+    let corner = floor(cell - 0.5);
+    let part = cell - 0.5 - corner;
+    var share = 0.0;
+    for (int i = 0; i < 4; i += 1) {
+        let step = int2(i & 1, i >> 1);
+        let at = clamp(int2(corner) + step, int2(0), int2(water.shape.xy) - 1);
+        if (abs(field.Load(int3(at, 0)).x - level) > 4.0) { continue; }
+        share += (step.x == 1 ? part.x : 1.0 - part.x) * (step.y == 1 ? part.y : 1.0 - part.y);
+    }
+    return share;
 }
 
 // Water without a sun mirrors light from all around: a wall takes it at 45 degrees from the water in front of
@@ -120,8 +135,8 @@ float3 waterCausticReflected(WaterCaustics water, Texture2D<float4> field, Textu
     let source = world_position.xz + slant * above;
     let source_cell = (source - water.field.xy) / water.field.z;
     if (any(source_cell < float2(0.0)) || any(source_cell >= size)) { return local; }
-    // Open water at that level there (x is empty under a roof).
-    if (abs(field.Load(int3(int2(source_cell), 0)).x - level) > 4.0) { return local; }
+    let open = waterOpenShare(water, field, source_cell, level);
+    if (open <= 0.0) { return local; }
 
     // Tidewater metres. A mirror turns a surface slope s by 2s where Tidewater's
     // refraction turns it by about s/4, so a reflected path of t metres focuses
@@ -135,7 +150,7 @@ float3 waterCausticReflected(WaterCaustics water, Texture2D<float4> field, Textu
         (dpdx.xz + slant * dpdx.y) * metres, (dpdy.xz + slant * dpdy.y) * metres) * WATER_CAUSTIC_FLAT;
     // No caustics right at the surface (Tidewater's smoothstep over depth).
     c = lerp(1.0, c, smoothstep(0.03, 0.5, depth));
-    return local + water.radiance.rgb * (c * facing * fade);
+    return local + water.radiance.rgb * (c * facing * fade * open);
 }
 
 // Factor on the direct light of a surface in the water: Tidewater's hookDirectModulation without its absorption,

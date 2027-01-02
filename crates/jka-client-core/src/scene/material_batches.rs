@@ -375,24 +375,14 @@ pub(in crate::scene) fn resolved_bsp_surface_fog(
     (authored, false)
 }
 
-/// See `DrawBatch::dlight_in_lightmap_stage`. Materials with any PBR companion
+/// See `DrawBatch::dlight_in_lightmap_stage`. Materials with any shading companion
 /// keep the base-stage light so their microfacet response is unchanged.
 pub(in crate::scene) fn material_dlight_in_lightmap_stage(material: &SurfaceMaterial) -> bool {
     material
         .stages
         .iter()
         .any(|stage| matches!(stage.texture, StageTexture::Lightmap))
-        && !material.stages.iter().any(|stage| {
-            let e = &stage.enhancements;
-            e.normal_texture.is_some()
-                || e.roughness_texture.is_some()
-                || e.height_texture.is_some()
-                || e.metallic_texture.is_some()
-                || e.specular_texture.is_some()
-                || e.emissive_texture.is_some()
-                || e.roughness_override.is_some()
-                || e.specular_reflectance.is_some()
-        })
+        && !material.stages.iter().any(has_shading_enhancements)
 }
 
 pub(in crate::scene) fn stage_batch(
@@ -627,7 +617,7 @@ pub(in crate::scene) fn prepared_stages(
     for stage in stages.iter_mut().filter(|stage| {
         stage.rgb_gen == RgbGen::LightingDiffuse
             && stage.blend.is_none()
-            && has_stage_enhancements(stage)
+            && has_shading_enhancements(stage)
     }) {
         stage.rgb_gen = RgbGen::ExactVertex;
     }
@@ -646,12 +636,26 @@ pub(in crate::scene) fn has_stage_enhancements(stage: &MaterialStage) -> bool {
         || e.specular_reflectance.is_some()
 }
 
+/// Companions that change how the stage is lit. A height map loaded only for
+/// parallax relief is not one: such a stage keeps its classic JKA lighting.
+pub(in crate::scene) fn has_shading_enhancements(stage: &MaterialStage) -> bool {
+    let e = &stage.enhancements;
+    e.normal_texture.is_some()
+        || e.roughness_texture.is_some()
+        || (e.height_texture.is_some() && !e.relief_only)
+        || e.metallic_texture.is_some()
+        || e.specular_texture.is_some()
+        || e.emissive_texture.is_some()
+        || e.roughness_override.is_some()
+        || e.specular_reflectance.is_some()
+}
+
 pub(in crate::scene) fn enhanced_identity_base_stage(stage: &MaterialStage) -> bool {
     matches!(stage.texture, StageTexture::Image(_))
         && stage.blend.is_none()
         && matches!(stage.tc_gen, TcGen::Base)
         && matches!(stage.rgb_gen, RgbGen::Identity)
-        && has_stage_enhancements(stage)
+        && has_shading_enhancements(stage)
 }
 
 pub(in crate::scene) fn debug_texture_label(index: Option<usize>, textures: &Textures) -> String {
@@ -1177,7 +1181,7 @@ pub(in crate::scene) fn can_fold_jka_diffuse_lightmap_pair(
 /// lighting input. Preserve the original cutoff (including LT128), depth and UVs.
 fn can_fold_pbr_cutout_lightmap_pair(base: &MaterialStage, lightmap: &MaterialStage) -> bool {
     matches!(base.texture, StageTexture::Image(_))
-        && has_stage_enhancements(base)
+        && has_shading_enhancements(base)
         && stage_class(base) == DrawClass::Mask
         && base.depth_write
         && !base.depth_equal && !base.depth_test_disabled
@@ -2301,7 +2305,7 @@ mod cloud_composite_order_tests {
         let mut assets = AssetSearchPath::open(&root).unwrap();
         let material = materials::describe(
             "test", SURF_SKY, Some(definition), None, &mut assets,
-            &mut materials::Textures::new(), false, false,
+            &mut materials::Textures::new(), 0, false,
         );
         let mut batches = Vec::new();
         append_material_batches(

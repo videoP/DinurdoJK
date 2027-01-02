@@ -2,6 +2,7 @@
 //! geometry, fed by one native source box (simulation-first: no spline,
 //! spline matching off, dry WaterInfo). Built for the developer "place water"
 //! command; drawing is the renderer's job and reads `surface()`.
+use jka_render_core::frame_scheduler::{FrameScheduler, System, Work};
 use crate::river_capture::{BspCapture, DepthCaptures};
 #[path = "river_solve.rs"]
 mod river_solve;
@@ -301,6 +302,8 @@ pub struct MapBody {
     pub maxs: [f32; 3],
     /// Map units per second.
     pub velocity: [f32; 3],
+    /// A strength below 1 thins this body out (players). Otherwise it stays solid and only slows down (shots).
+    pub soft: bool,
 }
 
 struct DebugStats {
@@ -572,7 +575,8 @@ pub fn sim_rate_substeps(native: u32) -> u32 {
 // r_riverPromotionFlow (live): strength of promoted rivers' sources and drains.
 // 1 lifts the source by 5% of its depth and lowers the drains by 10%.
 pub const PROMOTION_FLOW_MAX: f32 = 10.0;
-static PROMOTION_FLOW: AtomicU32 = AtomicU32::new(0x4080_0000); // 4.0
+pub const PROMOTION_FLOW_DEFAULT: f32 = 4.0;
+static PROMOTION_FLOW: AtomicU32 = AtomicU32::new(PROMOTION_FLOW_DEFAULT.to_bits());
 // r_riverSourceHints (live): promoted rivers take the hue of the map shader they replace.
 static SOURCE_HINTS: AtomicBool = AtomicBool::new(true);
 pub fn source_hints() -> bool { SOURCE_HINTS.load(Ordering::Relaxed) }
@@ -657,6 +661,8 @@ pub struct LiveRiver {
     promotion_replaces: bool,
     /// Seconds into the build-up of a promoted river that started at rest; `None` = full flow.
     promotion_start: Option<f32>,
+    /// A promoted river that runs downhill.
+    falling: bool,
     pub promotion_active: bool,
     /// r_riverDebug: (menu deformation toggle, presented actors) last frame.
     pub body_source: (bool, usize),
@@ -716,6 +722,7 @@ pub struct LiveRiver {
     debug: DebugStats,
     /// Accelerator releases to 1x after steady hydraulic flow.
     settled: bool,
+    failure_reported: bool,
     /// Steady-flow detection: first solved, then at rest.
     probe: Probe,
     /// The flow settled: the solver is stopped until something disturbs the
@@ -725,6 +732,8 @@ pub struct LiveRiver {
     pace: f32,
     /// Bodies that touch the water.
     wading: Vec<crate::river_tiles::CollisionBody>,
+    /// Brush models that may move in a promoted river (r_riverMovers).
+    movers: crate::river_movers::Tracks,
     /// Source strength of a promoted river in the last frame.
     flow: f32,
     /// Debug-only readback of GPU water and reconstructed bed near source.
@@ -748,13 +757,17 @@ impl LiveRiver {
 
     /// A promoted river that could draw but whose water is out of sight.
     pub fn promotion_resting(&self) -> bool {
-        self.promotion_replaces && !self.promotion_active && self.promoted_ready()
+        self.promotion_replaces && !self.promotion_active && (self.promoted_ready() || self.promotion_failed())
     }
 
-    /// Steps until a promoted river replaces the map's own water; `None` once its flow is steady.
+    /// Its flow never got steady: the map's own water stays, and the solver stops.
+    fn promotion_failed(&self) -> bool { !self.settled && self.probe.hopeless() }
+
+    /// Steps until a promoted river replaces the map's own water, done and in total; `None` for other rivers.
     pub fn promotion_progress(&self) -> Option<(u32, u32)> {
-        if !self.promotion_replaces || self.settled { return None; }
-        Some(self.probe.progress())
+        if !self.promotion_replaces { return None; }
+        let (done, total) = self.probe.progress();
+        Some((if self.settled || self.promotion_failed() { total } else { done.min(total) }, total))
     }
 
     pub fn draw_enabled(&self) -> bool {
@@ -1318,6 +1331,7 @@ impl LiveRiver {
             id: 0,
             promotion_replaces: false,
             promotion_start: None,
+            falling: false,
             promotion_active: false,
             body_source: (false, 0),
             body_debug: (0, None),
@@ -1354,10 +1368,12 @@ impl LiveRiver {
             spray_group: None,
             debug: DebugStats::new(),
             settled: false,
+            failure_reported: false,
             probe,
             at_rest: false,
             pace: 1.0,
             wading: Vec::new(),
+            movers: Default::default(),
             flow: 0.0,
             wet_spot_probe: None,
         })
@@ -1525,7 +1541,7 @@ impl LiveRiver {
             },
         )?;
         simulation.enable_promoted_boundaries();
-        simulation.set_promoted_flow(if plan.level { 0.0 } else { promotion_flow() });
+        simulation.set_promoted_flow(if plan.level { 0.0 } else { promotion_flow() }, 1.0);
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("promoted river initial solve"),
         });
@@ -1579,6 +1595,7 @@ impl LiveRiver {
             id: plan.id,
             promotion_replaces: replace,
             promotion_start: plan.level.then_some(0.0),
+            falling: !plan.level,
             promotion_active: false,
             body_source: (false, 0),
             body_debug: (0, None),
@@ -1620,10 +1637,12 @@ impl LiveRiver {
             spray_group: None,
             debug: DebugStats::new(),
             settled: !replace,
+            failure_reported: false,
             probe,
             at_rest: false,
             pace: 1.0,
             wading: Vec::new(),
+            movers: crate::river_movers::Tracks::new(std::sync::Arc::clone(&plan.movers)),
             flow: 0.0,
             wet_spot_probe: None,
         })
@@ -1816,6 +1835,7 @@ impl LiveRiver {
             id: 0,
             promotion_replaces: false,
             promotion_start: None,
+            falling: false,
             promotion_active: false,
             body_source: (false, 0),
             body_debug: (0, None),
@@ -1852,10 +1872,12 @@ impl LiveRiver {
             spray_group: None,
             debug: DebugStats::new(),
             settled: false,
+            failure_reported: false,
             probe,
             at_rest: false,
             pace: 1.0,
             wading: Vec::new(),
+            movers: Default::default(),
             flow: 0.0,
             wet_spot_probe: None,
         })
@@ -1911,7 +1933,8 @@ impl LiveRiver {
     /// Moving player hulls for the PreSim collision stage (stage 5), map
     /// units: absolute box corners and velocity in units/s. Bodies outside
     /// the lattice are dropped; at most MAX_BODIES are used.
-    /// `velocity_scale` multiplies the body velocity (1 = native). A body that
+    /// `velocity_scale` is the deformation strength (1 = native, 0 = players
+    /// leave the water alone; river_tiles.rs, `body_push`). A body that
     /// moves in resting water starts the solver again.
     pub fn set_bodies(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, bodies: &[MapBody], velocity_scale: f32) {
         if !self.draw_enabled() { return; }
@@ -1927,11 +1950,13 @@ impl LiveRiver {
         let margin = 64.0 * cm;
         let converted: Vec<crate::river_tiles::CollisionBody> = bodies
             .iter()
+            .filter(|b| !b.soft || velocity_scale > 0.0)
             .filter(|b| b.mins.iter().chain(&b.maxs).chain(&b.velocity).all(|v| v.is_finite()))
             .map(|b| crate::river_tiles::CollisionBody {
                 centre: std::array::from_fn(|a| ((f64::from(b.mins[a]) + f64::from(b.maxs[a])) * 0.5 * cm - origin[a]) as f32),
                 extent: std::array::from_fn(|a| (b.maxs[a] - b.mins[a]).abs() * CENTIMETRES_PER_MAP_UNIT),
                 velocity: b.velocity.map(|v| v * CENTIMETRES_PER_MAP_UNIT),
+                soft: b.soft,
             })
             .filter(|b| (0..2).all(|a| f64::from(b.centre[a]) > -margin && f64::from(b.centre[a]) < size[a] + margin))
             .take(crate::river_tiles::MAX_BODIES)
@@ -1958,6 +1983,45 @@ impl LiveRiver {
             Solver::Dense(simulation) => simulation.set_bodies(device, queue, &converted, velocity_scale),
             Solver::Sparse(sparse) => sparse.simulation.set_bodies(device, queue, &converted, velocity_scale),
         }
+    }
+
+    /// Where the map's brush models are this frame: those that move in a promoted river stir it. `seconds` since the
+    /// last call; `None`: r_riverMovers is off. A river with a moving wheel in view does not come to rest.
+    pub fn set_movers(&mut self, device: &wgpu::Device, poses: Option<&[crate::river_movers::Pose]>, seconds: f32) {
+        if self.movers.is_empty() { return; }
+        let Solver::Dense(simulation) = &mut self.solver else { return };
+        let cm = f64::from(CENTIMETRES_PER_MAP_UNIT);
+        let half = self.grid.world_size.map(|v| 0.5 * f64::from(v));
+        let low = [self.origin_cm[0] - half[0], self.origin_cm[1] - half[1], self.origin_cm[2]].map(|v| (v / cm) as f32);
+        let high = [
+            low[0] + self.grid.world_size[0] / CENTIMETRES_PER_MAP_UNIT,
+            low[1] + self.grid.world_size[1] / CENTIMETRES_PER_MAP_UNIT,
+            self.source.water_level + 32.0,
+        ];
+        // Until the river is shown it only settles.
+        let poses = poses.filter(|_| self.settled && (!self.promotion_replaces || self.promotion_active));
+        let stirs = match poses {
+            Some(poses) => self.movers.update(poses, seconds, low, high),
+            None => { self.movers.clear(); Vec::new() }
+        };
+        simulation.set_movers(device, self.movers.movers(), &stirs, low);
+        if let Some(bridge) = &mut self.ninja_inputs {
+            bridge.stirred.clear();
+            bridge.stirred.extend(stirs.iter().map(|stir| {
+                [stir.center[0] - low[0], stir.center[1] - low[1], stir.radius].map(|v| v * CENTIMETRES_PER_MAP_UNIT)
+            }));
+        }
+        let dx = self.grid.cell_size[0];
+        let stirred = stirs.iter().any(|stir| {
+            let body = crate::river_tiles::CollisionBody {
+                centre: std::array::from_fn(|k| (stir.center[k] - low[k]) * CENTIMETRES_PER_MAP_UNIT),
+                extent: [stir.radius * 2.0 * CENTIMETRES_PER_MAP_UNIT; 3],
+                velocity: [0.0; 3],
+                soft: false,
+            };
+            self.probe.levels().touches(&body, dx)
+        });
+        if stirred { self.probe.touched(self.simulated_seconds, std::mem::take(&mut self.at_rest)); }
     }
 
     pub fn update_view(
@@ -2014,8 +2078,9 @@ impl LiveRiver {
         world_time: f64,
         water: Option<&crate::river_surface::RiverSurface>,
         solve_timestamp: &mut dyn FnMut(&mut wgpu::CommandEncoder, bool),
+        scheduler: &mut FrameScheduler,
     ) -> Result<(), String> {
-        self.encode_frame_with_ninja(device, encoder, engine_delta, world_time, water, solve_timestamp, None)
+        self.encode_frame_with_ninja(device, encoder, engine_delta, world_time, water, solve_timestamp, None, scheduler)
     }
 
     /// Maintain input validity, live render controls and diagnostic state even
@@ -2072,10 +2137,10 @@ impl LiveRiver {
                 probe.poll(device, self.origin_cm[2], self.source.water_level);
             }
         }
-        match self.probe.poll(device, self.solver.field(), if self.settled { 1.0 } else { self.source.rate }, diag) {
+        match self.probe.poll(device, self.solver.field(), if self.settled { 1.0 } else { self.source.rate }, self.id, diag) {
             Some(Event::Solved) => {
                 self.settled = true;
-                eprintln!("[RIVER SOLVE] STABLE: {}x solve speed -> 1x real-time flow", self.source.rate);
+                eprintln!("[RIVER SOLVE] STABLE: river={} after {:.0} s, {}x solve speed -> 1x real-time flow", self.id, self.simulated_seconds, self.source.rate);
                 self.disturb();
             }
             Some(Event::AtRest) => {
@@ -2084,6 +2149,9 @@ impl LiveRiver {
                 eprintln!("[RIVER SOLVE] AT REST: river={} solver stopped after {:.0} s until something disturbs the water", self.id, self.simulated_seconds);
             }
             None => {}
+        }
+        if self.promotion_replaces && self.promotion_failed() && !std::mem::replace(&mut self.failure_reported, true) {
+            eprintln!("[RIVER SOLVE] GIVEN UP: river={} after {:.0} s, the map's own water stays", self.id, self.simulated_seconds);
         }
         if diag == 0 { self.debug.active = false; }
         (ninja_requested, diag)
@@ -2100,6 +2168,7 @@ impl LiveRiver {
         water: Option<&crate::river_surface::RiverSurface>,
         solve_timestamp: &mut dyn FnMut(&mut wgpu::CommandEncoder, bool),
         ninja_source: Option<crate::river_ninja::FrameSource<'_>>,
+        scheduler: &mut FrameScheduler,
     ) -> Result<(), String> {
         let (ninja_requested, diag) = self.refresh_frame_inputs(device, encoder, ninja_source);
         if crate::river_promotion::is_promoted(self.id) {
@@ -2111,7 +2180,11 @@ impl LiveRiver {
                 flow *= t * t * (3.0 - 2.0 * t);
                 self.promotion_start = (t < 1.0).then_some(seconds);
             }
-            if let Solver::Dense(simulation) = &mut self.solver { simulation.set_promoted_flow(flow); }
+            // A falling river holds the map's water; a stronger flow (r_riverPromotionFlow) fills it a little more.
+            let inflow = if self.falling {
+                self.probe.regulate(f64::from(1.0 + (flow - PROMOTION_FLOW_DEFAULT) * 0.05).clamp(0.8, 1.2))
+            } else { 1.0 };
+            if let Solver::Dense(simulation) = &mut self.solver { simulation.set_promoted_flow(flow, inflow); }
             if std::mem::replace(&mut self.flow, flow) != flow { self.disturb(); }
         }
         let is_water = self.is_water();
@@ -2141,7 +2214,8 @@ impl LiveRiver {
         let mut moved = false;
         let mut steps = 0u32;
         solve_timestamp(encoder, false);
-        // Solver frames, whole (spread 0) or as substeps come due (spread 1).
+        // Solver frames, whole (spread 0) or as substeps come due and the
+        // scheduler gives them out (spread 1).
         // Between a frame's begin and end nothing else touches the hydraulic
         // state: residency, the tile schedule and the controls upload happen
         // only at a begin; a frame in progress keeps its own Frame.
@@ -2176,7 +2250,12 @@ impl LiveRiver {
             let substep = current.hydraulic_duration() / f64::from(current.substeps());
             let remaining = current.substeps() - done;
             let count = if spread && !stopped {
-                ((self.pending_seconds / substep).floor().max(0.0) as u32).min(remaining)
+                scheduler.parts_now(System::River(self.id), Work {
+                    left: remaining,
+                    due: self.pending_seconds / substep,
+                    per_frame: f64::from(scaled * self.pace) / substep,
+                    begins: done == 0,
+                })
             } else {
                 remaining
             };

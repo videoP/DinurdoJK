@@ -212,16 +212,32 @@ float4 shade_surface(VertexOut vertex) {
 // @djk-endif
     let deep_snow_ground = ENABLE_DEEP_SNOW && deep_snow_material(material_flags_w());
     DeepSnowShading deep_snow = (DeepSnowShading)0;
+    NinjaSnowShading ready_snow = (NinjaSnowShading)0;
+    var drift = float2(0.0);
     if (ENABLE_DEEP_SNOW) {
         let on_grid = deep_snow_flagged(material_flags_w()) && vertex.shell_kind != 0u;
         var gone = false;
-        if (on_grid) { gone = !deep_snow_surface(vertex); } else {
+        var top = vertex.world_position.y;
+        var bare = float3(0.0);
+        if (on_grid) { gone = !deep_snow_surface(vertex, top, bare); } else {
             gone = deep_snow_hidden(vertex.world_position, material_flags_w(), !ENABLE_PLANAR_REFLECTIONS || camera.render_flags.x == 0u);
         }
-        input = vertex;
-        deep_snow = deep_snow_shading(vertex.world_position, vertex.world_normal, on_grid);
+        let across = ddx(vertex.world_position) / deep_snow_params.window.w;
+        let down = ddy(vertex.world_position) / deep_snow_params.window.w;
         if (gone) { discard; }
-        if (deep_snow_ground) { input.world_normal = deep_snow.normal; }
+        input = vertex;
+        // r_deepSnowMaterial 1: Fluid Ninja's drifts lie in the snow's own light instead of being lit once more.
+        if (ENABLE_SNOW_BAKED && deep_snow_ground) {
+            let mesh = normalize(vertex.world_normal);
+            ready_snow = ninja_snow_material(vertex.world_position, mesh, camera.camera_pos_time.xyz, camera.camera_forward.xyz);
+            drift = snow_slope(ready_snow.normal) - snow_slope(mesh);
+        }
+        deep_snow = deep_snow_shading(vertex.world_position, across, down, vertex.world_normal, bare, drift, deep_snow_ground);
+        // Its light already knows the tracks' slopes, so the snow's own relief is weighed against them.
+        if (deep_snow_ground) { input.world_normal = deep_snow.normal; vertex.world_normal = deep_snow.normal; }
+        // Shadow maps and traced shadows know the map's mesh, which lies over every track. What a track shades itself is
+        // in its own light.
+        if (on_grid) { input.world_position.y = max(input.world_position.y, top + 2.0); }
     }
     // Classic render flags and snow material preparation.
     let classic_flags = djk_select(0u, camera.render_flags.z, ENABLE_CLASSIC_RENDER_FLAGS);
@@ -233,19 +249,58 @@ float4 shade_surface(VertexOut vertex) {
     // fullbright and vertex light still bypass it.
     let relight_flags = classic_flags & ~CLASSIC_LIGHTMAP_ONLY;
     let weather_snow = ENABLE_SURFACE_DEFORMATION && !classic_lightmap_only &&
-        ninja_snow_receiver_active(input.shell_kind, material_flags_w(), material_tc_gen(), material_flags());
+        ninja_snow_receiver_active(input.shell_kind, material_flags_w(), material_tc_gen(), material_flags())
+        // Only the deep snow asked for Fluid Ninja's: walls of snow or ice keep the map's picture, not its rock.
+        && (deep_snow_ground || surface_deformation.snowflow_params2.w < 0.5 || vertex.world_normal.y > 0.5);
     // Only the generated wall-snow mesh carries a negative AO value.
     // Restore neutral baked AO and attenuate just its snow layer once.
     let wall_snow = ENABLE_SURFACE_DEFORMATION && input.sky_dir_ao.w < -0.5;
     if (wall_snow) { input.sky_dir_ao.w = 1.0; }
     var snow = djk_make_NinjaSnowShading(float3(1.0), input.world_normal, 1.0);
+    var melt_tint = float3(1.0);
     if ((weather_snow)) {
-        snow = ninja_snow_material(input.world_position, input.world_normal, camera.camera_pos_time.xyz, camera.camera_forward.xyz);
+        if (ENABLE_SNOW_BAKED && deep_snow_ground) {
+            snow = ready_snow;
+            snow.normal = input.world_normal;
+        } else {
+            snow = ninja_snow_material(vertex.world_position, input.world_normal, camera.camera_pos_time.xyz, camera.camera_forward.xyz);
+        }
         if (wall_snow && classic_flags == 0u) {
             snow.color *= clamp(2.0 + vertex.sky_dir_ao.w, 0.8, 1.0);
         }
         input.world_normal = snow.normal;
     }
+    // Where a blade has melted deep snow down to the ground that shows, as under flat snow.
+    if (ENABLE_DEEP_SNOW && deep_snow_ground && deep_snow.melt.x > 0.0 && classic_flags == 0u) {
+        let melt = deep_snow.melt;
+        let water = deep_snow_params.map.w;
+        snow.cover *= 1.0 - melt.x;
+        snow.layer *= 1.0 - melt.x;
+        // MeltTheSnow's blue, as in ninja_snow_material.
+        melt_tint = lerp(float3(1.0), float3(0.607, 0.787, 1.0), melt.y * water);
+        snow.color *= melt_tint;
+        snow.melt_water = float3(melt.z * water, 0.0, 0.0);
+    }
+    // Snow weather's flat snow catches the sun like deep snow does. Its $lightmap stage may be a separate one.
+    var flat_snow = 0.0;
+    if (ENABLE_SURFACE_DEFORMATION) {
+        let dx = ddx(vertex.world_position);
+        let dy = ddy(vertex.world_position);
+        if (weather_surface.snow_look.w > 0.0 && !deep_snow_ground && classic_flags == 0u) {
+            if (is_authored_snow(material_flags_w())) {
+                flat_snow = weather_snow || (material_flags() & MATERIAL_FLAG_EXPLICIT_LIGHTMAP) != 0u ? 1.0 : 0.0;
+            } else if (weather_snow) { flat_snow = snow.cover; }
+            if (flat_snow > 0.0) {
+                deep_snow = flat_snow_shading(vertex.world_position, vertex.world_normal,
+                    ENABLE_SNOW_CRUST ? input.world_normal : vertex.world_normal, dx, dy, flat_snow);
+                if (ENABLE_SNOW_CRUST) {
+                    input.world_normal = normalize(lerp(input.world_normal, deep_snow.normal, flat_snow));
+                    snow.normal = input.world_normal;
+                }
+            }
+        }
+    }
+    let sunlit_snow = deep_snow_ground || flat_snow > 0.0;
     // The promoted ocean's seabed is a ground layer like the weather snow, and is lit the same way.
     let seabed = ENABLE_SEABED && !classic_lightmap_only &&
         seabed_receiver_active(material_flags_w(), material_tc_gen(), material_flags());
@@ -283,9 +338,10 @@ float4 shade_surface(VertexOut vertex) {
     if ((vertex_weather_light)) {
         stage_color = float4(surface_weather_light(input, input.world_normal, stage_color.rgb), stage_color.a);
     }
-    if (deep_snow_ground && classic_flags == 0u
+    if (sunlit_snow && classic_flags == 0u
         && (material_flags() & (MATERIAL_FLAG_VERTEX_LIT | MATERIAL_FLAG_RGB_VERTEX)) == (MATERIAL_FLAG_VERTEX_LIT | MATERIAL_FLAG_RGB_VERTEX)) {
-        stage_color.rgb *= deep_snow.light;
+        snow_take_light(deep_snow, input.color.rgb);
+        stage_color.rgb = deep_snow_baked(deep_snow, stage_color.rgb);
     }
     if (((material_flags() & MATERIAL_FLAG_ALPHA_VERTEX) != 0u)) {
         stage_color.a = stage_color.a * input.color.a;
@@ -511,13 +567,17 @@ float4 shade_surface(VertexOut vertex) {
             }
         }
     }
+    if (sunlit_snow && explicit_lightmap_stage && classic_flags == 0u) { snow_take_light(deep_snow, source_sample.rgb); }
     // Weather light on a separate $lightmap stage; the implicit path takes it below.
     // Without a weather-lit lightmap copy (live world shadows) only this dims it.
     if (explicit_lightmap_stage && input.lightmap_uv.x >= 0.0 && classic_flags == 0u && !vertex_weather_light
         && surface_weather_light_active() && !surface_weather_light_in_lightmap(input)) {
         source_sample = float4(surface_weather_light(input, vertex.world_normal, source_sample.rgb), source_sample.a);
     }
-    if (deep_snow_ground && explicit_lightmap_stage && classic_flags == 0u) { source_sample.rgb *= deep_snow.light; }
+    if (sunlit_snow && explicit_lightmap_stage && classic_flags == 0u) {
+        source_sample.rgb = relight_explicit && relighting_on ? deep_snow_relight(deep_snow, source_sample.rgb, relit_sun_light)
+            : deep_snow_baked(deep_snow, source_sample.rgb);
+    }
     float4 base = (float4)0;
     if ((encoded_modulation_stage() && !(relight_vertex_lit && relighting_on))) {
         base = legacy_encoded_modulate(source_sample, stage_color);
@@ -567,7 +627,7 @@ float4 shade_surface(VertexOut vertex) {
     }
 // @djk-endif
     let rain_puddle = weather.puddle;
-    if (ENABLE_SURFACE_DEFORMATION && ninja_snow && snow.melt_water.x > 0.001 && classic_flags == 0u) {
+    if (((ENABLE_SURFACE_DEFORMATION && ninja_snow) || deep_snow_ground) && snow.melt_water.x > 0.001 && classic_flags == 0u) {
         weather = snow_melt_water(input.world_position, vertex.world_normal, snow.melt_water, weather);
     }
     let wetness = weather.wetness;
@@ -592,7 +652,7 @@ float4 shade_surface(VertexOut vertex) {
         let glint = max(-slope.y, 0.0);
         base.rgb += float3(0.74 * glint * glint);
     }
-    if (((ENABLE_WEATHER_SURFACE || ENABLE_SURFACE_DEFORMATION) && wetness > 0.001)) {
+    if (((ENABLE_WEATHER_SURFACE || ENABLE_SURFACE_DEFORMATION || ENABLE_DEEP_SNOW) && wetness > 0.001)) {
         base = float4(weather_wet_albedo(base.rgb, weather) * weather_ripple_relief(weather) * weather_water_depth_tint(weather), base.a);
     }
     let albedo_texel = base_texel_linear(source_sample).rgb;
@@ -665,6 +725,7 @@ float4 shade_surface(VertexOut vertex) {
     if (((material_flags() & MATERIAL_FLAG_IMPLICIT_LIGHTMAP) != 0u && input.lightmap_uv.x >= 0.0) || snow_before_lightmap) {
         let lightmap_sample = textureSample(lightmap_texture, lightmap_sampler, input.lightmap_uv);
         var lightmap_color = lightmap_sample.rgb;
+        if (sunlit_snow) { snow_take_light(deep_snow, lightmap_color); }
         if ((classic_fullbright)) {
             lightmap_color = float3(1.0);
         } else if ((classic_vertex_light)) {
@@ -691,7 +752,12 @@ float4 shade_surface(VertexOut vertex) {
         if ((weather_light && classic_flags == 0u && !snow_before_lightmap)) {
             lightmap_color = surface_weather_light(input, input.world_normal, lightmap_color);
         }
-        if (deep_snow_ground && classic_flags == 0u) { lightmap_color *= deep_snow.light; }
+        let relit_snow = relighting_on && relight_flags == 0u && (material_flags() & MATERIAL_FLAG_EXTRA_STATIC_LIGHTSTYLE) == 0u;
+        // Flat snow before a $lightmap stage waits: that stage multiplies by the light without this.
+        if (sunlit_snow && classic_flags == 0u && !(flat_snow > 0.0 && snow_before_lightmap)) {
+            lightmap_color = relit_snow
+                ? deep_snow_relight(deep_snow, lightmap_color, relit_sun_light) : deep_snow_baked(deep_snow, lightmap_color);
+        }
         let unlit_albedo = base.rgb;
         if ((classic_lightmap_only)) {
             base = float4(lightmap_color, base.a);
@@ -711,14 +777,23 @@ float4 shade_surface(VertexOut vertex) {
         if ((ninja_snow && snow.cover > 0.0 && classic_flags == 0u)) {
             var snow_light = lightmap_color;
             var snow_lit = lit_diffuse;
-            if (snow_before_lightmap && weather_light) {
-                snow_light = surface_weather_light(input, vertex.world_normal, lightmap_color);
+            var stage_light = lightmap_color;
+            if (snow_before_lightmap && (weather_light || flat_snow > 0.0)) {
+                if (weather_light) { stage_light = surface_weather_light(input, vertex.world_normal, lightmap_color); }
+                snow_light = stage_light;
+                if (flat_snow > 0.0) {
+                    snow_light = relit_snow ? deep_snow_relight(deep_snow, stage_light, relit_sun_light) : deep_snow_baked(deep_snow, stage_light);
+                }
                 snow_lit = lerp(lit_diffuse, implicit_lightmap_rgb(unlit_albedo, snow_light), snow.cover);
             }
-            var shaded = ninja_snow_ground_light(input, vertex.world_normal, snow, snow_lit, snow_light, weather);
+            // wobble-fx's snow has the crust in its light already.
+            var layer = snow;
+            if (ENABLE_SNOW_CRUST) { layer.normal = vertex.world_normal; }
+            var shaded = snow_lit * snow_drift_light(drift) + snow.emissive * snow.cover;
+            if (!ENABLE_SNOW_BAKED || !deep_snow_ground) { shaded = ninja_snow_ground_light(input, vertex.world_normal, layer, snow_lit, snow_light, weather); }
             if (snow_before_lightmap) {
                 // The $lightmap stage that follows takes the weather light too.
-                shaded /= max(lerp(snow_light, float3(1.0), snow.cover), float3(1e-3));
+                shaded /= max(lerp(stage_light, float3(1.0), snow.cover), float3(1e-3));
             }
             base = float4(lerp(base.rgb, shaded, djk_select(1.0, snow.cover, baked_pbr)), base.a);
         }
@@ -747,7 +822,8 @@ float4 shade_surface(VertexOut vertex) {
         && ninja_snow && snow.cover > 0.0 && classic_flags == 0u)) {
         // BSP-baked models carry irradiance in vertex colors. The diffuse
         // already includes that light. Apply the same snow relief as floors.
-        let shaded = ninja_snow_ground_light(input, vertex.world_normal, snow, vertex_lit_diffuse, snow_stage, weather);
+        var shaded = vertex_lit_diffuse * snow_drift_light(drift) + snow.emissive * snow.cover;
+        if (!ENABLE_SNOW_BAKED || !deep_snow_ground) { shaded = ninja_snow_ground_light(input, vertex.world_normal, snow, vertex_lit_diffuse, snow_stage, weather); }
         base = float4(lerp(base.rgb, shaded, djk_select(1.0, snow.cover, vertex_pbr)), base.a);
     }
     if (((material_flags() & MATERIAL_FLAG_EXTRA_STATIC_LIGHTSTYLE) != 0u)) {
@@ -870,7 +946,7 @@ float4 shade_surface(VertexOut vertex) {
     if ((source_map_unbaked_receiver && !ENABLE_MAP_LIGHT_SIMULATION)) {
         base = float4(max(base.rgb, albedo), base.a);
     }
-    if (((ENABLE_WEATHER_SURFACE || ENABLE_SURFACE_DEFORMATION) && (wetness > 0.001 || puddle > 0.001))) {
+    if (((ENABLE_WEATHER_SURFACE || ENABLE_SURFACE_DEFORMATION || ENABLE_DEEP_SNOW) && (wetness > 0.001 || puddle > 0.001))) {
         var shine = weather_surface_coat(input, weather) + weather_sun_glint(input, weather);
         // The water shines on top of the lit ground: take out the light the $lightmap stage
         // still multiplies, so ground with and without that stage looks the same.

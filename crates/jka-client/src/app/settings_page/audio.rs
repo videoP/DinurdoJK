@@ -78,8 +78,8 @@ impl App {
             "s_riverVolume", a.river_volume, 0.0, 1.0, 0.01);
         rows.display_last(&percent(a.river_volume));
         rows.section("Water soundscape");
-        rows.cvar_switch("Enhanced water sounds", "Water ambience, swimming effects and positional wildlife sounds. Enable Fish on the Ocean page for animal encounters.", "s_waterSounds", a.water_sounds.enabled);
-        rows.cvar_slider("Ocean ambience", "Distant coastal surf. With the Tidewater ocean, also open-sea waves and wind that follow the wind speed.", "s_oceanAmbienceVolume", a.water_sounds.ocean, 0.0, 1.0, 0.01);
+        rows.cvar_switch("Enhanced water sounds", "Water ambience, swimming effects and positional wildlife sounds. Enable Fish on the Sea life page for animal encounters.", "s_waterSounds", a.water_sounds.enabled);
+        rows.cvar_slider("Ocean ambience", "Distant coastal surf. With Water quality High, also open-sea waves and wind that follow the wind speed.", "s_oceanAmbienceVolume", a.water_sounds.ocean, 0.0, 1.0, 0.01);
         rows.display_last(&percent(a.water_sounds.ocean));
         rows.cvar_slider("Underwater ambience", "Underwater bubbles and nearby animal calls. The bubbles grow louder as you swim.", "s_underwaterAmbienceVolume", a.water_sounds.underwater, 0.0, 1.0, 0.01);
         rows.display_last(&percent(a.water_sounds.underwater));
@@ -96,6 +96,12 @@ impl App {
             "s_khz", &["Auto", "11.025", "22.05", "44.1", "48 kHz"],
             MIX_RATES.iter().position(|khz| *khz == a.mix_khz.to_string()).unwrap_or(usize::MAX));
         rows.set_default(Some(Value::Index(0)));
+        rows.cvar_switch("Low latency output", "Queues as little sound as the device allows, so everything is heard sooner (about 10 ms on a typical USB device). Turn it off if you hear crackle. Restarts the sound system when changed.",
+            "s_lowLatency", jka_audio::audio::low_latency());
+        let trim = jka_audio::audio::trim_silence();
+        rows.cvar_slider("Skip leading silence", "Many stock sound effects begin with 30 to 200 ms of silence. Sounds with no more than this start at their first audible moment; longer silences are kept. 250 ms covers nearly all of them. Off plays them as the original game does.",
+            "s_trimSilence", trim as f32, 0.0, 500.0, 10.0);
+        rows.display_last(&if trim == 0 { "Off".to_owned() } else { format!("{trim} ms") });
         rows.cvar_switch("Mute when unfocused", "Silence the game while another window has focus.",
             "s_muteWhenUnfocused", a.mute_when_unfocused);
 
@@ -326,7 +332,7 @@ impl App {
             }
             rows.choice(AudioId::SteamPreset, "3D Sound",
                 "Preset for Steam Audio room acoustics. Low: direction and wall muffling, no ray passes. Medium: 1024 rays, 8 bounces, 4 own echoes. High (default): 2048 rays, 64 bounces, 8 own echoes, sound round corners. Very High: 8192 rays, 64 bounces, 16 own echoes.",
-                "", &names, current.unwrap_or(names.len() - 1));
+                "s_steamAudioReflections s_steamAudioRays s_steamAudioBounces s_steamAudioPaths s_steamAudioSources", &names, current.unwrap_or(names.len() - 1));
             rows.set_default(Some(Value::Index(2)));
             rows.cvar_switch("Steam binaural HRTF",
                 "Steam Audio headphone rendering for positional sounds. Live; no map reload.",

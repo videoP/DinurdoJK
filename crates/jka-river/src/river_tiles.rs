@@ -56,6 +56,22 @@ pub struct CollisionBody {
     pub extent: [f32; 3],
     /// cm/s, lattice axes.
     pub velocity: [f32; 3],
+    /// A strength below 1 makes this body a partial collider, not only a slower one.
+    pub soft: bool,
+}
+
+/// How fast water takes on the velocity of a soft body at strength 0.5 (1/s, per application; the
+/// velocity stage applies a collider twice). Ours, no upstream value: water that crosses a player in
+/// 0.2 s takes on about a tenth of their motion at strength 0.1 and two thirds at 0.5.
+const SOFT_BODY_RATE: f32 = 2.5;
+
+/// The collider fraction a body stamps and the scale of its velocity, for a deformation strength.
+/// Strength 1 is the native solid body; above it only the velocity grows. A solid body blocks the
+/// flow at any velocity, so below 1 a soft body thins out instead and is gone at 0.
+fn body_push(soft: bool, strength: f32, dt: f32) -> [f32; 2] {
+    if !soft || strength >= 1.0 { return [1.0, strength]; }
+    let pull = SOFT_BODY_RATE * strength / (1.0 - strength) * dt;
+    [pull / (1.0 + pull), 1.0]
 }
 
 /// Footprint bookkeeping for the collision stage. Upstream rewrites the whole
@@ -151,8 +167,8 @@ impl BodyCollisions {
     }
 
     /// Bodies for the coming solver frames, grid-local cm. `table` is the tile
-    /// lattice (unused on a dense grid); `dims` the grid in cells.
-    pub(crate) fn set(&mut self, queue: &wgpu::Queue, bodies: &[CollisionBody], velocity_scale: f32, dx: f32, table: [u32; 4], dims: [u32; 2]) {
+    /// lattice (unused on a dense grid); `dims` the grid in cells; `dt` one substep.
+    pub(crate) fn set(&mut self, queue: &wgpu::Queue, bodies: &[CollisionBody], velocity_scale: f32, dt: f32, dx: f32, table: [u32; 4], dims: [u32; 2]) {
         let bodies = &bodies[..bodies.len().min(MAX_BODIES)];
         let half = (self.side / 2) as i32;
         self.current = bodies
@@ -165,16 +181,19 @@ impl BodyCollisions {
             w.extend([stamp.len() as u32, restore.len() as u32, side, 0]);
             w.extend(table);
             w.extend([dims[0], dims[1], 0, 0]);
-            w.extend([dx.to_bits(), scale.to_bits(), 0, 0]);
+            w.extend([dx.to_bits(), 0, 0, 0]);
             for i in 0..MAX_BODIES {
                 let s = stamp.get(i).copied().unwrap_or([0, 0]);
                 let r = restore.get(i).copied().unwrap_or([0, 0]);
                 w.extend([s[0] as u32, s[1] as u32, r[0] as u32, r[1] as u32]);
             }
             for i in 0..MAX_BODIES {
-                let (centre, extent, velocity) = bodies.get(i).map_or(([0.0; 3], [0.0; 3], [0.0; 3]), |b| (b.centre, b.extent, b.velocity));
-                for v in [centre, extent, velocity] {
-                    w.extend([v[0].to_bits(), v[1].to_bits(), v[2].to_bits(), 0]);
+                let (centre, extent, velocity, solidity) = bodies.get(i).map_or(([0.0; 3], [0.0; 3], [0.0; 3], 0.0), |b| {
+                    let [solidity, speed] = body_push(b.soft, scale, dt);
+                    (b.centre, b.extent, b.velocity.map(|v| v * speed), solidity)
+                });
+                for (v, last) in [(centre, solidity), (extent, 0.0), (velocity, 0.0)] {
+                    w.extend([v[0].to_bits(), v[1].to_bits(), v[2].to_bits(), last.to_bits()]);
                 }
             }
             w
@@ -1764,6 +1783,7 @@ impl SparseSimulation {
         }
         // Keep riverdump's resistance values consistent with the last begun
         // hydraulic frame (including a split frame in progress).
+        self.parameters.dt = frame.parameters().dt;
         self.parameters.friction = frame.parameters().friction;
         self.parameters.velocity_dissipation = frame.parameters().velocity_dissipation;
         let stage = self.stage_template.with_parameters(frame.parameters());
@@ -1971,7 +1991,7 @@ impl SparseSimulation {
     /// Bodies for the solver frames of this render frame, lattice-local cm.
     /// At most MAX_BODIES are used. An empty list restores the previous
     /// footprints on the next solver frame and then costs nothing.
-    /// `velocity_scale` multiplies the element velocity (1 = native).
+    /// `velocity_scale` is the deformation strength (1 = native, `body_push`).
     pub fn set_bodies(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, bodies: &[CollisionBody], velocity_scale: f32) {
         if self.collisions.is_none() {
             if bodies.is_empty() {
@@ -1981,7 +2001,7 @@ impl SparseSimulation {
         }
         let [tw, th] = self.lattice.tiles();
         let table = [tw, th, self.lattice.tile(), self.lattice.shift() as u32];
-        self.collisions.as_mut().expect("created above").set(queue, bodies, velocity_scale, self.dx_cm, table, self.lattice.dimensions());
+        self.collisions.as_mut().expect("created above").set(queue, bodies, velocity_scale, self.parameters.dt, self.dx_cm, table, self.lattice.dimensions());
     }
 
     fn encode_collisions(&mut self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder) {

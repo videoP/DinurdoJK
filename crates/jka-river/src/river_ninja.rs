@@ -40,6 +40,10 @@ pub fn ground_fog_requested() -> bool { GROUND_FOG_ACTORS.load(Ordering::Relaxed
 /// Set while the snow or sand ground shows where feet come down.
 static FOOTFALL_ACTORS: AtomicBool = AtomicBool::new(false);
 pub fn set_footfalls_requested(requested: bool) { FOOTFALL_ACTORS.store(requested, Ordering::Relaxed); }
+/// Set on a map with deep snow: pickups sink into it.
+static SNOW_ITEMS: AtomicBool = AtomicBool::new(false);
+pub fn set_snow_items_requested(requested: bool) { SNOW_ITEMS.store(requested, Ordering::Relaxed); }
+pub fn snow_items_requested() -> bool { SNOW_ITEMS.load(Ordering::Relaxed) }
 /// Evaluate the shared wake joints (river, Ninja ocean, grass, ground fog and/or footfall consumers).
 pub fn wake_joints_requested() -> bool {
     GRASS_ACTORS.load(Ordering::Relaxed) || ground_fog_requested() || FOOTFALL_ACTORS.load(Ordering::Relaxed) || wake_enabled() && (actor_capture_requested() || OCEAN_ACTORS.load(Ordering::Relaxed))
@@ -298,6 +302,8 @@ pub(crate) struct Prepared {
     /// Game time of the field's last encode (its own clock, not hydraulic).
     field_time: Option<f64>,
     tracks: Vec<jka_ninja::WakeTrack>,
+    /// Movers that stir this river (r_riverMovers), as `RiverFrame::stirred`.
+    pub stirred: Vec<[f32; 3]>,
     wake_debug: Option<Result<wake_debug::Probe, String>>,
 }
 impl Prepared {
@@ -319,7 +325,7 @@ impl Prepared {
             let mask = MaskField::new(device, inputs)?;
             mask.encode(device, encoder, inputs)?;
             *slot = Some(Self { domain: inputs.domain, mask, contacts: None, game_seconds: None, scene_revision: None,
-                field: None, field_time: None, tracks: Vec::new(), wake_debug: None });
+                field: None, field_time: None, tracks: Vec::new(), stirred: Vec::new(), wake_debug: None });
         } else if let Some(p) = slot.as_mut().filter(|_| changed) {
             p.mask.encode(device, encoder, inputs)?;
         }
@@ -373,6 +379,7 @@ impl Prepared {
         let stepped = field.encode(device, source.queue, encoder, &jka_ninja::RiverFrame {
             state, solid_or_dry: &self.mask.texture, contact_flags, tracks: &self.tracks, game_delta,
             images: [images[0], images[1], images[2], images[3], images[4]],
+            stirred: &self.stirred,
         })?;
         Ok(Some((game_delta, stepped)))
     }
@@ -422,7 +429,9 @@ pub enum ActorKind { Player = 0, Mover = 1, Missile = 2,
     /// A missile's swept box this frame, for river solver bodies only (the
     /// river stamps it where its own water surface lies inside). Not a wake
     /// point: river water height exists only in the river sim.
-    ImpactProbe = 6 }
+    ImpactProbe = 6,
+    /// A pickup, for deep snow only.
+    Item = 7 }
 
 impl ActorKind {
     pub fn has_river_contact_shape(self) -> bool {

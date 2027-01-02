@@ -317,8 +317,22 @@ impl Iterator for OfflineOutput {
     }
 }
 
+/// `s_lowLatency`, for streams opened from now on.
+static LOW_LATENCY: AtomicBool = AtomicBool::new(false);
+pub fn low_latency() -> bool { LOW_LATENCY.load(Ordering::Relaxed) }
+pub fn set_low_latency(on: bool) { LOW_LATENCY.store(on, Ordering::Relaxed); }
+
+enum DeviceStream {
+    Cpal { _stream: cpal::Stream },
+    #[cfg(windows)]
+    LowLatency { _stream: super::low_latency::Stream },
+}
 pub(super) struct DeviceOutput {
-    _stream: cpal::Stream,
+    _stream: DeviceStream,
+    buffer: String,
+}
+impl DeviceOutput {
+    pub(super) fn buffer(&self) -> &str { &self.buffer }
 }
 pub(super) struct DeviceConfig {
     device: cpal::Device,
@@ -334,10 +348,19 @@ impl DeviceConfig {
     pub(super) fn channels(&self) -> u16 { self.config.channels }
     pub(super) fn rate(&self) -> u32 { self.config.sample_rate }
     pub(super) fn format(&self) -> String { format!("{:?}", self.format) }
-    pub(super) fn buffer_size(&self) -> String { format!("{:?}", self.config.buffer_size) }
     pub(super) fn start<S: Source + Send + 'static>(self, source: S) -> Result<DeviceOutput, String> {
-        let reader = FrameReader::new(source, true);
+        let mut reader = DeviceRender::new(FrameReader::new(source, true), self.channels(), self.rate());
         use cpal::SampleFormat::*;
+        #[cfg(windows)]
+        if low_latency() && self.format == F32 {
+            match super::low_latency::start(reader, self.rate(), self.channels()) {
+                Ok((stream, buffer)) => return Ok(DeviceOutput { _stream: DeviceStream::LowLatency { _stream: stream }, buffer }),
+                Err((unused, error)) => {
+                    eprintln!("s_lowLatency: {error}; using the normal output");
+                    reader = unused;
+                }
+            }
+        }
         let stream = match self.format {
             F32 => self.build::<f32>(reader), F64 => self.build::<f64>(reader),
             I8 => self.build::<i8>(reader), I16 => self.build::<i16>(reader),
@@ -346,35 +369,48 @@ impl DeviceConfig {
             other => return Err(format!("Unsupported CPAL output sample format: {other:?}")),
         }.map_err(|e| e.to_string())?;
         stream.play().map_err(|e| e.to_string())?;
-        Ok(DeviceOutput { _stream: stream })
+        Ok(DeviceOutput { _stream: DeviceStream::Cpal { _stream: stream }, buffer: format!("{:?}", self.config.buffer_size) })
     }
-    fn build<T: cpal::SizedSample + cpal::FromSample<f32>>(&self, mut reader: FrameReader) -> Result<cpal::Stream, cpal::BuildStreamError> {
-        let channels = usize::from(self.config.channels);
-        let rate = self.rate();
-        let mut last_call: Option<std::time::Instant> = None;
+    fn build<T: cpal::SizedSample + cpal::FromSample<f32>>(&self, mut render: DeviceRender) -> Result<cpal::Stream, cpal::BuildStreamError> {
+        self.device.build_output_stream(&self.config, move |data: &mut [T], _| render.fill(data),
+            |err| eprintln!("CPAL output error: {err}"), None)
+    }
+}
+
+/// What the device plays, whichever stream asks for it.
+pub(super) struct DeviceRender {
+    reader: FrameReader,
+    channels: usize,
+    rate: u32,
+    last_call: Option<std::time::Instant>,
+}
+impl DeviceRender {
+    fn new(reader: FrameReader, channels: u16, rate: u32) -> Self {
         super::latency::reset_device();
-        self.device.build_output_stream(&self.config, move |data: &mut [T], _| {
-            let started = std::time::Instant::now();
-            let period_us = (data.len() / channels.max(1)) as u64 * 1_000_000 / u64::from(rate.max(1));
-            CB_PERIOD_US.store(period_us, Ordering::Relaxed);
-            super::latency::begin_callback((data.len() / channels.max(1)) as u32, rate);
-            CB_CALLBACKS.fetch_add(1, Ordering::Relaxed);
-            if let Some(last) = last_call {
-                let gap = started.duration_since(last).as_micros() as u64;
-                CB_MAX_GAP_US.fetch_max(gap, Ordering::Relaxed);
-                if gap * 2 > period_us * 3 { CB_LATE.fetch_add(1, Ordering::Relaxed); }
+        Self { reader, channels: usize::from(channels), rate, last_call: None }
+    }
+    pub(super) fn fill<T: cpal::SizedSample + cpal::FromSample<f32>>(&mut self, data: &mut [T]) {
+        let (channels, rate) = (self.channels, self.rate);
+        let started = std::time::Instant::now();
+        let period_us = (data.len() / channels.max(1)) as u64 * 1_000_000 / u64::from(rate.max(1));
+        CB_PERIOD_US.store(period_us, Ordering::Relaxed);
+        super::latency::begin_callback((data.len() / channels.max(1)) as u32, rate);
+        CB_CALLBACKS.fetch_add(1, Ordering::Relaxed);
+        if let Some(last) = self.last_call {
+            let gap = started.duration_since(last).as_micros() as u64;
+            CB_MAX_GAP_US.fetch_max(gap, Ordering::Relaxed);
+            if gap * 2 > period_us * 3 { CB_LATE.fetch_add(1, Ordering::Relaxed); }
+        }
+        self.last_call = Some(started);
+        for frame in data.chunks_mut(channels) {
+            let [l, r] = self.reader.frame(rate, 1.0).unwrap_or([0.0; 2]);
+            // Legacy stereo; don't duplicate it into the surround/LFE speakers.
+            for (i, sample) in frame.iter_mut().enumerate() {
+                let value = if channels == 1 { (l + r) * 0.5 } else { match i { 0 => l, 1 => r, _ => 0.0 } };
+                *sample = T::from_sample(value);
             }
-            last_call = Some(started);
-            for frame in data.chunks_mut(channels) {
-                let [l, r] = reader.frame(rate, 1.0).unwrap_or([0.0; 2]);
-                // Legacy stereo; don't duplicate it into the surround/LFE speakers.
-                for (i, sample) in frame.iter_mut().enumerate() {
-                    let value = if channels == 1 { (l + r) * 0.5 } else { match i { 0 => l, 1 => r, _ => 0.0 } };
-                    *sample = T::from_sample(value);
-                }
-            }
-            CB_MAX_WORK_US.fetch_max(started.elapsed().as_micros() as u64, Ordering::Relaxed);
-        }, |err| eprintln!("CPAL output error: {err}"), None)
+        }
+        CB_MAX_WORK_US.fetch_max(started.elapsed().as_micros() as u64, Ordering::Relaxed);
     }
 }
 

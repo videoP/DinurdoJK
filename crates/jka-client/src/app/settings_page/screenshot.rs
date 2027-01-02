@@ -80,7 +80,7 @@ impl App {
         let equi = options.panorama && options.projection == PhotoProjection::Equirectangular;
 
         rows.section("Image");
-        rows.choice(ShotId::Panorama, "Type", "A standard frame or a 360\u{b0} panorama from this viewpoint.", "",
+        rows.choice(ShotId::Panorama, "Type", "A standard frame or a 360\u{b0} panorama from this viewpoint.", "r_screenshotOptions",
             &["Standard", "360\u{b0} Panorama"], usize::from(options.panorama));
         if !options.panorama {
             rows.note("Standard captures inherit the Camera page view projection and projection strength. 360 panoramas use their own lens.", Tone::Faint);
@@ -94,7 +94,7 @@ impl App {
                 }
                 _ => "Full 360\u{b0} \u{d7} 180\u{b0} spherical coverage.",
             };
-            rows.dropdown(ShotId::Projection, "Projection", coverage, "", &labels,
+            rows.dropdown(ShotId::Projection, "Projection", coverage, "r_screenshotOptions", &labels,
                 PhotoProjection::ALL.iter().position(|p| *p == options.projection).unwrap_or(0));
         }
         let width = if options.panorama { options.panorama_width } else { options.width };
@@ -102,17 +102,17 @@ impl App {
         let labels: Vec<String> = choices.iter()
             .map(|&w| if w == 0 { "Current resolution".to_owned() } else { format!("{w} px wide") }).collect();
         let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
-        rows.dropdown(ShotId::Width, "Resolution", "Output width. The height follows the view or projection.", "",
+        rows.dropdown(ShotId::Width, "Resolution", "Output width. The height follows the view or projection.", "r_screenshotOptions",
             &labels, choices.iter().position(|&w| w == width).unwrap_or(usize::MAX));
         if equi {
             rows.text(ShotId::CustomWidth, "Custom width",
-                "Any even width from 2048 to 131072. Equirectangular images are 2:1.", "",
+                "Any even width from 2048 to 131072. Equirectangular images are 2:1.", "r_screenshotOptions",
                 &options.panorama_width.to_string(), "8192", None, false);
         }
         let jpeg = jpeg_allowed(&options);
         rows.choice(ShotId::Format, "Format",
             "JPEG is smaller; PNG is lossless. JPEG is limited to 65,500 pixels per axis, so the widest JPEG \
-             panorama is 65,500 \u{d7} 32,750.", "",
+             panorama is 65,500 \u{d7} 32,750.", "r_screenshotOptions",
             &["JPEG", "PNG"], usize::from(options.format == ScreenshotFormat::Png));
         rows.disable_last(!jpeg);
         if !jpeg {
@@ -120,11 +120,11 @@ impl App {
         }
 
         rows.section("Antialiasing");
-        rows.choice(ShotId::MaxMsaa, "MSAA", "Use the gameplay MSAA level or the most this GPU supports.", "",
+        rows.choice(ShotId::MaxMsaa, "MSAA", "Use the gameplay MSAA level or the most this GPU supports.", "r_screenshotOptions",
             &["Gameplay", "Maximum supported"], usize::from(options.max_msaa));
         rows.choice(ShotId::Supersample, "Supersampling",
             "Render larger and downsample. 4\u{d7} linear renders 16 subpixels per output pixel; high MSAA and \
-             large images can exhaust GPU memory.", "",
+             large images can exhaust GPU memory.", "r_screenshotOptions",
             &["1\u{d7} linear", "2\u{d7} linear", "4\u{d7} linear"],
             SUPERSAMPLE.iter().position(|&f| f == options.supersample).unwrap_or(usize::MAX));
         let display = self.display_size();
@@ -153,16 +153,16 @@ impl App {
         rows.switch(Id::None, "Exclude menus and console", "Menus and the console are never captured.", "", true);
         rows.disable_last(true);
         rows.switch(ShotId::HideUi, "Hide all 2D UI", "Leave the HUD, chat and crosshair out of the image. \
-            Panoramas always hide them.", "", options.panorama || options.hide_ui);
+            Panoramas always hide them.", "r_screenshotOptions", options.panorama || options.hide_ui);
         rows.disable_last(options.panorama);
         rows.switch(ShotId::HideWeapon, "Hide first-person weapon", "Leave the view weapon out of the image. \
-            Panoramas always hide it.", "", options.panorama || options.hide_weapon);
+            Panoramas always hide it.", "r_screenshotOptions", options.panorama || options.hide_weapon);
         rows.disable_last(options.panorama);
-        rows.switch(ShotId::HidePlayer, "Hide viewed player model", "Leave out the player you are viewing from.", "",
+        rows.switch(ShotId::HidePlayer, "Hide viewed player model", "Leave out the player you are viewing from.", "r_screenshotOptions",
             options.hide_player);
         rows.switch(ShotId::Metadata, "Embed game metadata",
             "Save server, player names, scores, pings and match timers in the image's XMP. Map, mod, position and \
-             view are always saved so Go To Spot works. Also applies to /screenshot and /screenshot_png.", "",
+             view are always saved so Go To Spot works. Also applies to /screenshot and /screenshot_png.", "r_screenshotOptions",
             options.embed_game_metadata);
 
         rows.section("Capture");

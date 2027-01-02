@@ -52,7 +52,7 @@ impl OceanPools {
     pub(in crate::renderer) fn build(
         vertices: &[GpuVertex], coarse_sources: &[DrawBatch], full_sources: &[DrawBatch],
         texture_data: &[TextureData], shelf_mean: &mut dyn FnMut(usize) -> [f32; 4], lightmap_data: &[TextureData],
-        water_brush_bounds: &[crate::ocean::WaterVolume],
+        water_brush_bounds: &[crate::ocean::WaterVolume], bodies: &crate::ocean::water_kind::WaterBodies,
     ) -> Self {
         let started = Instant::now();
         let mut pools = Self::default();
@@ -87,15 +87,7 @@ impl OceanPools {
             } else { None });
             water_faces.push(entry.face);
         }
-        let triangles = |wanted: &dyn Fn(&DrawBatch) -> bool| -> Vec<sky_extend::SkyTriangle> {
-            coarse_sources.iter().filter(|source| wanted(source))
-                .flat_map(|source| vertices[source.vertices.start as usize..source.vertices.end as usize]
-                    .chunks_exact(3)
-                    .map(|triangle| [triangle[0].position,triangle[1].position,triangle[2].position]))
-                .collect()
-        };
-        let sky_triangles = triangles(&|s| s.pipeline.class == DrawClass::Sky);
-        let sky_blockers = triangles(&|s| s.pipeline.class == DrawClass::Opaque && !s.water);
+        let (sky_triangles, sky_blockers) = sky_extend::walls(vertices, coarse_sources);
         let footprints = crate::ocean::build_water_footprints(
             &water_faces,
             &water_face_triangles,
@@ -183,11 +175,11 @@ impl OceanPools {
             }
             if let Some(source) = promoted_source {
                 let appearance = appearance.expect("promoted water appearance");
+                let surface = OceanSurface { plane_height: footprint.plane, minimum: footprint.minimum, maximum: footprint.maximum };
                 let name = source.texture.and_then(|i| texture_data.get(i))
                     .map(|t| t.label.clone()).unwrap_or_else(|| format!("water shader {}", source.bsp_shader_index));
                 pools.promoted.push(appearance::PromotedOcean {
-                    index: slot, name,
-                    surface: OceanSurface { plane_height:footprint.plane, minimum:footprint.minimum, maximum:footprint.maximum },
+                    index: slot, name, surface, kind: bodies.of(&surface),
                     heuristic:appearance.heuristic,
                     roughness:(appearance.material[3] >= 0.0).then_some(appearance.material[3]),
                     source_deformation:source.water_deformed.then_some(source.water_amplitude),
@@ -414,7 +406,7 @@ impl Target {
     }
 
     fn build(mut self, map: &PreparedMap, stage: &AtomicU32) -> Result<Built, String> {
-        let coastal = map.stock_fish_water.as_ref().and_then(|water| water.start_coastal(map, &self.base));
+        let coastal = map.fish_water.as_ref().filter(|_| map.coastal_bathymetry.is_none()).and_then(|water| water.start_coastal(map, &self.base));
         if !self.pools { return Ok(Built { coastal, pools: None }); }
 
         stage.store(1, Ordering::Relaxed);
@@ -445,7 +437,7 @@ impl Target {
             Err(error) => { failed = Some(error); [1.0; 4] }
         };
         let pools = OceanPools::build(&map.vertices, &self.coarse, &self.full, &textures, &mut shelf_mean,
-            &map.lightmaps, &map.water_brush_bounds);
+            &map.lightmaps, &map.water_brush_bounds, &map.water_bodies);
         if let Some(error) = failed { return Err(error); }
 
         let mut claims = Vec::new();
@@ -613,7 +605,6 @@ impl Renderer {
         if let (Some(mut world), Some(pools)) = (self.world.take(), pools) {
             world.install_ocean_pools(&self.device, &self.queue, pools, &map.vertices);
             self.rebuild_world_surface_bind_groups_for(&mut world, |batch: &WorldBatch| batch.source.water);
-            world.stock_fish_water = None;
             self.world = Some(world);
         }
         self.set_shore_source(coastal.as_ref().map(|job| Arc::clone(&job.upstream_shore)));
@@ -621,6 +612,7 @@ impl Renderer {
             self.release_ocean_claimed_rivers();
             self.ocean_visibility.primed = false;
             self.ocean_hidden_time = 0.0;
+            self.sync_water_kinds();
             self.ensure_ocean();
             self.request_ocean_pipelines();
             self.rebuild_planar_reflection_resources();

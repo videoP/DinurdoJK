@@ -284,12 +284,6 @@ CvarDef::new("r_riverDebug", "0", "0|1|2", "Live spawnriver diagnostics: 0 off, 
     }));
     Ok(())
 }),
-CvarDef::new("r_deepSnow", "1", "0|1", "Real snow depth on shaders with q3map_dinurdoSnowDepth <units>: the snow stands that high over the ground and bodies press tracks into it. Movement and collision keep the map's own ground. 0 draws the map as it was built. Reload the map to apply.", CvarType::Bool, CvarFlags::NONE, LatchScope::None, |_app| CvarValue::Bool(crate::scene::deep_snow::enabled()), |app, value| {
-    let CvarValue::Bool(on) = value else { unreachable!() };
-    crate::scene::deep_snow::set_enabled(on);
-    app.push_console_line(format!("r_deepSnow {}: reload map to apply", u8::from(on)));
-    Ok(())
-}),
 CvarDef::new("r_riverPromotionFlow", "4", "0..10", "How hard the simulated map rivers flow (r_rivers 2): scales how far their sources lift the water and their drains lower it. 1 gentle, 4 default, 10 torrent, 0 no push. Applies live; a long river takes a minute to reach full speed. Session only.", CvarType::Float { min: 0.0, max: crate::river_runtime::PROMOTION_FLOW_MAX }, CvarFlags::NONE, LatchScope::None, |_app| CvarValue::Float(crate::river_runtime::promotion_flow()), |_app, value| {
     let CvarValue::Float(flow) = value else { unreachable!() };
     crate::river_runtime::set_promotion_flow(flow);

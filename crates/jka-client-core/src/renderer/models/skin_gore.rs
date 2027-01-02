@@ -13,10 +13,17 @@ struct MaskGpu {
     revision: u64,
 }
 
+/// Blood is on and its textures are loaded. They stay loaded after blood goes off.
+pub(super) fn wanted() -> bool {
+    crate::ninja_blood::enabled() && crate::skin_gore_assets::assets().is_some()
+}
+
 pub(in crate::renderer) struct SkinGoreGpu {
     pub layout: wgpu::BindGroupLayout,
     pub pipeline_layout: wgpu::PipelineLayout,
     pub pipeline: Option<wgpu::RenderPipeline>,
+    /// The target and shader options `pipeline` was built for.
+    pub pipeline_config: u64,
     _detail: crate::renderer::GpuImage,
     _metallic: crate::renderer::GpuImage,
     sampler: wgpu::Sampler,
@@ -65,7 +72,7 @@ impl SkinGoreGpu {
             ..Default::default()
         });
         Some(Self {
-            layout, pipeline_layout, pipeline:None,
+            layout, pipeline_layout, pipeline:None, pipeline_config:0,
             _detail:upload_texture(device,queue,&art.detail),
             _metallic:upload_texture(device,queue,&art.metallic),
             sampler:device.create_sampler(&wgpu::SamplerDescriptor {

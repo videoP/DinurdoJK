@@ -6,6 +6,20 @@ use crate::river_runtime::LiveRiver;
 use crate::river_surface::{RiverSurface, ViewUniform};
 use jka_river::river_ninja::RiverImage;
 
+/// Rivers of a hidden window (`tick_background_rivers`).
+#[derive(Default)]
+pub(in crate::renderer) struct Background {
+    /// Scene time of the last step.
+    time: Option<f32>,
+    /// Set once the GPU has finished that step.
+    busy: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+}
+
+impl Background {
+    /// Frames are drawn again, or nothing flows.
+    pub(in crate::renderer) fn stop(&mut self) { self.time = None; }
+}
+
 pub(super) struct PromotionClaim {
     pub(super) id: u64,
     coarse: Vec<usize>,
@@ -52,7 +66,7 @@ impl PromotionClaim {
 /// are render space.
 fn river_body(actor: &crate::ocean::interaction::ActorSample) -> crate::river_runtime::MapBody {
     let (mins, maxs, velocity) = actor.jka_hull();
-    crate::river_runtime::MapBody { mins, maxs, velocity }
+    crate::river_runtime::MapBody { mins, maxs, velocity, soft: true }
 }
 
 /// `riverdump`: the previous dump of each river, for the volume change and
@@ -684,6 +698,53 @@ impl super::Renderer {
     /// pass, plus the water body's pipeline/copy/view for this frame's target.
     /// `scene_format` is the scene pass's colour format; `copyable` is false
     /// when that target is the swapchain (no post, no MSAA).
+    /// Wheels and other moving brush models (r_riverMovers).
+    fn stir_rivers(&mut self, seconds: f32) {
+        if !self.live_rivers.iter().any(|river| jka_river::river_promotion::is_promoted(river.id)) { return; }
+        let poses: Option<Vec<_>> = self.world.as_ref().filter(|_| self.ocean_settings.river.movers).map(|world| {
+            world.inline_models.iter().enumerate().filter_map(|(slot, model)| {
+                let pose = model.uploaded.flatten()?;
+                Some(jka_river::river_movers::Pose { slot, model: pose.model, origin: pose.origin, axis: pose.axis })
+            }).collect()
+        });
+        for river in &mut self.live_rivers {
+            river.set_movers(&self.device, poses.as_deref(), seconds);
+        }
+    }
+
+    /// Rivers that go on while the window is hidden: as in a drawn frame, all but those at rest out of view.
+    pub(in crate::renderer) fn background_rivers_running(&self) -> bool {
+        self.river_surface.is_some() && self.live_rivers.iter().any(|river| !river.promotion_resting())
+    }
+
+    /// Alt+Tab: the water flows on, and a river that is still settling gets ready. Nothing is drawn, and a new
+    /// step waits until the GPU has finished the last one. The foam's own field goes on with the next drawn frame.
+    pub(in crate::renderer) fn tick_background_rivers(&mut self, time: f32) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        if !self.background_rivers_running() { self.river_background.stop(); return; }
+        if self.river_background.busy.as_ref().is_some_and(|done| !done.load(Ordering::Acquire)) { return; }
+        let last = self.river_background.time.replace(time).unwrap_or(time);
+        let delta = (time - last).clamp(0.0, 0.1);
+        if !(delta > 0.0) { return; }
+        self.stir_rivers(delta);
+        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("rivers of a hidden window"),
+        });
+        let water = self.river_surface.as_mut().expect("checked above");
+        water.clock += f64::from(delta);
+        let (clock, water, device) = (water.clock, self.river_surface.as_ref(), &self.device);
+        for river in self.live_rivers.iter_mut().filter(|river| !river.promotion_resting()) {
+            // The next drawn frame meets the same error and removes the river.
+            if let Err(error) = river.encode_frame(device, &mut encoder, delta, clock, water, &mut |_, _| {}, &mut self.frame_scheduler) {
+                eprintln!("[RIVER] background step failed: {error}");
+            }
+        }
+        self.queue.submit(std::iter::once(encoder.finish()));
+        let done = std::sync::Arc::new(AtomicBool::new(false));
+        self.river_background.busy = Some(done.clone());
+        self.queue.on_submitted_work_done(move || done.store(true, Ordering::Release));
+    }
+
     pub(in crate::renderer) fn encode_live_rivers(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
@@ -852,7 +913,7 @@ impl super::Renderer {
             }
         }
         // Player wake: the Water menu's "Player water deformation" toggle and
-        // "Deformation strength" (1 = native body velocity). Players are the
+        // "Deformation strength" (1 = native solid body, less = fainter drag). Players are the
         // presented records the ocean reads (filled while cg_waterwake or
         // ocean interaction is on); each is a JKA player hull. The Fluid Ninja river
         // also enables it: the Fluid Ninja field only shades, so without the
@@ -865,7 +926,7 @@ impl super::Renderer {
             // water surface lies inside the box.
             let impacts = self.river_ninja_entities.as_deref().map(Vec::as_slice).unwrap_or(&[]).iter()
                 .filter(|a| matches!(a.kind, jka_river::river_ninja::ActorKind::Impact | jka_river::river_ninja::ActorKind::ImpactProbe))
-                .map(|a| crate::river_runtime::MapBody { mins: a.mins_map, maxs: a.maxs_map, velocity: a.velocity_map_s.unwrap_or([0.0; 3]) });
+                .map(|a| crate::river_runtime::MapBody { mins: a.mins_map, maxs: a.maxs_map, velocity: a.velocity_map_s.unwrap_or([0.0; 3]), soft: false });
             let bodies: Vec<crate::river_runtime::MapBody> = if enabled {
                 self.river_actors.iter().map(river_body).chain(impacts).collect()
             } else {
@@ -876,6 +937,7 @@ impl super::Renderer {
                 river.set_bodies(&self.device, &self.queue, &bodies, strength);
             }
         }
+        self.stir_rivers(delta);
         // Whitewater ViewRecycler camera (r_riverWhitewater).
         {
             let view = jka_river::river_secondary::SprayView::from_camera(camera, size);
@@ -901,6 +963,7 @@ impl super::Renderer {
         };
         let water = self.river_surface.as_ref();
         let device = &self.device;
+        let scheduler = &mut self.frame_scheduler;
         let profiler = &mut self.gpu_profiler;
         let mut solve_timestamp = |encoder: &mut wgpu::CommandEncoder, end: bool| {
             profiler.write_encoder_timestamp(encoder, super::GpuPass::RiverSolve, end);
@@ -908,7 +971,7 @@ impl super::Renderer {
         self.live_rivers.retain_mut(|river| {
             // A settled map river that nobody can see rests, and runs on when it comes into view.
             let delta = if river.promotion_resting() { 0.0 } else { frame_delta };
-            match river.encode_frame_with_ninja(device, encoder, delta, clock, water, &mut solve_timestamp, ninja_source) {
+            match river.encode_frame_with_ninja(device, encoder, delta, clock, water, &mut solve_timestamp, ninja_source, scheduler) {
                 Ok(()) => true,
                 Err(error) => {
                     eprintln!("[RIVER] patch removed: {error}");

@@ -1029,6 +1029,7 @@ fn blob_shadow_request_projects_onto_a_render_space_floor() {
         [0.0, 0.0, 0.0, 1.0],
         0.5,
         false,
+        None,
         &mut vertices,
         &mut indices,
     );

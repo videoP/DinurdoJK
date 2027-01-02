@@ -116,7 +116,7 @@ fn choices_for(id: HudElementId) -> &'static [(u32, &'static str)] {
 /// One palette swatch; the picker offers the token's two preset colours.
 fn palette_color_row(rows: &mut Rows, token: crate::palette::Token, help: &str) {
     let presets = crate::palette::Scheme::ALL.map(|s| color_picker::from_bytes(token.preset_rgb(s)));
-    rows.color(InterfaceId::PaletteColor(token), token.label(), help, "",
+    rows.color(InterfaceId::PaletteColor(token), token.label(), help, "ui_paletteColors",
         color_picker::from_bytes(token.current_rgb()), &presets);
     rows.set_default(Some(Value::Color(color_picker::from_bytes(token.inherited_rgb()))));
 }
@@ -284,7 +284,11 @@ impl App {
         let selected = choices.iter().position(|(value, _)| *value == current).unwrap_or(0);
         rows.dropdown(InterfaceId::Component(id), label,
             "One style for this component. Off hides it in game and in HUD Edit Mode, which moves and scales enabled components.",
-            "", &labels, selected);
+            match id {
+                HudElementId::StrafeGuide | HudElementId::VelocityCompass => "cg_strafeHelper",
+                HudElementId::Speedometer | HudElementId::AccelMeter => "cg_speedometer cg_strafeHelper",
+                _ => "cg_speedometer",
+            }, &labels, selected);
         rows.set_default(Some(Value::Index(0)));
     }
 
@@ -688,7 +692,7 @@ impl App {
         };
         rows.text(InterfaceId::ModelUrl(translate), "Model address",
             &format!("A link to a .gguf file. Empty uses {default_name}; Apply only changes the selection and never downloads."),
-            "", &saved, default, Some("Apply"), false);
+            if translate { "cg_chatTranslateModel" } else { "cg_chatLlmModel" }, &saved, default, Some("Apply"), false);
         let host = engine();
         let state = host.state(&active);
         let cached = host.cached(&active);

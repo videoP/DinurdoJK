@@ -1,6 +1,7 @@
 //! Frame draw.
 use crate::renderer::collision_world::GridVertex;
 use crate::renderer::diagnostics::tile_cost;
+use crate::renderer::post::scene_depth_fog;
 use crate::renderer::{competitive_probe as probe, competitive_probe_mask};
 use crate::renderer::{
     world_stage_probe_excludes, aabb_intersects_clip_frustum,
@@ -688,8 +689,11 @@ impl Renderer {
         // Its 2048^2 relax pass only ever shades authored snow, so maps without
         // snow surfaces skip it entirely.
         prepare_laps.lap("transient lights");
+        if !preparation_only { self.gpu_profiler.begin_frame(&self.device); }
+        self.frame_scheduler.begin_frame();
         let snowflow = self.surface_deformation_shader_needed();
         jka_river::river_ninja::set_footfalls_requested(snowflow && self.surface_deformation.follows_feet() || self.deep_snow.is_some());
+        jka_river::river_ninja::set_snow_items_requested(self.deep_snow.is_some());
         self.prepare_deep_snow(player_position.unwrap_or(camera.position), camera.position);
         if snowflow {
             // Stage 2 DirectVelocity (authored (0, .4) sim UV, Sand (0, .2)) follows the weather wind.
@@ -698,9 +702,13 @@ impl Renderer {
                 heading.map(|d| d * super::super::ninja_snow_volume::stage2_direct_speed(self.surface_deformation.weather_level()) * strength));
             self.sync_snow_slope();
             let actors = self.river_ninja_entities.as_deref().map(Vec::as_slice).unwrap_or(&[]);
+            self.gpu_profiler.write_submitted_timestamp(&self.device, &self.queue, GpuPass::GroundFluid, false);
             self.surface_deformation.prepare_frame(
-                &self.device, &self.queue, self.weather_server_time_ms, player_position, camera.position, snowflow, actors,
+                &self.device, &self.queue, self.weather_server_time_ms, player_position, camera.position, snowflow,
+                actors, &mut self.frame_scheduler,
             );
+            self.prepare_snow_drifts();
+            self.gpu_profiler.write_submitted_timestamp(&self.device, &self.queue, GpuPass::GroundFluid, true);
         }
         prepare_laps.lap("snow");
         self.update_world_videos();
@@ -798,7 +806,6 @@ impl Renderer {
         }
         prepare_laps.lap("DoF setup");
         if !preparation_only {
-            self.gpu_profiler.begin_frame(&self.device);
             self.frame_time_graph.begin_stats_frame(&self.device, (render_width, render_height));
             if self.cull_debug_mode != CullDebugMode::Off {
                 self.cull_diagnostics_readback.begin_frame(&self.device);
@@ -1206,7 +1213,8 @@ impl Renderer {
         let projection = self.prepare_view_projection(camera, render_width, render_height);
         // Global fog blends through a UNORM alias that SMAA's own target and some
         // swapchains do not offer.
-        let fog_needs_scene = self.weather.fog.legacy_global_fog_active()
+        let fog_needs_scene = (self.weather.fog.legacy_global_fog_active()
+            || self.weather.fog.legacy_added_fog().is_some())
             && (!self.surface_unorm_alias_supported || self.smaa_enabled);
         if (projection.is_some() || stylized || fog_needs_scene) && !plan.use_post {
             // Use the existing scene resolve so authored encoded blends never
@@ -1317,8 +1325,9 @@ impl Renderer {
         // Do not stack the sea haze (ocean/tidewater/air_haze.rs) on the map's fog, or on Ponlai's sky,
         // which lays its own over the sea (WaterMaterial `ponlaiSeaHaze`).
         let tw_map_fog = self.weather.fog.legacy_effective() || self.weather.fog.has_global_fog()
+            || self.weather.fog.legacy_added_fog().is_some()
             || self.weather.fog.local_fog_count() != 0;
-        let tidewater_ocean = self.ocean_enabled && self.ocean_settings.backend == 4;
+        let tidewater_ocean = self.ocean_enabled && self.tidewater_at_eye();
         let sea_haze = self.ocean_settings.sea_haze && !tw_map_fog && self.sky_backend != 2
             && self.thermal_vision == 0 && !collision_world_only && !competitive_no_world;
         // The Tidewater ocean's frame, or the lake or stock water nearest the camera, for a camera above it.
@@ -1326,7 +1335,7 @@ impl Renderer {
             && !self.point_in_water(camera.position) {
             self.water_below(camera.position)
         } else { None };
-        let tw_post_active = render_ocean && self.ocean_settings.backend == 4 && self.thermal_vision == 0
+        let tw_post_active = render_ocean && self.tidewater_at_eye() && self.thermal_vision == 0
             && !collision_world_only && !competitive_no_world;
         let haze_format = self.scene_format();
         let tw_need_post = self.air_haze.prepare(&mut self.pipeline_jobs, &self.device, haze_format, self.msaa_samples,
@@ -2121,8 +2130,10 @@ impl Renderer {
                 let _ = self.ensure_encoded_2d_pipelines();
             }
             self.flush_staged_queue_writes();
+            self.tick_background_rivers(frame_time);
             return Err(RenderError::PreparationOnly);
         }
+        self.river_background.stop();
         let (frame, surface_view) = if studio_composite.is_some() {
             let frame = self.acquire_render_frame(&mut info)?;
             (Some(frame), self.early_present_view())
@@ -2400,9 +2411,9 @@ impl Renderer {
             }
             if !ocean_sim_hidden {
                 if self.photo_capture_active {
-                    ocean.encode_capture_frame(&self.device, &self.queue, &mut encoder);
+                    ocean.encode_capture_frame(&self.device, &self.queue, &mut encoder, &mut self.frame_scheduler);
                 } else {
-                    ocean.encode_frame(&self.device, &self.queue, &mut encoder, frame_delta);
+                    ocean.encode_frame(&self.device, &self.queue, &mut encoder, frame_delta, &mut self.frame_scheduler);
                 }
             }
         }
@@ -2754,7 +2765,7 @@ impl Renderer {
             let sun = self.relit_celestial();
             // Tidewater's receivers read the fish's shadows; over other water life_shadows.rs lays them on the scene.
             let own_receivers = self.ocean_enabled && self.ocean_settings.backend == 4
-                && self.world.as_ref().is_some_and(|world| world.stock_fish_water.is_none());
+                && self.world.as_ref().is_some_and(|world| world.built.ocean);
             let decal_sun = if own_receivers || !self.ocean_settings.marine_fish_shadows { None } else { self.life_shadow_sun() };
             let mut marine_fish = std::mem::take(&mut self.marine_fish);
             if let Some(world) = self.world.as_ref() {
@@ -2766,13 +2777,17 @@ impl Renderer {
                 let life = crate::renderer::marine_fish::Life {
                     seed: self.fish_seed,
                     picmip: world.remap_picmip,
+                    bodies: &world.water_bodies,
                     time: self.weather_server_time_ms.map_or_else(|| f64::from(frame_time), |ms| f64::from(ms) * 0.001),
-                    // Stock water stays flat; Source lakes have their own amplitude (inches).
-                    wave_height: match self.ocean_settings.backend {
-                        _ if !self.ocean_enabled || world.stock_fish_water.is_some() => 0.0,
-                        2 => 0.0,
-                        3 => self.ocean_settings.lake_amplitude() * 0.0254,
-                        _ => self.ocean_settings.waves.height,
+                    // Stock water stays flat; lakes have their own amplitude (inches).
+                    wave_heights: {
+                        let lake = self.ocean_settings.lake_amplitude() * 0.0254;
+                        match self.ocean_settings.backend {
+                            _ if !self.ocean_enabled || !world.built.ocean => [0.0; 2],
+                            2 => [0.0; 2],
+                            3 => [lake * crate::ocean::SEA_SWELL, lake],
+                            _ => [self.ocean_settings.waves.height, lake],
+                        }
                     },
                     scare: &scare,
                     alarm: self.fish_alarm,
@@ -2787,12 +2802,7 @@ impl Renderer {
                     },
                     sun_share: decal_sun.is_some().then_some(&sun_share),
                 };
-                let (source, surfaces) = match &world.stock_fish_water {
-                    Some(water) => (Some(&water.source), &water.surfaces),
-                    None => (self.upstream_shore_source.as_ref(), &world.ocean_surfaces),
-                };
-                marine_fish.prepare(&self.device, &self.queue, source,
-                    surfaces, camera.position, view_proj, render_height, frame_delta,
+                marine_fish.prepare(&self.device, &self.queue, world.fish_water.as_deref(), camera.position, view_proj, render_height, frame_delta,
                     sun, flare_scene_format, self.msaa_samples, self.wireframe_mask & ui::wireframe::FISH != 0,
                     self.ocean_settings.marine_fish, life,
                     (&self.base, self.detail_texture_game.as_deref()), &self.shadow_resources.tidewater_receiver);
@@ -2946,6 +2956,7 @@ impl Renderer {
             }
         }
         self.tick_scene_sky(&mut encoder, area_mask, ponlai_overlay);
+        self.tick_water_sun(&mut encoder, camera.position, frame_time);
         let rolling_fog_light = rolling_fog_active.then(|| self.tornado_light(camera.position));
         self.tick_model_sky_light(&mut encoder);
         let auto_exposure_effective = self.effective_auto_exposure_strength() > 0.0;
@@ -3181,9 +3192,10 @@ impl Renderer {
                         }
                     };
                     // r_tidewaterPonlaiReflection: the sea reflects Ponlai's seen panorama, as upstream's does.
+                    let lake_sky = self.scene_sky.sky(&self.ponlai_relight);
                     let sky = if self.ocean_settings.backend == 4 && self.ocean_settings.tidewater.ponlai_reflection {
                         self.scene_sky.sea_sky(&self.ponlai_relight)
-                    } else { self.scene_sky.sky(&self.ponlai_relight) };
+                    } else { lake_sky };
                     let first_native_surface_started = menu_scene_trace.then(Instant::now);
                     let native_prepare_started = perf_timing.then(Instant::now);
                     self.gpu_profiler.write_encoder_timestamp(&mut encoder, GpuPass::OceanPrepare, false);
@@ -3192,8 +3204,8 @@ impl Renderer {
                         jitter, frame_delta, self.taa_frame_index,
                         self.wireframe_mask & ui::wireframe::OCEAN != 0,
                         &pvs, self.ocean_extension_mask,
-                        self.camera_water_surface, sky, optical_volumes.as_ref().expect("active water volumes"),
-                        self.weather.fog.legacy_self_fog(), frame_time,
+                        self.camera_water_surface, sky, lake_sky.unwrap_or(sky), optical_volumes.as_ref().expect("active water volumes"),
+                        None, frame_time,
                         self.planar_reflection.active.then_some((&self.planar_reflection._color_array_view,
                             &self.planar_reflection._sampler, &self.planar_slot_history, &self.planar_reflection.depth_view)),
                         water_impacts(&self.weather.rain),
@@ -3258,9 +3270,19 @@ impl Renderer {
             if let Some(fog) = self.weather.fog.legacy_global_fog_params().filter(|_| !plan.legacy_fog_prepass) {
                 let depth = self.ocean.as_ref().filter(|_| fog_reads_water_copy)
                     .and_then(crate::ocean::OceanGpu::opaque_scene_depth).unwrap_or(&self.targets.depth_view);
+                let (color, depth_for_opaque, scale, exp2) = fog;
+                let curve = if exp2 { scene_depth_fog::CURVE_EXP2 } else { scene_depth_fog::CURVE_TABLE };
                 self.scene_depth_fog.prepare(&self.device, &self.queue, &mut self.pipeline_jobs,
                     flare_scene_format, self.msaa_samples, depth,
-                    self.ocean_enabled && !world.ocean_surfaces.is_empty(), view_proj, fog);
+                    self.ocean_enabled && !world.ocean_surfaces.is_empty(), view_proj,
+                    (color, depth_for_opaque, scale, curve));
+            }
+            // r_fogStrength above 0 in the Legacy modes. The water writes depth and
+            // takes this fog by its own distance, so always the scene's depth.
+            if let Some((color, strength)) = self.weather.fog.legacy_added_fog() {
+                self.added_depth_fog.prepare(&self.device, &self.queue, &mut self.pipeline_jobs,
+                    flare_scene_format, self.msaa_samples, &self.targets.depth_view, false, view_proj,
+                    (color, 1024.0, strength, scene_depth_fog::CURVE_ADDED));
             }
             if let Some(started) = menu_scene_checkpoint.take() {
                 rverbose!(2, "[MAP FIRST SCENE CHECKPOINT] scene entry -> sky/native ocean {:.1} ms", started.elapsed().as_secs_f64() * 1000.0);
@@ -3646,6 +3668,7 @@ impl Renderer {
                             && active_pipeline_variant.encodes(batch)
                     }))
                     || self.weather.fog.legacy_global_fog_active()
+                    || self.weather.fog.legacy_added_fog().is_some()
                     || self.source_rivers.visible()
                     || (self.river_surface.is_some() && !self.live_rivers.is_empty()));
             let resolve_target = if defer_scene_resolve { None } else { resolve_target };
@@ -3699,7 +3722,7 @@ impl Renderer {
             }
             // Expensive snow or sand ground: write the static occluders' depth
             // first, so covered ground is not shaded (world/ground_occluders.rs).
-            let ground_occluders = (self.surface_deformation.weather_ground()
+            let ground_occluders = ((self.surface_deformation.weather_ground() || self.surface_deformation.deep_snow())
                 && frame_ab & crate::renderer::frame_ab::GROUND_PREDRAW == 0
                 && !collision_world_only && !competitive_no_world
                 && !frame_probe.skip_primary_bsp && !frame_probe.primary_stage_only && !frame_probe.hide_bsp_props
@@ -5762,6 +5785,7 @@ impl Renderer {
                         && self.live_rivers.iter().any(|river| river.draw_enabled() && river.body_group().is_some() && fluid_drawn_as_water(&self.ninja_lava, &self.ninja_slime, river.kind())))
                         || (thick_medium_candidate && water.submerged_ready_for(flare_scene_format, self.msaa_samples, crate::renderer::depth_format())))
             }) {
+                self.debug_volumes.draw_rivers_under_water(&mut pass, &self.camera_bind_group);
                 drop(pass);
                 // Encoder endpoints: the river breaks the world pass anyway.
                 self.gpu_profiler.write_encoder_timestamp(&mut encoder, GpuPass::RiverDraw, false);
@@ -6010,6 +6034,35 @@ impl Renderer {
                         info.perf_encode_calls.draw = info.perf_encode_calls.draw.saturating_add(1);
                     }
                 }
+            }
+
+            // Added fog goes over the same geometry as the map's global fog.
+            if active_world_variant.is_none_or(|key| key.material_map_debug == 0)
+                && self.weather.fog.legacy_added_fog().is_some()
+            {
+                drop(pass);
+                let drawn = self.added_depth_fog.draw(&mut encoder, color_view,
+                    [self.targets._scene_texture.width(), self.targets._scene_texture.height()]);
+                if capture_api_calls && drawn {
+                    info.perf_encode_calls.render_passes += 2;
+                    info.perf_encode_calls.set_pipeline = info.perf_encode_calls.set_pipeline.saturating_add(1);
+                    info.perf_encode_calls.set_bind_group = info.perf_encode_calls.set_bind_group.saturating_add(1);
+                    info.perf_encode_calls.draw = info.perf_encode_calls.draw.saturating_add(1);
+                }
+                pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("JKA entity FX after added fog"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: color_view, depth_slice: None, resolve_target,
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &self.targets.depth_view,
+                        depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store }),
+                        stencil_ops: None,
+                    }),
+                    ..Default::default()
+                });
+                tile_cost::scissor(&mut pass, self.targets._scene_texture.width(), self.targets._scene_texture.height());
             }
 
             // Ground fog and smoke sprites: nothing after this writes depth, so
@@ -6660,7 +6713,7 @@ impl Renderer {
                         .all(|(cached, rendered)| cached.is_some_and(|c| c.generation == *rendered))),
                 self.sun_override, &self.shadow_resources._array_view,
                 &self.shadow_resources.sky_array_view,
-                map_cameras,
+                map_cameras, &self.shadow_resources.deep_snow,
             );
             self.gpu_profiler.write_encoder_timestamp(&mut encoder, GpuPass::CapsuleShadows, true);
         }
@@ -6683,7 +6736,7 @@ impl Renderer {
                 self.air_haze.over_water(&self.device, &self.queue, &mut encoder, crate::ocean::OpenWater { camera, plane, sky },
                     scene_output, &self.targets.depth_view, (render_width, render_height), haze_input);
             }
-        } else if plan.use_post && render_ocean && self.ocean_settings.backend == 4 {
+        } else if plan.use_post && render_ocean && self.tidewater_at_eye() {
             if optical_volumes.is_some() {
                 if let Some(ocean) = self.ocean.as_mut() {
                     ocean.tidewater_underwater(

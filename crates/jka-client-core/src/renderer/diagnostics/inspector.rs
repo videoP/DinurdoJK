@@ -1507,7 +1507,7 @@ impl Renderer {
         println!(
             "runtime: PBR={} POM={} clustered_lights={} dynamic_lights={} local_shadows={} cascaded_sun={} static_lightgrid={} hdr_lightgrid={} reflection_probes={}",
             self.pbr_enabled && PBR_PROFILE_MATERIALS,
-            self.pbr_enabled && PBR_PROFILE_PARALLAX_OCCLUSION,
+            self.pom_enabled && PBR_PROFILE_PARALLAX_OCCLUSION,
             self.point_lighting_enabled(),
             world.light_count,
             self.local_light_shadows_enabled,

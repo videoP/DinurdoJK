@@ -34,6 +34,53 @@ app_cvars! {
             }
         }]
     }
+    APP_S_LOWLATENCY {
+        runtime: CvarDef::new("s_lowLatency", "0", "0|1", "Keep as little sound queued at the device as it allows, so every sound is heard sooner (about 10 ms on a typical USB device). If the output runs dry it queues a little more by itself; if you hear crackle, turn this off. Restarts the sound system when changed.", CvarType::Bool, CvarFlags::ARCHIVE, LatchScope::None,
+            |_app: &App| CvarValue::Bool(jka_audio::audio::low_latency()),
+            |app, value| App::cvar_set_s_lowlatency(app, APP_S_LOWLATENCY.entry.name, &value.to_string()))
+            .with_text_setter(App::cvar_set_s_lowlatency, None),
+        config: CvarBinding {
+            load_audio: Some(|_settings, _, value| jka_audio::audio::set_low_latency(parse_bool(value).unwrap_or(false))),
+            archive: Some((27381, |_state| u8::from(jka_audio::audio::low_latency()).to_string())),
+            ..CvarBinding::NONE
+        },
+        implementations: [impl App {
+            fn cvar_set_s_lowlatency(&mut self, name: &str, value: &str) -> Result<(), String> {
+                let on = Self::parse_cvar_bool(name, value)?;
+                if on != jka_audio::audio::low_latency() {
+                    jka_audio::audio::set_low_latency(on);
+                    if self.game_session.as_ref().is_some_and(|session| session.sound_presenter.is_some()) {
+                        self.restart_sound_subsystem();
+                    }
+                    self.mark_config_dirty();
+                    self.publish_ui();
+                }
+                Ok(())
+            }
+        }]
+    }
+    APP_S_TRIMSILENCE {
+        runtime: CvarDef::new("s_trimSilence", "250", "0..1000", "Cutoff in ms: skip the silence at the start of stock wav and mp3 sound effects when it is no longer than this, so they are heard sooner. Sounds with a longer silence play whole. 0 is off, as the original game; the default 250 covers nearly every stock effect. Loops, music and emotes are not changed.", CvarType::Int { min: 0, max: 1000 }, CvarFlags::ARCHIVE, LatchScope::None,
+            |_app: &App| CvarValue::Int(jka_audio::audio::trim_silence() as _),
+            |app, value| App::cvar_set_s_trimsilence(app, APP_S_TRIMSILENCE.entry.name, &value.to_string()))
+            .with_text_setter(App::cvar_set_s_trimsilence, None),
+        config: CvarBinding {
+            load_audio: Some(|_settings, _, value| jka_audio::audio::set_trim_silence(value.trim().parse().unwrap_or(250))),
+            archive: Some((27382, |_state| jka_audio::audio::trim_silence().to_string())),
+            ..CvarBinding::NONE
+        },
+        implementations: [impl App {
+            fn cvar_set_s_trimsilence(&mut self, name: &str, value: &str) -> Result<(), String> {
+                let ms = (Self::parse_cvar_finite(name, value)?.round().max(0.0) as u32).min(jka_audio::audio::TRIM_SILENCE_MAX);
+                if ms != jka_audio::audio::trim_silence() {
+                    jka_audio::audio::set_trim_silence(ms);
+                    self.mark_config_dirty();
+                    self.publish_ui();
+                }
+                Ok(())
+            }
+        }]
+    }
     APP_S_WATERSOUNDS {
         runtime: CvarDef::new("s_waterSounds", "1", "0|1", "Enable enhanced water recordings and ambience. Off keeps stock water sounds.", CvarType::Bool, CvarFlags::ARCHIVE, LatchScope::None,
             |app: &App| CvarValue::Bool(app.audio.water_sounds.enabled),

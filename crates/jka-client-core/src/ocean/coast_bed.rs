@@ -44,7 +44,7 @@ pub struct Source {
     /// Fluid Ninja Coast bed patches (`super::ninja_coast`), built on request.
     ninja: Mutex<NinjaPatchState>,
     /// Built once, by the first bed tile the disk cache cannot supply.
-    ninja_geometry: std::sync::OnceLock<Result<Arc<jka_assets::bsp::bathymetry::Geometry>, String>>,
+    ninja_geometry: Arc<std::sync::OnceLock<Result<Arc<jka_assets::bsp::bathymetry::Geometry>, String>>>,
     /// Per-map bed tile files under `cache_directory`.
     ninja_disk: Mutex<NinjaDisk>,
     cache_directory: Option<std::path::PathBuf>,
@@ -89,12 +89,13 @@ pub struct CoastPatch {
 }
 impl Source {
     pub(super) fn bsp(&self) -> Arc<jka_assets::bsp::Bsp> { Arc::clone(&self.bsp) }
-    pub fn new(bsp: Arc<jka_assets::bsp::Bsp>, footprints: Footprints, cache_directory: Option<std::path::PathBuf>) -> Arc<Self> {
+    /// `same_map`: another source of this BSP, to share its geometry with.
+    pub fn new(bsp: Arc<jka_assets::bsp::Bsp>, footprints: Footprints, cache_directory: Option<std::path::PathBuf>, same_map: Option<&Self>) -> Arc<Self> {
         Arc::new(Self {
             bsp,
             footprints,
             ninja: Mutex::new(NinjaPatchState::default()),
-            ninja_geometry: std::sync::OnceLock::new(),
+            ninja_geometry: same_map.map(|source| Arc::clone(&source.ninja_geometry)).unwrap_or_default(),
             ninja_disk: Mutex::new(NinjaDisk::default()),
             cache_directory,
         })

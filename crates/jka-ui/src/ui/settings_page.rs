@@ -1948,12 +1948,15 @@ fn draw_detail(p: &mut Painter, v: &SettingsView, l: &Layout, d: Bounds) {
     } else if !item.help.is_empty() {
         y = lines(p, x, y, max, bottom, &item.help, size::BODY + 0.5, c.dim, 1.45) + 14.0 * s;
     }
-    if !item.cvar.is_empty() && y + 30.0 * s < bottom {
-        let tw = p.width(&item.cvar, size::SMALL);
+    // A row that writes several cvars names them all, one chip each.
+    for cvar in item.cvar.split_whitespace() {
+        if y + 30.0 * s >= bottom { break; }
+        let tw = p.width(cvar, size::SMALL);
         let chip = [x, y, tw + 22.0 * s, 26.0 * s];
         p.fill(chip, c.field);
         p.outline(chip, 1.0, alpha(c.amber, 0.35));
-        p.text_center(chip, &item.cvar, size::SMALL, c.amber);
+        p.text_center(chip, cvar, size::SMALL, c.amber);
+        y += 32.0 * s;
     }
 }
 

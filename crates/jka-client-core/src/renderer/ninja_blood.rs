@@ -67,7 +67,11 @@ struct BloodDraw {
     id: Option<u64>,
     field: BloodField,
     uniform: wgpu::Buffer,
-    group: Option<wgpu::BindGroup>,
+    /// One for each of the solver's two grids; `grid` is the one of the latest step.
+    groups: [Option<wgpu::BindGroup>; 2],
+    grid: usize,
+    /// In view with blood left to see, as of this frame's encode.
+    visible: bool,
     /// Clouds generate their proxy box in the vertex shader.
     mesh: Option<(wgpu::Buffer, u32)>,
     spare_mesh: Option<wgpu::Buffer>,
@@ -128,7 +132,7 @@ impl NinjaBloodState {
     }
     pub(in crate::renderer) fn has_clouds(&self) -> bool {
         self.wants_frame() && self.gpu.as_ref().is_some_and(|gpu| {
-            gpu.active_pipeline.is_some() && gpu.slots.iter().any(|slot| slot.id.is_some() && slot.mesh.is_none())
+            gpu.active_pipeline.is_some() && gpu.slots.iter().any(|slot| slot.id.is_some() && slot.visible && slot.mesh.is_none())
         })
     }
 
@@ -142,8 +146,8 @@ impl NinjaBloodState {
         let Some((_, surface, cloud)) = gpu.active_pipeline.and_then(|i| gpu.pipelines.get(i)) else { return false; };
         let pipeline = if clouds { cloud } else { surface };
         let mut drawn = false;
-        for slot in gpu.slots.iter().filter(|s| s.id.is_some() && s.mesh.is_none() == clouds) {
-            let Some(group) = slot.group.as_ref() else {
+        for slot in gpu.slots.iter().filter(|s| s.id.is_some() && s.visible && s.mesh.is_none() == clouds) {
+            let Some(group) = slot.groups[slot.grid].as_ref() else {
                 continue;
             };
             if !drawn {
@@ -240,7 +244,7 @@ impl Renderer {
                         // matching idle slots instead of restarting blood pools.
                         if previous.slots.iter().any(|slot| slot.id.is_some()) {
                             gpu.slots = previous.slots;
-                            for slot in &mut gpu.slots { slot.group = None; }
+                            for slot in &mut gpu.slots { slot.groups = [None, None]; }
                         }
                     }
                     state.gpu = Some(gpu);
@@ -319,12 +323,17 @@ impl Renderer {
             }
             gpu.poll_grow();
             let mut missing = [0usize; 2];
+            // Shared by every field that steps this frame, and not opened when none does.
+            let mut pass: Option<wgpu::ComputePass<'static>> = None;
+            let mut open = || encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("Ninja blood fields"), timestamp_writes: None,
+            }).forget_lifetime();
             for pool in scene.pools.iter() {
                 let slot = if let Some(i) = gpu.slots.iter().position(|s| s.id == Some(pool.id)) {
                     &mut gpu.slots[i]
                 } else if let Some(i) = gpu.slots.iter().position(|s| s.id.is_none() && s.field.high_quality() == pool.seed.high_quality) {
                     let slot = &mut gpu.slots[i];
-                    slot.field.restart(&self.device, encoder, pool.seed)?;
+                    slot.field.restart(pass.get_or_insert_with(&mut open), pool.seed)?;
                     slot.assign(&self.device, &self.queue, pool);
                     slot
                 } else {
@@ -335,6 +344,7 @@ impl Renderer {
                     missing[usize::from(pool.seed.high_quality)] += 1;
                     continue;
                 };
+                slot.visible = false;
                 let previous = slot.last_ms.replace(scene.time_ms);
                 let motion = pool.motion.as_ref()
                     .filter(|(time, _)| previous.is_some() && slot.motion_ms != Some(*time));
@@ -344,6 +354,8 @@ impl Renderer {
                 let new_stamps = pool.stamps.len() > slot.stamp_count
                     || pool.smears.len() > slot.smear_count;
                 let need_ink = atlas_seed || new_trails || new_stamps;
+                // Solved until nothing of it shows, a field waits for new ink. Clouds and films end by their age.
+                if pool.liquid.is_none() && !need_ink && slot.field.faded() { continue; }
                 // Do not treat a fixed number of solver ticks as physical
                 // drying. Older stains may still be moved by new foot contact;
                 // the simulation coasts only when disturbed, then idles.
@@ -357,7 +369,7 @@ impl Renderer {
                     // Upload only the new ink's rect plus the rect inked last
                     // time (now zero), instead of clearing/uploading 512².
                     let mut drawn = None;
-                    let upload = if need_ink {
+                    let upload = if need_ink && slot.field.step_due(delta) {
                         let atlas = gpu.atlas.as_ref().filter(|_| pool.liquid.is_none());
                         drawn = ink::fill(&mut gpu.scratch, pool, atlas, atlas_seed,
                             slot.trail_count, slot.stamp_count, slot.smear_count);
@@ -369,7 +381,7 @@ impl Renderer {
                         bytes: &gpu.upload, origin: [x0, y0], size: [x1 - x0, y1 - y0],
                     });
                     if slot.field.encode(
-                        &self.queue, encoder, delta,
+                        &self.queue, { let (pass, open) = (&mut pass, &mut open); move || pass.get_or_insert_with(open) }, delta,
                         motion.map_or(&[][..], |(_, motions)| motions.as_slice()),
                         ink_input,
                         atlas_seed || !pool.seeded_impact,
@@ -388,22 +400,12 @@ impl Renderer {
                     }
                 }
                 let outputs = slot.field.outputs();
-                let Some(vd) = outputs.velocity_density else {
+                let Some((grid, density)) = outputs.velocity_density else {
                     continue;
                 };
-                if slot.group.is_none() {
-                    let validation = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
-                    let memory = self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-                    let group = liquid_group(&self.device, &gpu.layout, &slot.uniform, vd, &gpu.sampler);
-                    resolve_scopes(memory, validation)?;
-                    slot.group = Some(group);
-                }
                 let render_vector =
                     |v: [f32; 3]| Vec3::from_array(crate::scene::render_position(v));
                 let centre = render_vector(pool.origin);
-                let lighting = light_grid
-                    .and_then(|g| super::sample_entity_classic_light(g, pool.origin, relight))
-                    .unwrap_or_default();
                 let wetness = 1.0 - (scene.time_ms.saturating_sub(pool.last_ink_ms).max(0) as f32
                     / 10_000.0).clamp(0.0, 1.0);
                 let liquid = pool.liquid.map_or([0.0; 4], |liquid| [
@@ -412,6 +414,27 @@ impl Renderer {
                 ]);
                 let cloud_radius = (7.0 + 16.0 * liquid[0].sqrt()) * (0.75 + pool.seed.point_size_cm / 85.0);
                 let cloud_height = 0.7 * cloud_radius;
+                // Surface meshes reach half the field to each side and up to 6 units (and the 0.15 lift) off its plane.
+                let half = if slot.mesh.is_none() { Vec3::new(cloud_radius, cloud_height, cloud_radius) } else {
+                    let [w, h, _] = gpu.desc.extent_cm.map(|cm| 0.5 * cm / crate::ninja_fire_debug::CM_PER_MAP_UNIT);
+                    render_vector(pool.tangent.to_array()).abs() * w + render_vector(pool.bitangent.to_array()).abs() * h
+                        + Vec3::splat(7.0)
+                };
+                slot.distance2 = camera.position.distance_squared(centre);
+                if !super::lighting::local_shadows::aabb_intersects_clip_frustum(
+                    (centre - half).to_array(), (centre + half).to_array(), view_proj) { continue; }
+                slot.visible = true;
+                slot.grid = grid;
+                if slot.groups[grid].is_none() {
+                    let validation = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+                    let memory = self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+                    let group = liquid_group(&self.device, &gpu.layout, &slot.uniform, density, &gpu.sampler);
+                    resolve_scopes(memory, validation)?;
+                    slot.groups[grid] = Some(group);
+                }
+                let lighting = light_grid
+                    .and_then(|g| super::sample_entity_classic_light(g, pool.origin, relight))
+                    .unwrap_or_default();
                 let u = BloodUniform {
                     view_proj: view_proj.to_cols_array_2d(),
                     tangent: render_vector(pool.tangent.to_array())
@@ -438,7 +461,6 @@ impl Renderer {
                     sun_directed: (Vec3::from_array(lighting.sun_directed) / 255.0).extend(0.0).to_array(),
                     sun_direction: Vec3::from_array(lighting.sun_direction).extend(0.0).to_array(),
                 };
-                slot.distance2 = camera.position.distance_squared(centre);
                 self.queue
                     .write_buffer(&slot.uniform, 0, bytemuck::bytes_of(&u));
             }
@@ -714,7 +736,7 @@ impl BloodDraw {
         });
         let spare_mesh = Some(Self::mesh_buffer(device, WARM_MESH_BYTES));
         resolve_scopes(memory, validation)?;
-        Ok(Self { id: None, field, uniform, group: None, mesh: None, spare_mesh,
+        Ok(Self { id: None, field, uniform, groups: [None, None], grid: 0, visible: false, mesh: None, spare_mesh,
             last_ms: None, motion_ms: None, coast_ticks: SEED_TICKS, seeded: false,
             trail_count: 0, stamp_count: 0, smear_count: 0, ink_rect: None, distance2: 0.0 })
     }
@@ -745,7 +767,7 @@ impl BloodDraw {
         self.trail_count = 0;
         self.stamp_count = 0;
         self.smear_count = 0;
-        // Keep ink_rect: the next ink upload zeros the previous rectangle.
-        self.group = None;
+        // Keep ink_rect: the next ink upload zeros the previous rectangle. The groups too: same buffer and grids.
+        self.visible = false;
     }
 }

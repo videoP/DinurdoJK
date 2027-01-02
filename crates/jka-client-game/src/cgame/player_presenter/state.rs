@@ -513,6 +513,7 @@ impl PlayerPresenter {
 
     pub fn set_force_rage_style(&mut self, style: i32) {
         self.force_rage_style = style.clamp(0, 1);
+        crate::ninja_fire_debug::set_rage_flames(self.force_rage_style != 0);
         if self.force_rage_style == 0 {
             self.rage_pulses.clear();
             self.rage_flames.clear();

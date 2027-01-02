@@ -5,6 +5,7 @@
 pub mod camera;
 pub mod draw;
 pub mod effects;
+pub mod frame_scheduler;
 pub mod color;
 pub mod coordinates;
 pub mod light;

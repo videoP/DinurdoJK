@@ -510,7 +510,7 @@ mod tests {
 
     #[test]
     fn conditional_video_restarts_are_registered_with_the_cvar() {
-        for name in ["r_ocean", "r_oceanType", "r_grass", "r_md3AutoLod", "r_bspModelLod", "r_gpuDriven", "r_ext_compress_textures"] {
+        for name in ["r_ocean", "r_oceanType", "r_grass", "r_md3AutoLod", "r_bspModelLod", "r_gpuDriven", "r_ext_compress_textures", "r_relief", "r_reliefSource"] {
             assert!(cvar_registry().find(name).unwrap().restart_required.is_some(), "{name}");
         }
     }

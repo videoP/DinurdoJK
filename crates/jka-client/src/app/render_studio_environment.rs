@@ -255,6 +255,7 @@ impl App {
         v.snow_flake_batch = d.snow_flake_batch;
         v.snow_flake_density = d.snow_flake_density;
         v.snow_ground = d.snow_ground;
+        v.deep_snow_material = d.deep_snow_material;
         v.snow_ground_color = d.snow_ground_color;
         v.snow_weather_light = d.snow_weather_light;
         v.snow_sky_contribution = d.snow_sky_contribution;

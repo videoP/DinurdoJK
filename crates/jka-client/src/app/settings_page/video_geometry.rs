@@ -52,39 +52,48 @@ impl App {
             &v.lod_curve_error.to_string());
         rows.preset_key(R::Video(u::VIDEO_ROW_PATCH_LOD_ERROR));
 
-        rows.section("Heightmap meshing");
-        let hmm_mode = self.cv("r_hmm");
-        let hmm_off = hmm_mode == "0";
-        rows.cvar_dropdown("Heightmap meshing (HMM)",
-            "Tesseract-style real displaced geometry, streamed near the camera on eligible opaque BSP surfaces. Authored uses existing height maps; Automatic also generates height from diffuse textures. Independent of PBR and does not change gameplay collision. Applies with the pending renderer update or the next map load.",
-            "r_hmm", &[("0", "Off"), ("1", "Authored"), ("2", "Automatic")], &hmm_mode);
+        rows.section("Texture Relief");
+        rows.cvar_dropdown("Relief method",
+            "Gives flat map textures real depth. Works with and without PBR, and never changes collision.",
+            "r_relief", &[("0", "Off"), ("1", "Parallax"), ("2", "Mesh")], &v.relief.to_string());
+        rows.append_help(&super::video::modes(&[
+            ("Parallax", "Shifts the texture so it looks deep. The surface and its edges stay flat."),
+            ("Mesh", "Builds real bumps out of triangles near the camera. Turning it on reloads the map."),
+        ]));
         rows.pending_key("hmm");
         rows.subsettings(|rows| {
-            rows.cvar_dropdown("HMM algorithm",
-                "Mesh construction method. Original Tesseract is the default; other methods simplify or reconstruct structural features. Applies with the pending renderer update or the next map load.",
-                "r_hmmAlgorithm", &[("0", "Original Tesseract"), ("1", "Simplify"), ("2", "Ribs and bevels"),
-                    ("3", "Feature-aligned"), ("4", "Regularized shapes"), ("5", "Primitive prior")],
-                &self.cv("r_hmmAlgorithm"));
-            rows.disable_last(hmm_off);
-            rows.cvar_choice("HMM quality",
-                "Source mesh quality: quarter, half or full triangle budget, with corresponding error thresholds. Applies with the pending renderer update or the next map load.",
-                "r_hmmQuality", &[("0", "Low"), ("1", "Medium"), ("2", "High")], &self.cv("r_hmmQuality"));
-            rows.disable_last(hmm_off);
-            rows.cvar_slider("HMM strength",
-                "Global displacement scale. 1 is the original material relief, 0 is flat. Applies with the pending renderer update or the next map load.",
-                "r_hmmGlobalScale", self.cv_f("r_hmmGlobalScale"), 0.0, 8.0, 0.01);
-            rows.defer_last();
-            rows.disable_last(hmm_off);
-            rows.cvar_slider("HMM distance",
-                "Maximum relief draw distance in world units. 0 draws no relief. Changes immediately; click the value to enter an exact distance.",
-                "r_hmmDistance", self.cv_f("r_hmmDistance"), 0.0, 1_000_000.0, 1.0);
-            rows.logarithmic_last();
-            rows.disable_last(hmm_off);
-            rows.cvar_slider("HMM fade distance",
-                "Distance in world units over which relief fades to zero before the maximum draw distance. 0 cuts off sharply. Changes immediately; click the value to enter an exact distance.",
-                "r_hmmFadeDistance", self.cv_f("r_hmmFadeDistance"), 0.0, 1_000_000.0, 1.0);
-            rows.logarithmic_last();
-            rows.disable_last(hmm_off);
+            rows.cvar_choice("Relief source",
+                "Authored uses only the height maps that come with textures; other textures stay flat. Authored + generated also makes heights from the texture itself where there is no height map.",
+                "r_reliefSource", &[("0", "Authored"), ("1", "Authored + generated")], &v.relief_source.to_string());
+            rows.pending_key("hmm");
+            rows.disable_last(v.relief == 0);
+            if v.parallax_relief() {
+                rows.cvar_slider("Relief strength",
+                    "Depth of the parallax. 1 is the depth set by the material, 0 is flat. Changes immediately.",
+                    "r_parallaxScale", v.parallax_scale, 0.0, 4.0, 0.05);
+            }
+            if v.relief == 2 {
+                rows.cvar_slider("Relief strength",
+                    "Height of the bumps. 1 is the original material relief, 0 is flat. Nearby meshes are rebuilt when you release the slider, without a reload.",
+                    "r_hmmGlobalScale", v.hmm_scale, 0.0, 8.0, 0.01);
+                rows.defer_last();
+                rows.cvar_choice("Mesh quality",
+                    "Quarter, half or full triangle budget, with corresponding error thresholds. Applies with the pending renderer update or the next map load.",
+                    "r_hmmQuality", &[("0", "Low"), ("1", "Medium"), ("2", "High")], &self.cv("r_hmmQuality"));
+                rows.cvar_dropdown("Mesh algorithm",
+                    "How the mesh is built. Original Tesseract is the default; other methods simplify or reconstruct structural features. Applies with the pending renderer update or the next map load.",
+                    "r_hmmAlgorithm", &[("0", "Original Tesseract"), ("1", "Simplify"), ("2", "Ribs and bevels"),
+                        ("3", "Feature-aligned"), ("4", "Regularized shapes"), ("5", "Primitive prior")],
+                    &self.cv("r_hmmAlgorithm"));
+                rows.cvar_slider("Mesh distance",
+                    "Maximum relief draw distance in world units. 0 draws no relief. Changes immediately; click the value to enter an exact distance.",
+                    "r_hmmDistance", v.hmm_distance, 0.0, 1_000_000.0, 1.0);
+                rows.logarithmic_last();
+                rows.cvar_slider("Mesh fade distance",
+                    "Distance in world units over which relief fades to zero before the maximum draw distance. 0 cuts off sharply. Changes immediately; click the value to enter an exact distance.",
+                    "r_hmmFadeDistance", v.hmm_fade_distance, 0.0, 1_000_000.0, 1.0);
+                rows.logarithmic_last();
+            }
         });
 
         rows.section("Models");
@@ -93,7 +102,7 @@ impl App {
             "cg_emoteEffects", v.emote_effects);
         rows.switch(step(u::VIDEO_ROW_DRAW_MAP_MODELS, usize::from(v.draw_map_models)), "Map models",
             "MD3 props placed by map entities. Draws misc_model_* and func_static models. Off removes them for a cleaner or faster view. Brush models such as doors and platforms are controlled by Inline BSP models below; static BSP geometry is unaffected.",
-            "", v.draw_map_models);
+            "r_drawMapModels", v.draw_map_models);
         rows.reset_by(if d.draw_map_models { "On" } else { "Off" }, VideoId::Reset(R::Video(u::VIDEO_ROW_DRAW_MAP_MODELS)));
         rows.cvar_switch("Static MD3 PVS bounds fallback (A/B)",
             "Recovers wall props culled by origin PVS. OpenJK #1358, BSP/map misc_model_static props only. Off = legacy origin PVS; on = also test the cached rotated/scaled model bounds centre. Changes immediately, with or without the static MD3 BVH; no server entity/mover changes.",

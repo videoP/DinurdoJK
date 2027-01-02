@@ -347,7 +347,7 @@ impl App {
     }
 
     pub(in crate::app) fn set_fog_strength(&mut self, strength: f32) {
-        self.video.fog_strength = strength.clamp(0.0, ui::MAX_FOG_STRENGTH);
+        self.video.fog_strength = strength.clamp(ui::MIN_FOG_STRENGTH, ui::MAX_FOG_STRENGTH);
         self.sync_post_effects();
         self.mark_config_dirty();
         self.publish_ui();
@@ -1004,6 +1004,7 @@ impl App {
             snow_drift: self.video.snow_drift,
             snow_fog: self.video.snow_fog,
             snow_ground: self.video.snow_ground,
+            deep_snow_material: self.video.deep_snow_material,
             snow_weather_light: self.video.snow_weather_light,
             snow_sky_contribution: self.video.snow_sky_contribution,
             snow_ground_color: self.video.snow_ground_color,
@@ -1127,6 +1128,13 @@ impl App {
         self.render_command(RenderCommand::SetLocalLightShadows(
             self.video.local_light_shadows,
         ));
+    }
+
+    /// Texture relief method and its live strengths and distances.
+    pub(in crate::app) fn sync_relief(&self) {
+        self.render_command(RenderCommand::SetPom(self.video.parallax_relief()));
+        self.render_command(RenderCommand::SetParallaxScale(self.video.parallax_scale));
+        self.render_command(RenderCommand::SetHmmRelief(self.video.hmm_relief()));
     }
 
     pub(in crate::app) fn sync_pbr(&self) {
@@ -1284,19 +1292,14 @@ impl App {
             }
             ui::VIDEO_ROW_GEN_NORMAL_MAPS => {
                 self.latched_console_cvars.remove("r_gennormalmaps");
-                self.video.gen_normal_maps = !self.video.gen_normal_maps;
+                self.video.gen_normal_maps =
+                    (i32::from(self.video.gen_normal_maps) + direction).rem_euclid(3) as u8;
                 self.mark_config_dirty();
                 if self.map_prepare_restart_required() {
                     self.console_status =
                         "GENERATED NORMAL MAPS: PRESS APPLY VIDEO SETTINGS OR RUN VID_RESTART"
                             .into();
                 }
-            }
-            ui::VIDEO_ROW_POM => {
-                // r_pom is a live/session-only cvar, not an archived video setting.
-                self.video.pom = !self.video.pom;
-                self.render_command(RenderCommand::SetPom(self.video.pom));
-                self.console_status = format!("PARALLAX OCCLUSION MAPPING: {}", if self.video.pom { "ON" } else { "OFF" });
             }
             ui::VIDEO_ROW_PBR_CUBEMAPS => {
                 self.video.pbr_cubemaps = !self.video.pbr_cubemaps;
@@ -2000,12 +2003,28 @@ impl App {
         self.publish_ui();
     }
 
+    /// Players push the lakes, which beside or instead of a High sea is a matter of the map.
+    pub(in crate::app) fn lake_wakes_wanted(&self) -> bool {
+        let ocean = &self.video.ocean_settings;
+        let lakes = match ocean.backend {
+            3 => true,
+            4 => self.map_has_water(crate::ocean::water_kind::WaterKind::Fresh),
+            _ => false,
+        };
+        self.video.water_wake == 2 && self.video.ocean && lakes && ocean.interaction && ocean.interaction_strength > 0.0
+    }
+
+    pub(in crate::app) fn map_has_water(&self, kind: crate::ocean::water_kind::WaterKind) -> bool {
+        self.map_water_bodies.iter().any(|body| body.kind == kind)
+    }
+
     pub(in crate::app) fn commit_ocean_settings(&mut self) {
+        let lake_wakes = self.lake_wakes_wanted();
         if let Some(session) = self.game_session.as_mut() {
             if self.video.ocean_settings.marine_fish <= 0.0 {
                 if let Some(sound) = session.sound_presenter.as_mut() { sound.stop_marine_sounds(); }
             }
-            session.lake_wakes_enabled = self.video.water_wake == 2 && self.video.ocean && self.video.ocean_settings.backend == 3 && self.video.ocean_settings.interaction && self.video.ocean_settings.interaction_strength > 0.0;
+            session.lake_wakes_enabled = lake_wakes;
             session.ocean_ninja_enabled = jka_ninja::INCLUDED && self.video.ocean && self.video.ocean_settings.ninja_wake_requested();
             session.ocean_interaction_enabled = self.video.ocean
                 && self.video.ocean_settings.interaction && self.video.water_wake == 2;
@@ -2300,8 +2319,9 @@ impl App {
             }
             ui::ENV_ROW_OCEAN => {
                 self.video.ocean = !self.video.ocean;
+                let lake_wakes = self.lake_wakes_wanted();
                 if let Some(session) = self.game_session.as_mut() {
-                    session.lake_wakes_enabled = self.video.water_wake == 2 && self.video.ocean && self.video.ocean_settings.backend == 3 && self.video.ocean_settings.interaction && self.video.ocean_settings.interaction_strength > 0.0;
+                    session.lake_wakes_enabled = lake_wakes;
                     session.ocean_ninja_enabled = jka_ninja::INCLUDED && self.video.ocean && self.video.ocean_settings.ninja_wake_requested();
                     session.ocean_interaction_enabled = self.video.ocean
                 && self.video.ocean_settings.interaction && self.video.water_wake == 2;

@@ -359,7 +359,7 @@ impl Renderer {
 
         let samples = self.msaa_samples;
         if self.world.is_some()
-            && self.wireframe_mask & (ui::wireframe::MAP | ui::wireframe::ENTITIES) != 0
+            && self.wireframe_mask & (ui::wireframe::MAP | ui::wireframe::ENTITIES | ui::wireframe::RELIEF) != 0
         {
             for cull in [CullMode::None, CullMode::Front, CullMode::Back] {
                 let slot = wireframe_cull_slot(cull);
@@ -392,8 +392,8 @@ impl Renderer {
             .world
             .as_ref()
             .map(|world| world.active_pipeline_variant);
-        let deformation_wireframe = (self.wireframe_mask & ui::wireframe::DEFORMATION != 0
-            && has_deformation)
+        let deformation_wireframe = (self.wireframe_mask & ui::wireframe::DEFORMATION != 0 && has_deformation
+            || self.wireframe_mask & ui::wireframe::SNOW != 0 && self.deep_snow.is_some())
             .then_some(active_key)
             .flatten();
         for variant in deformation_wireframe {
@@ -500,7 +500,8 @@ impl Renderer {
 
     pub(in crate::renderer) fn world_shader_variant_key(&self) -> WorldShaderVariantKey {
         let source_map = self.world.as_ref().is_some_and(|world| world.source_map);
-        self.world_shader_variant_key_for_map(source_map, self.cascaded_shadows_enabled, self.map_has_lamps())
+        self.world_shader_variant_key_for_map(source_map, self.cascaded_shadows_enabled, self.map_has_lamps(),
+            self.world.as_ref().is_none_or(|world| world.has_height_maps))
     }
 
     /// Lamp shadows have no source on a map without lights.
@@ -514,7 +515,10 @@ impl Renderer {
         source_map: bool,
         sun_shadows: bool,
         has_lamps: bool,
+        has_height_maps: bool,
     ) -> WorldShaderVariantKey {
+        // Without PBR, a map that has no height map keeps its classic shaders.
+        let parallax = self.pom_enabled && (self.pbr_enabled || has_height_maps) && PBR_PROFILE_PARALLAX_OCCLUSION;
         let lamp_shadows = self.baked_local_shadows && has_lamps;
         let legacy_dlights = self.dynamic_lights_mode == DynamicLightsMode::Legacy;
         let vertex_dlights = self.dynamic_lights_mode == DynamicLightsMode::Vertex;
@@ -534,13 +538,11 @@ impl Renderer {
             material_map_debug,
             jk2_legacy_color: self.jk2_legacy_color,
             pbr: self.pbr_enabled && PBR_PROFILE_MATERIALS,
-            pom: self.pbr_enabled && self.pom_enabled && PBR_PROFILE_PARALLAX_OCCLUSION,
+            pom: parallax,
             pbr_shared_material_eval: self.pbr_enabled && PBR_PROFILE_SHARED_MATERIAL_EVAL,
             pbr_shared_tangent_frame: self.pbr_enabled && PBR_PROFILE_SHARED_TANGENT_FRAME,
-            pom_mip_aware: self.pbr_enabled && self.pom_enabled && PBR_PROFILE_POM_MIP_AWARE,
-            pom_adaptive_steps: self.pbr_enabled
-                && self.pom_enabled
-                && PBR_PROFILE_POM_ADAPTIVE_STEPS,
+            pom_mip_aware: parallax && PBR_PROFILE_POM_MIP_AWARE,
+            pom_adaptive_steps: parallax && PBR_PROFILE_POM_ADAPTIVE_STEPS,
             pbr_companion_sampler: self.pbr_enabled && PBR_PROFILE_COMPANION_SAMPLER_TRILINEAR,
             pbr_vertex_lightgrid: self.pbr_enabled && PBR_PROFILE_VERTEX_LIGHTGRID,
             point_lights,
@@ -588,6 +590,8 @@ impl Renderer {
             water_caustics: !debug_maps && self.water_caustics_active(),
             seabed: !debug_maps && self.seabed_active(),
             deep_snow: !debug_maps && self.deep_snow.is_some(),
+            deep_snow_material: !debug_maps && self.surface_deformation.deep_snow(),
+            ground_crust: self.surface_deformation.weather_crust(),
             tidewater_lighting: self.ocean_enabled && !debug_maps && self.ocean.as_ref().and_then(crate::ocean::OceanGpu::tidewater_lighting).is_some(),
             planar_debug: self.planar_reflection_debug_mode != PlanarReflectionDebugMode::Off,
             deluxe: self.deluxe_shader_enabled(),
@@ -642,7 +646,7 @@ impl Renderer {
     /// surfaces, so a map without any keeps all of it compiled out.
     pub(in crate::renderer) fn surface_deformation_shader_needed(&self) -> bool {
         (self.map_has_snow_surfaces && self.surface_deformation.mode() != FootprintMode::Off)
-            || self.surface_deformation.weather_ground()
+            || self.surface_deformation.weather_ground() || self.surface_deformation.deep_snow()
     }
 
     /// r_footprints. The persistent Snowflow field is only allocated while
@@ -661,14 +665,27 @@ impl Renderer {
     /// JKA snow weather paints exposed ground with the composite receiver; the
     /// world variant follows through `surface_deformation_shader_needed`.
     pub(in crate::renderer) fn set_weather_snow_ground(&mut self, enabled: bool) {
-        if self.surface_deformation.set_weather_ground(&self.queue, enabled) {
-            // The surface bind groups switch between Snowflow and Ninja views
-            // with the effective mode even when the sim already ran for drift.
-            self.sync_surface_deformation_resources();
-            if let Some(mut world) = self.world.take() {
-                self.rebuild_world_surface_bind_groups(&mut world);
-                self.world = Some(world);
-            }
+        if self.surface_deformation.set_weather_ground(&self.queue, enabled) { self.rebind_snow_ground(); }
+    }
+
+    /// The weather's snow is wobble-fx's (`r_snowGround 2`).
+    pub(in crate::renderer) fn set_weather_snow_crust(&mut self, crust: bool) {
+        if self.surface_deformation.set_weather_crust(&self.queue, crust) { self.rebind_snow_ground(); }
+    }
+
+    /// `r_deepSnowMaterial` on a map with deep snow.
+    pub(in crate::renderer) fn sync_deep_snow_material(&mut self) {
+        let wanted = self.deep_snow.is_some() && self.ninja_snow_volume.deep_material;
+        if self.surface_deformation.set_deep_snow(&self.queue, wanted) { self.rebind_snow_ground(); }
+    }
+
+    fn rebind_snow_ground(&mut self) {
+        // The surface bind groups switch between Snowflow and Ninja views
+        // with the effective mode even when the sim already ran for drift.
+        self.sync_surface_deformation_resources();
+        if let Some(mut world) = self.world.take() {
+            self.rebuild_world_surface_bind_groups(&mut world);
+            self.world = Some(world);
         }
     }
 
@@ -686,7 +703,7 @@ impl Renderer {
         let snow = self.surface_deformation_shader_needed();
         let ninja = self.surface_deformation.mode().ninja_profile();
         let changed = self.surface_deformation.set_field_enabled(&self.device, snow && ninja.is_none());
-        let profile = ninja.filter(|_| snow);
+        let profile = ninja.filter(|_| snow && !self.surface_deformation.without_ninja());
         let profile = profile.map(|profile| self.surface_deformation.level_profile(profile));
         let ninja_changed = self.surface_deformation.set_ninja_enabled(
             &self.device,
@@ -822,6 +839,8 @@ impl Renderer {
                     || (key.water_caustics != water_caustics && key.material_map_debug == 0)
                     || key.seabed != seabed
                     || key.deep_snow != deep_snow
+                    || key.deep_snow_material != (deep_snow && self.surface_deformation.deep_snow())
+                    || key.ground_crust != self.surface_deformation.weather_crust()
                     || key.tidewater_lighting != (self.material_map_debug == 0 && self.ocean.as_ref().and_then(crate::ocean::OceanGpu::tidewater_lighting).is_some())
                     || key.cached_world_gi != cached_world_gi
                     || key.live_gi != live_gi

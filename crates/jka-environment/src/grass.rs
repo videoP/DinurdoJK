@@ -124,7 +124,7 @@ struct GrassGlobals {
     weather_wind: [f32; 4],
     /// x: relighting mode (0 = authored), yzw: fully realtime RGB ambient.
     relight: [f32; 4],
-    /// Self-applied Legacy fog (FogSystem::legacy_self_fog): linear RGB, depthForOpaque.
+    /// Self-applied Legacy fog: linear RGB, depthForOpaque.
     /// Owned by `set_legacy_fog`; environment updates never write these fields.
     legacy_fog_color_depth: [f32; 4],
     /// x: 0 off, 1 authored global EXP2, 2 manual; y: self-fog strength scale;

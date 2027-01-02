@@ -20,6 +20,10 @@ const POLL_INTERVAL: Duration = Duration::from_millis(100);
 const REQUIRED_STEADY_SAMPLES: u32 = 4;
 /// About ten seconds: what still moves then is the river's own rapids.
 const RESTLESS_SAMPLES: u32 = 10;
+/// A river that takes this long to get steady is reported without r_riverDebug (about a minute).
+const SLOW_SAMPLES: u32 = 60;
+/// A river that is not steady by then (about two minutes) never will be.
+const MAX_SAMPLES: u32 = 120;
 /// A new flow rests once the amount of water has held for about 30 seconds.
 const REST_SAMPLES: u32 = 35;
 /// Water that was at rest before only has to lose the ripples of what touched it.
@@ -207,6 +211,26 @@ pub(super) struct Probe {
     levels: Levels,
     last_touch: Option<Instant>,
     authored_reference: Option<(f64, f64)>,
+    inflow: Option<Inflow>,
+}
+
+/// A source above its drain pours whatever it is allowed to, and no fixed rate suits every stream: too much fills
+/// the low end like a bath, too little leaves a trickle. So its rate follows the water the river holds.
+struct Inflow {
+    /// Share of the sources' full rate.
+    rate: f32,
+    /// Water in the river over the map's own amount: wanted, and in the last sample.
+    wanted: f64,
+    last: Option<f64>,
+}
+
+impl Inflow {
+    fn sample(&mut self, volume: f64) {
+        // Where the water is heading, not where it is: a river answers late.
+        let heading = volume + 10.0 * (volume - self.last.replace(volume).unwrap_or(volume));
+        let change = (-0.5 * (heading - self.wanted).clamp(-1.0, 1.0)).exp();
+        self.rate = (self.rate * change as f32).clamp(0.02, 1.0);
+    }
 }
 
 impl Probe {
@@ -246,7 +270,7 @@ impl Probe {
             readback_state: Readback::Idle, sampled: field.identity(), has_snapshot: false, discard_pending: false,
             last_sample: now, last_poll: now, last_sim_seconds: 0.0,
             consecutive: 0, samples: 0, goal, required: required(goal),
-            spell: None, levels: Levels::default(), last_touch: None, authored_reference: None,
+            spell: None, levels: Levels::default(), last_touch: None, authored_reference: None, inflow: None,
         }
     }
 
@@ -311,12 +335,21 @@ impl Probe {
         self.authored_reference = Some((wet, depth_sum_cm));
     }
 
+    /// Keep the river at `wanted` times the map's own water from now on. Returns the sources' rate (0-1).
+    pub(super) fn regulate(&mut self, wanted: f64) -> f32 {
+        let inflow = self.inflow.get_or_insert(Inflow { rate: 1.0, wanted, last: None });
+        inflow.wanted = wanted;
+        inflow.rate
+    }
+
     /// Steps done and in total: the first snapshot, then the steady samples in a row.
     pub(super) fn progress(&self) -> (u32, u32) {
         (u32::from(self.has_snapshot) + self.consecutive, 1 + REQUIRED_STEADY_SAMPLES)
     }
 
     pub(super) fn goal(&self) -> Goal { self.goal }
+
+    pub(super) fn hopeless(&self) -> bool { self.goal == Goal::Solved && self.samples >= MAX_SAMPLES }
 
     /// Comparisons with the old flow are void. Reuse the probe allocation and
     /// drain any outstanding async map without counting it.
@@ -350,7 +383,7 @@ impl Probe {
     /// Poll only occasionally and never Wait. Called each render frame; async
     /// callbacks complete as WGPU is polled normally. Returns an event exactly
     /// when the sample streak reaches the goal.
-    pub(super) fn poll(&mut self, device: &wgpu::Device, field: Field<'_>, solve_speed: f32, debug: u8) -> Option<Event> {
+    pub(super) fn poll(&mut self, device: &wgpu::Device, field: Field<'_>, solve_speed: f32, river: u64, debug: u8) -> Option<Event> {
         let readback = &self.storage.as_ref()?.readback;
         if matches!(&self.readback_state, Readback::Copied) {
             let (tx, rx) = mpsc::channel();
@@ -403,6 +436,9 @@ impl Probe {
             metrics.water_depth_sum_cm += depth;
         }
         self.samples += 1;
+        if let (Some(inflow), Some((_, authored))) = (&mut self.inflow, self.authored_reference) {
+            inflow.sample(metrics.water_depth_sum_cm / authored.max(1.0));
+        }
         self.levels = Levels(blocks.iter().enumerate()
             .filter(|(_, block)| block[2] > 0.0)
             .map(|(i, block)| (field.block_position(i), [block[4], block[5]]))
@@ -418,16 +454,20 @@ impl Probe {
         if !qualifies || self.spell.is_none() { self.spell = Some(now); }
         let done = self.consecutive >= self.required
             && (self.goal == Goal::Solved || self.last_touch.is_none_or(|t| t.elapsed() >= RIPPLE_TIME));
-        if debug > 0 {
+        let slow = self.goal == Goal::Solved && self.samples % SLOW_SAMPLES == 0;
+        if debug > 0 || slow {
             let mean_depth = metrics.depth_change_cm / metrics.wet_cells.max(1.0);
             let mean_velocity = metrics.velocity_change_cm_s / metrics.wet_cells.max(1.0);
-            eprintln!("[RIVER SOLVE] goal={} state={} speed={solve_speed}x wet_cells={:.0} depth_change={mean_depth:.3}cm/cell ({:.3}% volume) velocity_change={mean_velocity:.2}cm/s net_volume={:+.3}% steady={}/{} samples={}{}",
+            eprintln!("[RIVER SOLVE] river={river} goal={} state={} speed={solve_speed}x wet_cells={:.0} depth_change={mean_depth:.3}cm/cell ({:.3}% volume) velocity_change={mean_velocity:.2}cm/s net_volume={:+.3}% steady={}/{} samples={}{}{}",
                 if self.goal == Goal::Rest { "REST" } else { "SOLVED" },
                 if qualifies { "SETTLING" } else if metrics.wet_cells < 2.0 { "DRY" } else { "CHANGING" },
                 metrics.wet_cells,
                 100.0 * metrics.depth_change_cm / metrics.water_depth_sum_cm.max(1.0),
                 100.0 * net_change,
                 self.consecutive, self.required, self.samples,
+                self.authored_reference.map_or_else(String::new, |(wet, depth)| format!(" map_water=[{:.0}% cells, {:.0}% volume] inflow={:.2}",
+                    100.0 * metrics.wet_cells / wet.max(1.0), 100.0 * metrics.water_depth_sum_cm / depth.max(1.0),
+                    self.inflow.as_ref().map_or(1.0, |inflow| inflow.rate))),
                 if done { " -> DONE" } else { "" });
         }
         done.then_some(match self.goal {

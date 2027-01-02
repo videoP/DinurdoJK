@@ -446,6 +446,7 @@ pub(in crate::scene) fn build(bodies: &[Body], debug: &mut [BodyDebug]) -> Vec<P
                     inline_ranges: Vec::new(),
                     source_water: None,
                     flow: Some(std::sync::Arc::new(flow)),
+                    movers: Default::default(),
                 });
             }
             Err(why) => {

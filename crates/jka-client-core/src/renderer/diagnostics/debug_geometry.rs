@@ -396,6 +396,29 @@ impl DebugVolumeRenderer {
         }
     }
 
+    /// The river overlay lies flat at the map's own water level, and simulated water can stand above it.
+    /// Drawn before the river copies the scene, it also shows through that water. Binds its own buffers.
+    pub(in crate::renderer) fn draw_rivers_under_water<'a>(
+        &'a self,
+        pass: &mut wgpu::RenderPass<'a>,
+        camera_bind_group: &'a wgpu::BindGroup,
+    ) {
+        if let (Some(mesh), Some(fill), Some(line)) = (&self.rivers, &self.fill_pipeline, &self.line_pipeline) {
+            pass.set_bind_group(0, camera_bind_group, &[]);
+            pass.set_vertex_buffer(0, mesh.vertices.slice(..));
+            for (pipeline, indices, count) in [
+                (fill, &mesh.triangles, mesh.triangle_count),
+                (line, &mesh.lines, mesh.line_count),
+            ] {
+                if count != 0 {
+                    pass.set_pipeline(pipeline);
+                    pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(0..count, 0, 0..1);
+                }
+            }
+        }
+    }
+
     /// Returns true when it bound its own vertex/index buffers, so the caller
     /// must restore the world geometry bindings before addressing BSP ranges.
     pub(in crate::renderer) fn draw<'a>(

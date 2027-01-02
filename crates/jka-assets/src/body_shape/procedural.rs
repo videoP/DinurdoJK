@@ -6,7 +6,7 @@
 use super::shapes::{add, displace_lod, mul, Joints, Tissue, WeldedMesh};
 use super::{dot, sub, BodyShapeParams};
 use crate::ghoul2::{GlaAnimation, GlmModel, GlmSurface, GlmVertex, GlmWeight};
-use crate::source1_rig::FaceLandmarks;
+use crate::source1_rig::{FaceLandmarks, SourceJiggleBinding};
 use std::collections::HashMap;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -128,7 +128,7 @@ impl Anatomy {
     }
     fn joint_changes(&self) -> bool {
         let p = self.params;
-        p.height != 0.5 || p.age != 0.5 || p.shoulders != 0.5 || p.hands != 0.5 || p.feet != 0.5
+        p.height != 0.5 || p.age != 0.5 || p.shoulders != 0.5 || p.hands != 0.5 || p.feet != 0.5 || p.head != 0.5
     }
     // Ratios measured from Vitruvian Age_Baby by scripts/measure_body_age.py.
     // Apply them around this rig's joints. Absolute donor displacements would
@@ -313,7 +313,7 @@ impl Anatomy {
             Region::Head => {
                 let skull=self.head;
                 let origin=self.core(skull);
-                let s=self.scales()[2];
+                let s=self.scales()[2]*self.params.head_scale();
                 let old=sub(p,skull);
                 add(origin,[old[0]*s,old[1]*s,old[2]*s])
             }
@@ -515,7 +515,11 @@ impl FaceFit {
         }
         Some(Self {
             grid, mouth, mm_x: 66.0 / width, mm_z: 70.0 / height,
-            weights: shape.params.face.map(|s| 2.0 * s - 1.0),
+            weights: std::array::from_fn(|i| {
+                let weight = 2.0 * shape.params.face[i] - 1.0;
+                // Cheekbones go past the donor shape at the top end.
+                if i == 7 && weight > 0.0 { 1.3 * weight } else { weight }
+            }),
             facial_bones: gla.skeleton.iter().map(|bone| {
                 let name = bone_name(&bone.name);
                 name.contains("eye") || name.contains("lip")
@@ -560,14 +564,21 @@ impl FaceFit {
 
 /// Deform every LOD once during model registration. The topology, UVs, weights,
 /// surface indices, and animation files are unchanged. New joint pivots are
-/// returned for height, age, shoulder span and hand or foot scale.
+/// returned for height, age, shoulder span and head, hand or foot scale.
 /// `visible` tells which surfaces are drawn: hidden alternates must not push the
-/// worn clothing around. An error leaves the model as it was.
+/// worn clothing around. `added` are the bones an import has beyond the skeleton,
+/// such as hair; they and their vertices follow the part they hang from. An error
+/// leaves the model as it was.
 pub fn apply(glm:&mut GlmModel,gla:&GlaAnimation,female:bool,params:BodyShapeParams,native:Option<&[[f32;3]]>,
-    face:FaceSource,visible:&dyn Fn(usize)->bool) -> Result<Option<Vec<[f32;3]>>,String> {
-    let Some(shape)=Anatomy::build(glm,gla,native,params) else {
+    face:FaceSource,visible:&dyn Fn(usize)->bool,added:&mut [SourceJiggleBinding]) -> Result<Option<Vec<[f32;3]>>,String> {
+    let Some(mut shape)=Anatomy::build(glm,gla,native,params) else {
         return Err("model has no recognizable humanoid bind anatomy".into());
     };
+    for bone in added.iter() {
+        let kind=shape.kinds.get(bone.parent_gla).copied().unwrap_or(Region::Torso);
+        shape.kinds.push(kind);
+    }
+    let shape=shape;
     let params=shape.params;
     if params.is_neutral(){return Ok(None);}
     let tissue=if Tissue::needed(params) {Some(Tissue::new(female,&shape.segment_joints(),params)?)} else {None};
@@ -619,6 +630,11 @@ pub fn apply(glm:&mut GlmModel,gla:&GlaAnimation,female:bool,params:BodyShapePar
     }
     glm.lods=lods;
     if shape.joint_changes() {
+        for (bone,&kind) in added.iter_mut().zip(&shape.kinds[shape.original.len()..]) {
+            let mapped=shape.map(std::array::from_fn(|k|bone.rest_frame[k][3]),kind);
+            let mapped=stature.as_ref().map_or(mapped,|fit|fit.apply(mapped));
+            for (row,value) in bone.rest_frame.iter_mut().zip(mapped) {row[3]=value;}
+        }
         Ok(Some(shape.original.iter().zip(&shape.kinds).enumerate().map(|(i,(&p,&r))| {
             // Entity origin and its root-space attachment frame must never
             // drift merely because the character became shorter/taller.
@@ -653,14 +669,14 @@ mod tests {
         let gla=humanoid_reference(HumanoidRig::Jka53);
         let mut glm=model();let original=glm.clone();
         assert!(supports(&glm,&gla,None));
-        assert!(apply(&mut glm,&gla,true,BodyShapeParams::default(),None,FaceSource::Skeleton,&|_|true).unwrap().is_none());
+        assert!(apply(&mut glm,&gla,true,BodyShapeParams::default(),None,FaceSource::Skeleton,&|_|true,&mut []).unwrap().is_none());
         assert_eq!(glm.lods[0].surfaces[0].vertices[0].position,original.lods[0].surfaces[0].vertices[0].position);
     }
     #[test]
     fn tissue_keeps_joint_pivots_and_seams_welded() {
         let gla=humanoid_reference(HumanoidRig::Jka53);let mut glm=model();
         let p=BodyShapeParams{weight:1.0,muscle:1.0,..Default::default()};
-        assert!(apply(&mut glm,&gla,true,p,None,FaceSource::Skeleton,&|_|true).unwrap().is_none());
+        assert!(apply(&mut glm,&gla,true,p,None,FaceSource::Skeleton,&|_|true,&mut []).unwrap().is_none());
         for (a,b) in glm.lods[0].surfaces[0].vertices.iter().zip(&glm.lods[0].surfaces[1].vertices) {
             assert_eq!(a.position,b.position);
             assert!(a.normal.iter().all(|x|x.is_finite()));
@@ -670,7 +686,7 @@ mod tests {
     #[test]
     fn height_retargets_joint_links() {
         let gla=humanoid_reference(HumanoidRig::Jka53);let mut glm=model();
-        let pivots=apply(&mut glm,&gla,true,BodyShapeParams{height:1.0,..Default::default()},None,FaceSource::Skeleton,&|_|true).unwrap().unwrap();
+        let pivots=apply(&mut glm,&gla,true,BodyShapeParams{height:1.0,..Default::default()},None,FaceSource::Skeleton,&|_|true,&mut []).unwrap().unwrap();
         assert_eq!(pivots.len(),53);
         let old=gla.skeleton[13].base_pose[2][3]-gla.skeleton[1].base_pose[2][3];
         assert!((pivots[13][2]-pivots[1][2]-old).abs()>0.05);
@@ -701,6 +717,26 @@ mod tests {
         }
     }
     #[test]
+    fn head_size_scales_the_head_and_its_hair_around_the_skull() {
+        let gla = humanoid_reference(HumanoidRig::Jka53);
+        let mut glm = model();
+        let params = BodyShapeParams { head: 1.0, ..Default::default() };
+        let skull = landmark(&gla, &["cranium"]).unwrap();
+        let chest = landmark(&gla, &["thoracic"]).unwrap();
+        let before: Vec<[f32; 3]> = gla.skeleton.iter().map(|b| std::array::from_fn(|k| b.base_pose[k][3])).collect();
+        let at = add(before[skull], [0., 4., 2.]);
+        let mut hair = [SourceJiggleBinding {
+            name: "hair".into(), parent_gla: skull, parent_jiggle: None,
+            rest_frame: [[1., 0., 0., at[0]], [0., 1., 0., at[1]], [0., 0., 1., at[2]]],
+            parameters: Default::default(), length: 1.0, source_sdk_scale: None,
+        }];
+        let pivots = apply(&mut glm, &gla, true, params, None, FaceSource::Skeleton, &|_| true, &mut hair).unwrap().unwrap();
+        assert!(dist(pivots[skull], before[skull]) < 1e-4);
+        assert!(dist(pivots[chest], before[chest]) < 1e-4);
+        let moved = std::array::from_fn(|k| hair[0].rest_frame[k][3]);
+        assert!(dist(moved, add(before[skull], [0., 4.6, 2.3])) < 1e-4);
+    }
+    #[test]
     fn young_age_changes_proportions_at_the_selected_height() {
         for rig in [HumanoidRig::Jka53, HumanoidRig::Jk2_72] {
             let gla = humanoid_reference(rig);
@@ -722,11 +758,11 @@ mod tests {
             for height in [0.0, 0.5, 1.0] {
                 let params = BodyShapeParams { height, ..Default::default() };
                 let mut adult = glm.clone();
-                let baseline = apply(&mut adult, &gla, false, params, None, FaceSource::Skeleton, &|_| true).unwrap();
+                let baseline = apply(&mut adult, &gla, false, params, None, FaceSource::Skeleton,&|_|true,&mut []).unwrap();
                 let baseline = baseline.as_deref().unwrap_or(&shape.original);
                 let mut young = glm.clone();
                 let params = BodyShapeParams { age: 0.0, ..params };
-                let pivots = apply(&mut young, &gla, false, params, None, FaceSource::Skeleton, &|_| true).unwrap().unwrap();
+                let pivots = apply(&mut young, &gla, false, params, None, FaceSource::Skeleton,&|_|true,&mut []).unwrap().unwrap();
                 assert_eq!(pivots[0], shape.original[0]);
                 for i in 0..2 {
                     let z = |m: &GlmModel| m.lods[0].surfaces[2].vertices[i].position[2];
@@ -740,7 +776,7 @@ mod tests {
     #[test]
     fn age_bends_the_back_forward_and_leaves_the_legs() {
         let gla=humanoid_reference(HumanoidRig::Jka53);let mut glm=model();
-        let pivots=apply(&mut glm,&gla,true,BodyShapeParams{age:1.0,..Default::default()},None,FaceSource::Skeleton,&|_|true).unwrap().unwrap();
+        let pivots=apply(&mut glm,&gla,true,BodyShapeParams{age:1.0,..Default::default()},None,FaceSource::Skeleton,&|_|true,&mut []).unwrap().unwrap();
         let moved=|names:&[&str]| {
             let i=landmark(&gla,names).unwrap();
             sub(pivots[i],std::array::from_fn(|k|gla.skeleton[i].base_pose[k][3]))
@@ -797,7 +833,7 @@ mod tests {
                 let params=BodyShapeParams{height,..Default::default()};
                 let shape=Anatomy::build(&glm,&gla,None,params).unwrap();
                 let mut shaped=glm.clone();
-                let pivots=apply(&mut shaped,&gla,true,params,None,FaceSource::Skeleton,&|_|true).unwrap().unwrap();
+                let pivots=apply(&mut shaped,&gla,true,params,None,FaceSource::Skeleton,&|_|true,&mut []).unwrap().unwrap();
                 for side in ["l","r"] {
                     let ids=[format!("{side}femuryz"),format!("{side}tibia"),format!("{side}talus")]
                         .map(|name|landmark(&gla,&[&name]).unwrap());
@@ -840,7 +876,7 @@ mod tests {
         assert!(supports(&glm,&gla,None));
         assert!(supports(&glm,&gla,Some(&original)));
         let pivots=apply(&mut glm,&gla,true,
-            BodyShapeParams{height:0.9,..Default::default()},Some(&original),FaceSource::Skeleton,&|_|true).unwrap().unwrap();
+            BodyShapeParams{height:0.9,..Default::default()},Some(&original),FaceSource::Skeleton,&|_|true,&mut []).unwrap().unwrap();
         assert_eq!(pivots.len(),72);
         assert_eq!(pivots[0],original[0]);
         assert!(pivots.iter().flatten().all(|x|x.is_finite()));
@@ -850,7 +886,7 @@ mod tests {
         let gla=humanoid_reference(HumanoidRig::Jka53);
         let mut glm=model();glm.num_bones=1;
         assert!(!supports(&glm,&gla,None));
-        assert!(apply(&mut glm,&gla,true,BodyShapeParams::default(),None,FaceSource::Skeleton,&|_|true).is_err());
+        assert!(apply(&mut glm,&gla,true,BodyShapeParams::default(),None,FaceSource::Skeleton,&|_|true,&mut []).is_err());
     }
     #[test]
     fn shape_extremes_preserve_faces_weights_and_uvs() {
@@ -859,10 +895,10 @@ mod tests {
         for p in [
             BodyShapeParams{muscle:0.,weight:0.,height:0.,waist:0.,hips:0.,thighs:0.,..Default::default()},
             BodyShapeParams{muscle:1.,weight:1.,height:1.,belly:1.,waist:1.,hips:1.,thighs:1.,age:1.,
-                shoulders:1.,torso:1.,arms:1.,hands:1.,calves:1.,feet:1.},
+                shoulders:1.,torso:1.,arms:1.,hands:1.,calves:1.,feet:1.,head:1.,face:[0.5;8]},
         ] {
             let mut glm=original.clone();
-            let joints=apply(&mut glm,&gla,true,p,None,FaceSource::Skeleton,&|_|true).unwrap().unwrap();
+            let joints=apply(&mut glm,&gla,true,p,None,FaceSource::Skeleton,&|_|true,&mut []).unwrap().unwrap();
             assert_eq!(joints.len(),gla.skeleton.len());
             for (old,new) in original.lods[0].surfaces.iter().zip(&glm.lods[0].surfaces) {
                 assert_eq!(old.triangles,new.triangles);

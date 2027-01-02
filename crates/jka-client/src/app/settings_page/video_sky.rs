@@ -231,7 +231,7 @@ impl App {
             }),
             "Time presets",
             "Jump to a time of day. Follow clock: keeps the time at your computer's clock (Live updates as the minute changes, Baked takes it at each map load) until pressed again or a preset is picked. Unlock Time first.",
-            "", &preset_names, selected);
+            "r_relightTime r_relightMatchSystemTime", &preset_names, selected);
         rows.disable_last(!time_open);
 
         rows.slider(act(|app, value| if let Value::Number(n) = value {
@@ -239,7 +239,7 @@ impl App {
             }),
             "Time",
             "Locked, the sun and moon are the map's. Unlock for an artistic 24-hour cycle, 3 AM to the next 3 AM: sunrise 6 AM, noon 12 PM, sunset 6 PM.",
-            "", hour, 3.0, 27.0, 1.0 / 60.0);
+            "r_relightTime", hour, 3.0, 27.0, 1.0 / 60.0);
         rows.display_last(&if time_open { clock(hour) } else if position_open { "Manual".to_owned() } else { "Map".to_owned() });
         rows.lock_last(act(|app, value| if let Value::Bool(locked) = value {
                 if locked { app.lock_sun_to_map(); } else { app.unlock_sun_time(); }
@@ -278,22 +278,22 @@ impl App {
                 app.set_sun_yaw(n);
             }),
             "Sun yaw / azimuth", "Sun compass direction. q3map sun azimuth: 0° east, 90° north.",
-            "", yaw, 0.0, 360.0, 0.1);
+            "r_sunYaw", yaw, 0.0, 360.0, 0.1);
         shared(rows, 0, yaw);
         rows.slider(act(|app, value| if let Value::Number(n) = value {
                 app.environment_selected = u::ENV_ROW_SUN_PITCH;
                 app.set_sun_pitch(n);
             }),
             "Sun pitch / elevation", "Sun height, -90° to +90°. Negative values are below the horizon.",
-            "", pitch, -90.0, 90.0, 0.1);
+            "r_sunPitch", pitch, -90.0, 90.0, 0.1);
         shared(rows, 1, pitch);
         rows.slider(act(|app, value| if let Value::Number(n) = value { set_moon_axis(app, None, Some(n)) }),
             "Moon yaw / azimuth", "Moon compass direction. Locked, it follows the sun and moon phase.",
-            "", azimuth, 0.0, 360.0, 0.1);
+            "r_blueSkyMoonAzimuth", azimuth, 0.0, 360.0, 0.1);
         shared(rows, 2, azimuth);
         rows.slider(act(|app, value| if let Value::Number(n) = value { set_moon_axis(app, Some(n), None) }),
             "Moon pitch / elevation", "Moon height above the horizon. Locked, it follows the sun and moon phase.",
-            "", elevation, -90.0, 90.0, 0.1);
+            "r_blueSkyMoonElevation", elevation, -90.0, 90.0, 0.1);
         shared(rows, 3, elevation);
     }
 
@@ -325,7 +325,7 @@ impl App {
                 app.enable_sky_relighting();
             }),
             "Sun color", "Sun chromaticity, normalized like q3map_sun. Follows the map or time of day until edited; reset to follow it again.",
-            "", shown, &[]);
+            "r_sunColor", shown, &[]);
         if v.relight_sun_color_mode == 0 && (v.sky_backend != 0 || v.sun_override) {
             rows.append_help("Automatic: world lighting follows the atmosphere's solar hue at this hour; this color tints it.");
         }
@@ -339,14 +339,14 @@ impl App {
         rows.section("Moon");
         rows.slider(act(|app, value| if let Value::Number(n) = value { app.edit_sky_environment(|s| s.moon_phase = n); app.enable_sky_relighting(); }),
             "Moon phase", "0 and 1 are new moon; 0.5 is full. The automatic moon light follows phase.",
-            "", s.moon_phase, 0.0, 1.0, 0.01);
+            "r_blueSkyMoonPhase", s.moon_phase, 0.0, 1.0, 0.01);
         rows.set_default(Some(Value::Number(e.moon_phase)));
         let locked = !s.moon_intensity_custom;
         let shown = if locked { s.phase_moon_intensity() } else { s.moon_intensity };
         rows.slider(act(|app, value| if let Value::Number(n) = value { app.edit_sky_environment(|s| s.moon_intensity = n); app.enable_sky_relighting(); }),
             "Moon intensity",
             "Moonlight for direct and atmospheric illumination. Locked, it follows the lunar phase (0 new, 0.8 full); unlock to author 0 to 16 independently. Editing enables world lighting. Water also follows it. Separate from moon disc brightness.",
-            "", shown, 0.0, 16.0, 0.01);
+            "r_blueSkyMoonIntensity", shown, 0.0, 16.0, 0.01);
         rows.lock_last(act(|app, value| if let Value::Bool(on) = value {
                 app.edit_sky_environment(|s| {
                     if !on {

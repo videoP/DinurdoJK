@@ -55,12 +55,13 @@ pub trait ShoreTimer {
 pub mod lake_wakes;
 pub mod ninja_lake;
 pub mod wake_foam;
-pub use lakes::LakeSettings;
+pub use lakes::{LakeSettings, SEA_SWELL};
 pub use tidewater::{TidewaterSettings, FROZEN_BY_WEATHER};
 pub use tidewater::{AirHaze, HazeInput, OpenWater};
 pub use tidewater::fish_shadow::{sun_slope, DecalMaps, FishShadowWindow, DECAL_FORMAT};
 pub use tidewater::fish_shadow::{CORAL_SPAN_M, FORMAT as FISH_SHADOW_FORMAT};
 pub mod sky_extend;
+pub mod water_kind;
 pub mod volume;
 pub mod footprint_index;
 pub use authoring::{AtmosphericWind, OceanAuthoring, OceanWind};
@@ -1018,7 +1019,7 @@ pub struct OceanSettings {
     pub reef: reef::Settings,
     /// r_seabed: 0 off, else sand, seagrass and rubble on the ocean's bed and this many times the rocks and pebbles.
     pub seabed: f32,
-    /// 2 the Ninja ocean, 3 lakes/ponds, 4 Tidewater. Off is represented by the existing r_ocean enable state.
+    /// 2 the Ninja ocean, 3 lakes/ponds, 4 Tidewater for the sea and lakes for the rest (`lake_pools`). Off is represented by the existing r_ocean enable state.
     pub backend: u8,
     pub lake: LakeSettings,
     /// r_rivers and its settings.
@@ -1032,7 +1033,7 @@ pub struct OceanSettings {
     /// r_reefShadows: the corals shade the surfaces under water, and Tidewater's light shafts.
     pub reef_shadows: bool,
     /// Sunlight mirrored by BSP water onto the geometry and models above it
-    /// (r_waterReflectedLight). 0 off, 1 = water's physical reflectance.
+    /// (r_waterReflectedLight). 0 off, 2 = water's physical reflectance.
     pub reflected_light: f32,
     /// r_waterReflectedLightReach: farthest reflected-light travel, in metres.
     pub reflected_light_reach: f32,
@@ -1046,6 +1047,8 @@ pub struct OceanSettings {
     pub sea_haze: bool,
     /// Runtime only: first published map/server ocean; never archived.
     pub tidewater_authored: Option<OceanAuthoring>,
+    /// Runtime only: the pools of this map that the lakes draw beside Tidewater's sea (`Renderer::sync_water_kinds`).
+    pub lake_pools: OceanSlotMask,
     /// Diagnostic A/B: off submits no ocean color/depth fragments; the simulation still runs.
     pub surface_pixels: bool,
     /// The shared sea state (r_blueWaterHeight, r_blueWaterDirection, r_blueWaterChoppiness): Tidewater's waves.
@@ -1094,12 +1097,13 @@ impl Default for OceanSettings {
             marine_fish_shadows: true,
             reef_shadows: true,
             reflected_light: 1.0,
-            reflected_light_reach: 20.0,
+            reflected_light_reach: 8.0,
             caustics: 1.0,
             caustics_noise: false,
             night_glow: 0.0,
             sea_haze: false,
             tidewater_authored: None,
+            lake_pools: 0,
             surface_pixels: true,
             waves: SeaWaves::default(),
             underwater_effects: water_medium::TIDEWATER,
@@ -1175,7 +1179,7 @@ impl OceanSettings {
             // The lake shader attenuates the bed as Tidewater does (lake.slang); the
             // trough adds the ripple height.
             3 => ((2.0f32 / 0.002).ln() / tidewater::min_extinction(&self)
-                + self.lake_amplitude() * 0.0254)
+                + self.lake_amplitude() * lakes::SEA_SWELL * 0.0254)
                 * OCEAN_UNITS_PER_METER,
             // Tidewater: the water shader attenuates the bed once, along the
             // refracted view ray (WaterMaterial `Tview`, path >= the vertical
@@ -1209,7 +1213,7 @@ impl OceanSettings {
     /// in the post-water queue. Call on settings resolved for GPU.
     pub fn submerged_blend_crest(self) -> Option<f32> {
         match self.backend {
-            3 => Some(self.lake_amplitude() * 0.0254 * OCEAN_UNITS_PER_METER + 1.0),
+            3 => Some(self.lake_amplitude() * lakes::SEA_SWELL * 0.0254 * OCEAN_UNITS_PER_METER + 1.0),
             4 => Some(tidewater::crest_metres(&self) * OCEAN_UNITS_PER_METER + 1.0),
             2 => Some(1.0),
             _ => None,
@@ -1231,6 +1235,11 @@ impl OceanSettings {
             }
         }
         self
+    }
+
+    /// Whether the lakes draw pool `slot`, alone or beside Tidewater's sea.
+    pub fn lake_pool(&self, slot: usize) -> bool {
+        self.backend == 3 || self.lake_pools.checked_shr(slot as u32).is_some_and(|pools| pools & 1 != 0)
     }
 
     pub fn ninja_requested(&self) -> bool { self.backend == 2 }
@@ -1255,7 +1264,7 @@ impl OceanSettings {
         self.ninja_preset = self.ninja_preset.min(1);
         self.ninja_coast_debug = self.ninja_coast_debug.min(11);
         self.reflected_light = if self.reflected_light.is_finite() { self.reflected_light.clamp(0.0, 8.0) } else { 1.0 };
-        self.reflected_light_reach = if self.reflected_light_reach.is_finite() { self.reflected_light_reach.clamp(2.0, 60.0) } else { 20.0 };
+        self.reflected_light_reach = if self.reflected_light_reach.is_finite() { self.reflected_light_reach.clamp(2.0, 60.0) } else { 8.0 };
         self.caustics = if self.caustics.is_finite() { self.caustics.clamp(0.0, 2.0) } else { 1.0 };
         self.night_glow = if self.night_glow.is_finite() { self.night_glow.clamp(0.0, 2.0) } else { 0.0 };
         self.lake = self.lake.sanitize();
@@ -1506,6 +1515,10 @@ pub struct OceanGpu {
     pub tidewater_sky_lift: f32,
     /// r_waterGlow times how dark this frame is (`Renderer::night_darkness`); 0 by day, and no shader has it then.
     pub water_glow: f32,
+    /// Beside a sea, the water over or under the eye is a lake: Tidewater's view from in the water stays off.
+    pub lake_over_eye: bool,
+    /// A pool of Tidewater's sea was in view when the water was last prepared.
+    sea_in_view: bool,
     /// The Ponlai sea's haze volumes and composite parameters (renderer ponlai_relight SEA_HAZE_PARAMS).
     pub tidewater_haze: Option<(wgpu::TextureView, [f32; 108])>,
     /// Ponlai's grade on the water's own light, off unless `set_water_grade` turns it on.
@@ -1608,7 +1621,7 @@ impl OceanGpu {
             device, render_layout, &render_buffer);
         Self {
             ninja: None, ninja_failed: None, lakes: None, tidewater: None, sailing_sea: None, tidewater_failed: None, tidewater_lamps: bytemuck::Zeroable::zeroed(), tidewater_lights: bytemuck::Zeroable::zeroed(), tidewater_lamp_overlay: false, vehicle_fx: None,
-            tidewater_sky_lift: 1.0, water_glow: 0.0, tidewater_haze: None,
+            tidewater_sky_lift: 1.0, water_glow: 0.0, lake_over_eye: false, sea_in_view: true, tidewater_haze: None,
             water_grade: blue_water_gpu::water_grade::WaterGrade::new(device),
             lake_normal: lake_normal.clone(), source_water_normal: None,
             lake_actors: std::sync::Arc::new(Vec::new()),
@@ -1734,6 +1747,20 @@ impl OceanGpu {
         self.promoted_surfaces = descriptors.map(|p| PromotedRenderSurface { descriptor: p.clone(), bottom: bottom(p) }).collect();
     }
 
+    /// The box of the lakes' water in map units, when they are drawn.
+    pub fn lake_bounds(&self) -> Option<[glam::Vec3; 2]> {
+        if self.lit_by_rooms() { return None; }
+        self.promoted_surfaces.iter().filter(|promoted| self.settings.lake_pool(promoted.descriptor.index)).map(|promoted| {
+            let OceanSurface { plane_height, minimum, maximum } = promoted.descriptor.surface;
+            [glam::vec3(minimum[0], plane_height, minimum[1]), glam::vec3(maximum[0], plane_height, maximum[1])]
+        }).reduce(|a, b| [a[0].min(b[0]), a[1].max(b[1])])
+    }
+
+    /// What keeps the sun off the lakes. Each frame, before they are prepared.
+    pub fn set_lake_sun_shadow(&mut self, queue: &wgpu::Queue, shadow: Option<&blue_water_gpu::lakes::SunShadow>) {
+        if let Some(lakes) = self.lakes.as_mut() { lakes.set_sun_shadow(queue, shadow); }
+    }
+
     /// `texture`: the view of a world texture. After `set_promoted_surfaces`.
     pub fn set_pool_environments<'a>(&mut self, texture: impl Fn(usize) -> Option<&'a wgpu::TextureView>) {
         let mut views = std::array::from_fn(|_| None);
@@ -1842,6 +1869,7 @@ impl OceanGpu {
     pub fn fishing_wave_sample(&self)->Option<FishingWaveSample>{
         let (q,slot)=self.fishing_wave_request?;
         if !self.enabled{return None;}
+        if self.settings.lake_pool(slot){return None;}
         if self.backend()==4{return self.tidewater_fishing_sample(q,slot);}
         let sample=self.fishing_wave.as_ref()?.latest(slot,self.ninja.as_ref()?.eye_source(slot)?)?;
         let age=self.elapsed-sample.time;
@@ -1877,21 +1905,22 @@ impl OceanGpu {
     /// Latest rasterized-surface height above pool `slot`'s flat plane at the eye, in
     /// JKA units, a few frames old.
     pub fn eye_wave_sample(&self, slot: usize) -> Option<eye_wave::EyeWaveSample> {
+        if self.settings.lake_pool(slot) { return self.lake_eye_sample(slot); }
         if self.backend() == 4 { return self.tidewater_eye_sample(slot); }
-        if self.backend() == 3 { return self.lake_eye_sample(slot); }
         self.eye_wave.as_ref()?.latest(slot, self.ninja.as_ref()?.eye_source(slot)?)
     }
 
-    pub fn encode_frame(&mut self, device:&wgpu::Device, queue:&wgpu::Queue, encoder:&mut wgpu::CommandEncoder, delta:f32) {
+    pub fn encode_frame(&mut self, device:&wgpu::Device, queue:&wgpu::Queue, encoder:&mut wgpu::CommandEncoder, delta:f32, scheduler:&mut jka_render_core::frame_scheduler::FrameScheduler) {
         if !self.enabled { return; }
         self.elapsed += delta.max(0.0);
         // The Ninja ocean and the lakes step in `prepare_native_surface`, from the clock.
-        if self.settings.backend == 4 { self.simulate_tidewater(device, queue, encoder, delta); }
+        // Where only lakes are in view beside a sea, the sea rests as it does out of sight.
+        if self.settings.backend == 4 && (self.settings.lake_pools == 0 || self.sea_in_view) { self.simulate_tidewater(device, queue, encoder, delta, scheduler); }
     }
 
     /// Offline screenshots never advance the simulation clock.
-    pub fn encode_capture_frame(&mut self, device:&wgpu::Device, queue:&wgpu::Queue, encoder:&mut wgpu::CommandEncoder) {
-        self.encode_frame(device, queue, encoder, 0.0);
+    pub fn encode_capture_frame(&mut self, device:&wgpu::Device, queue:&wgpu::Queue, encoder:&mut wgpu::CommandEncoder, scheduler:&mut jka_render_core::frame_scheduler::FrameScheduler) {
+        self.encode_frame(device, queue, encoder, 0.0, scheduler);
     }
 }
 

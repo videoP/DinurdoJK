@@ -53,8 +53,8 @@ app_cvars! {
         runtime: CvarDef::new(
                 "r_fogStrength",
                 "",
-                "0..10",
-                "Fog density/strength multiplier.",
+                "-1..10",
+                "Fog offset: 0 the map's fog, below 0 thins it (-1 removes it), above 0 adds fog on top. r_drawfog 0 draws none.",
                 CvarType::String,
                 CvarFlags::ARCHIVE,
                 LatchScope::None,
@@ -68,7 +68,7 @@ app_cvars! {
                 load_video: Some(|settings, _name, value, _context| {
                     if let Ok(strength) = value.parse::<f32>() {
                         if strength.is_finite() {
-                            settings.fog_strength = strength.clamp(0.0, MAX_FOG_STRENGTH);
+                            settings.fog_strength = strength.clamp(MIN_FOG_STRENGTH, MAX_FOG_STRENGTH);
                         }
                     }
                 }),
@@ -914,8 +914,8 @@ app_cvars! {
         runtime: CvarDef::new(
                 "r_snowGround",
                 "",
-                "0..1",
-                "While it snows, ground open to the sky becomes the Fluid Ninja Snow composite (needs the Ninja build).",
+                "0..2",
+                "While it snows, ground open to the sky turns into snow: 0 off, 1 the Fluid Ninja Snow composite, 2 wobble-fx snow: bare crystals and crust (both need the Ninja build).",
                 CvarType::String,
                 CvarFlags::ARCHIVE,
                 LatchScope::None,
@@ -925,18 +925,19 @@ app_cvars! {
             .with_text_setter(App::cvar_set_r_snowground, None),
         config: CvarBinding {
                 load_video: Some(|settings, _name, value, _context| {
-                    settings.snow_ground = parse_bool(value).unwrap_or(settings.snow_ground)
+                    settings.snow_ground = value.trim().parse::<u8>().ok().filter(|v| *v <= 2).unwrap_or(settings.snow_ground)
                 }),
-                archive: Some((87, |state| u8::from(state.video.snow_ground).to_string())),
+                archive: Some((87, |state| state.video.snow_ground.to_string())),
                 ..CvarBinding::NONE
             },
         implementations: [
             impl App {
                 fn cvar_get_r_snowground(&self) -> String {
-                    bool_value(self.video.snow_ground)
+                    self.video.snow_ground.to_string()
                 }
                 fn cvar_set_r_snowground(&mut self, name: &str, value: &str) -> Result<(), String> {
-                    self.video.snow_ground = Self::parse_cvar_bool(name, value)?;
+                    self.video.snow_ground = value.trim().parse::<u8>().ok().filter(|v| *v <= 2)
+                        .ok_or_else(|| format!("{name}: expected 0, 1 or 2"))?;
                     self.sync_post_effects();
                     self.mark_config_dirty();
                     self.publish_ui();
@@ -944,6 +945,88 @@ app_cvars! {
                 }
             }
         ]
+    }
+
+    APP_R_DEEPSNOW {
+        runtime: CvarDef::new("r_deepSnow", "1", "0|1",
+            "Real snow depth on shaders with q3map_dinurdoSnowDepth <units>: the snow stands that high over the ground and bodies press tracks into it. Movement and collision keep the map's own ground. 0 draws the map as it was built. Reload the map to apply.",
+            CvarType::Bool, CvarFlags::ARCHIVE, LatchScope::None,
+            |_app| CvarValue::Bool(crate::scene::deep_snow::enabled()),
+            |app, value| {
+                let CvarValue::Bool(on) = value else { unreachable!() };
+                crate::scene::deep_snow::set_enabled(on);
+                app.push_console_line(format!("r_deepSnow {}: reload map to apply", u8::from(on)));
+                app.mark_config_dirty(); app.publish_ui(); Ok(())
+            }),
+        config: CvarBinding { load_video: Some(|_settings, _, value, _| {
+            if let Some(on) = parse_bool(value) { crate::scene::deep_snow::set_enabled(on); }
+        }), archive: Some((87, |_state| u8::from(crate::scene::deep_snow::enabled()).to_string())), ..CvarBinding::NONE },
+        implementations: []
+    }
+
+    APP_R_DEEPSNOWMATERIAL {
+        runtime: CvarDef::new("r_deepSnowMaterial", "1", "0..1",
+            "Surface of snow with real depth (r_deepSnow): 0 the map's own texture, 1 Fluid Ninja's color and drifts with the wobble-fx crust, made ahead of time (r_snowGroundColor; needs the Ninja build). Applies live.",
+            CvarType::Int { min: 0, max: 1 }, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::Int(app.video.deep_snow_material.into()),
+            |app, value| {
+                let CvarValue::Int(surface) = value else { unreachable!() };
+                app.video.deep_snow_material = surface as u8;
+                app.sync_post_effects(); app.mark_config_dirty(); app.publish_ui(); Ok(())
+            }),
+        config: CvarBinding { load_video: Some(|settings, _, value, _| {
+            settings.deep_snow_material = value.trim().parse::<u8>().ok().filter(|v| *v <= 1).unwrap_or(settings.deep_snow_material);
+        }), archive: Some((87, |state| state.video.deep_snow_material.to_string())), ..CvarBinding::NONE },
+        implementations: []
+    }
+
+    APP_R_DEEPSNOWDRIFTS {
+        runtime: CvarDef::new("r_deepSnowDrifts", "1", "0..2",
+            "Drifts the wind shaped in snow with real depth (r_deepSnow), lower where the snow is thinner. 0 lies flat, 1 as the wobble-fx snow. Reload the map to apply.",
+            CvarType::Float { min: 0.0, max: crate::scene::deep_snow::Strength::MAX }, CvarFlags::ARCHIVE, LatchScope::None,
+            |_app| CvarValue::Float(crate::scene::deep_snow::DRIFTS.get()),
+            |app, value| {
+                let CvarValue::Float(value) = value else { unreachable!() };
+                crate::scene::deep_snow::DRIFTS.set(value);
+                app.push_console_line(format!("r_deepSnowDrifts {value}: reload map to apply"));
+                app.mark_config_dirty(); app.publish_ui(); Ok(())
+            }),
+        config: CvarBinding { load_video: Some(|_settings, _, value, _| {
+            if let Ok(value) = value.trim().parse::<f32>() { crate::scene::deep_snow::DRIFTS.set(value); }
+        }), archive: Some((87, |_state| format!("{:.3}", crate::scene::deep_snow::DRIFTS.get()))), ..CvarBinding::NONE },
+        implementations: []
+    }
+
+    APP_R_SNOWGLOW {
+        runtime: CvarDef::new("r_snowGlow", "1", "0..2",
+            "How deep snow (r_deepSnow) and the snow of snowy weather (r_snowGround) pass light on: brighter toward the sun, and blue in deep tracks where only the sky reaches. 0 is off. Applies live.",
+            CvarType::Float { min: 0.0, max: crate::scene::deep_snow::Strength::MAX }, CvarFlags::ARCHIVE, LatchScope::None,
+            |_app| CvarValue::Float(crate::scene::deep_snow::GLOW.get()),
+            |app, value| {
+                let CvarValue::Float(value) = value else { unreachable!() };
+                crate::scene::deep_snow::GLOW.set(value);
+                app.mark_config_dirty(); app.publish_ui(); Ok(())
+            }),
+        config: CvarBinding { load_video: Some(|_settings, _, value, _| {
+            if let Ok(value) = value.trim().parse::<f32>() { crate::scene::deep_snow::GLOW.set(value); }
+        }), archive: Some((87, |_state| format!("{:.3}", crate::scene::deep_snow::GLOW.get()))), ..CvarBinding::NONE },
+        implementations: []
+    }
+
+    APP_R_SNOWGLINTS {
+        runtime: CvarDef::new("r_snowGlints", "1", "0..2",
+            "Crystals that flash in the sun on deep snow (r_deepSnow) and the snow of snowy weather (r_snowGround). 0 is off. Applies live.",
+            CvarType::Float { min: 0.0, max: crate::scene::deep_snow::Strength::MAX }, CvarFlags::ARCHIVE, LatchScope::None,
+            |_app| CvarValue::Float(crate::scene::deep_snow::GLINTS.get()),
+            |app, value| {
+                let CvarValue::Float(value) = value else { unreachable!() };
+                crate::scene::deep_snow::GLINTS.set(value);
+                app.mark_config_dirty(); app.publish_ui(); Ok(())
+            }),
+        config: CvarBinding { load_video: Some(|_settings, _, value, _| {
+            if let Ok(value) = value.trim().parse::<f32>() { crate::scene::deep_snow::GLINTS.set(value); }
+        }), archive: Some((87, |_state| format!("{:.3}", crate::scene::deep_snow::GLINTS.get()))), ..CvarBinding::NONE },
+        implementations: []
     }
 
     APP_R_SNOWWEATHERLIGHT {

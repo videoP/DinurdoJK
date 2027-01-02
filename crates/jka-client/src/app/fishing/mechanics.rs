@@ -78,7 +78,10 @@ pub(super) struct Rig{
 }
 impl Default for Rig{fn default()->Self{Self{window:1.0,settle:SETTLE_SECONDS,single_take:false,light:0.0,taste:[1.0;4]}}}
 fn light_bias(f:&Species,light:f32)->f32{1.0-light*0.96*(1.0-smooth(2.5,0.5,f.kg[0]))}
-pub(super) fn pick(h:[f32;5],hour:f32,deep:f32,rig:&Rig,rng:&mut Rng)->Option<usize>{
+/// The one fish of fresh water, until there are models of freshwater fish (marine_fish/population.rs has the same).
+pub(super) const FRESH_FISH:&str="White spotted pufferfish";
+pub(super) fn pick(h:[f32;5],hour:f32,deep:f32,rig:&Rig,fresh:bool,rng:&mut Rng)->Option<usize>{
+    if fresh{return SPECIES.iter().position(|f|f.name==FRESH_FISH).filter(|&i|weight(&SPECIES[i],h,hour,deep)>1e-4)}
     let weight=|f:&Species,h,hour,deep|weight(f,h,hour,deep)*light_bias(f,rig.light)*rig.taste[f.food as usize];
     let total=SPECIES.iter().map(|f|weight(f,h,hour,deep)).sum::<f32>();
     if total<1e-4{return None} let mut r=rng.next()*total;
@@ -555,11 +558,13 @@ pub(super) enum Phase{Wait,Approach,Nibble,Take}
 /// While waiting, `t` is a random amount of luck that `bite_rate` uses up, which
 /// gives every moment the same chance of a bite. Afterwards it is in seconds.
 pub(super) struct Bite{pub phase:Phase,t:f32,age:f32,technique:Technique,pulse:f32,nibbles:u32,pub species:usize,pub kg:f32,pub rig:Rig,
+    /// The tackle is in a lake or a river, not the sea.
+    pub fresh:bool,
     /// 1 for tackle riding as it should, less for a waterlogged fly.
     pub ride:f32}
 impl Bite{
     fn luck(rng:&mut Rng)->f32{-(1.0-rng.next()*0.98).ln()}
-    pub fn new(rng:&mut Rng)->Self{Self{phase:Phase::Wait,t:Self::luck(rng),age:0.0,technique:Technique::new(),pulse:0.0,nibbles:0,species:0,kg:0.0,rig:Rig::default(),ride:1.0}}
+    pub fn new(rng:&mut Rng)->Self{Self{phase:Phase::Wait,t:Self::luck(rng),age:0.0,technique:Technique::new(),pulse:0.0,nibbles:0,species:0,kg:0.0,rig:Rig::default(),fresh:false,ride:1.0}}
     /// A fly that lands softly is taken for food at first and then ignored; a
     /// line slapped on the water puts the fish down.
     pub fn presented(mut self,rig:Rig,quality:f32)->Self{
@@ -604,7 +609,7 @@ impl Bite{
         match self.phase{Phase::Nibble=>{*dip=(self.pulse.clamp(0.0,1.0)*std::f32::consts::PI).sin().max(0.0)*0.45;self.pulse+=dt*3.2},Phase::Take=>*dip+=(1.4-*dip)*(1.0-(-dt*14.0).exp()),Phase::Wait|Phase::Approach=>*dip=(*dip-dt*3.0).max(0.0)}
         if self.t>0.0{return(false,false)}
         match self.phase{
-            Phase::Wait=>{let Some(i)=pick(h,hour,deep,&self.rig,rng)else{self.t=Self::luck(rng);return(false,false)};self.species=i;let small=SPECIES[i].kg[0];self.kg=small+(roll(i,deep,rng)-small)*(1.0-0.4*self.rig.light);self.phase=Phase::Approach;self.nibbles=if self.rig.single_take{1}else{1+(rng.next()*3.0).floor() as u32};self.t=APPROACH_SECONDS;},
+            Phase::Wait=>{let Some(i)=pick(h,hour,deep,&self.rig,self.fresh,rng)else{self.t=Self::luck(rng);return(false,false)};self.species=i;let small=SPECIES[i].kg[0];self.kg=small+(roll(i,deep,rng)-small)*(1.0-0.4*self.rig.light);self.phase=Phase::Approach;self.nibbles=if self.rig.single_take{1}else{1+(rng.next()*3.0).floor() as u32};self.t=APPROACH_SECONDS;},
             Phase::Approach=>{self.phase=Phase::Nibble;self.t=1.45+rng.next()*0.8;self.pulse=-2.4;},
             Phase::Nibble=>{self.nibbles-=1;self.pulse=0.0;if self.nibbles>0{self.t=0.6+rng.next()*1.0;}else{self.phase=Phase::Take;self.t=(2.4-SPECIES[self.species].fight*0.5)*self.rig.window;return(true,false)}},
             Phase::Take=>{*self=Self::new(rng);return(false,true)}
@@ -679,7 +684,7 @@ mod line_tests {
         use super::super::{line_cast::RodKind,species::Food,Tackle};
         let share=|rod:RodKind,tackle:Tackle,h:[f32;5],food:Food|{
             let mut r=Rng(7);let rig=rod.rig(tackle);
-            (0..4000).filter(|_|pick(h,12.0,0.0,&rig,&mut r).is_some_and(|i|SPECIES[i].food==food)).count()
+            (0..4000).filter(|_|pick(h,12.0,0.0,&rig,false,&mut r).is_some_and(|i|SPECIES[i].food==food)).count()
         };
         let top=lure_habitat(20.0,0.0);let mid=lure_habitat(20.0,2.0);
         assert!(share(RodKind::Tenkara,Tackle::Bobber,top,Food::Drift)>share(RodKind::Spin,Tackle::Bobber,top,Food::Drift));

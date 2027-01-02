@@ -368,6 +368,16 @@ pub fn jk2_step_due(animations: &AnimationSet, anim: i32, old_frame: i32, frame:
     due.then_some(wall_run)
 }
 
+/// Which foot a due JK2 step is, which JK2 itself never says. The stock cycles
+/// start on the right foot, as JKA's `animevents.cfg` has for the same animations.
+pub fn jk2_step_right(animations: &AnimationSet, anim: i32, frame: i32) -> bool {
+    let (Some(name), Some(animation)) = (AnimationSet::name(anim), animations.get(anim)) else {
+        return true;
+    };
+    let at = frame - i32::from(animation.first_frame);
+    at < jk2_final_step_frame(name) || (name.starts_with("BOTH_WALL_RUN") && (12..16).contains(&at))
+}
+
 /// A JK2 footfall that found a surface that makes steps.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Jk2Footstep {

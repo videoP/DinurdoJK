@@ -737,7 +737,7 @@ fn config_section(name: &str) -> usize {
         1
     } else if matches(&["r_rgb565", "r_igpumemoryab", "r_igpuab", "r_collisionworld", "r_shitterprecompute", "r_shittersort", "r_competitiveab", "r_legacyblendtransfer", "r_mode", "r_custom", "r_window", "r_fullscreen", "r_backend", "r_swapinterval", "r_maxframelatency", "r_earlysubmit", "r_presentcopy", "r_ext_multisample", "com_maxfps", "r_hdrpaperwhite", "r_hdrpeak", "r_hdrstyle"]) {
         2
-    } else if matches(&["texture", "material", "anisotrop", "r_picmip", "r_pom", "r_parallax", "r_glass", "r_detail", "r_bump", "r_normalmap"]) {
+    } else if matches(&["texture", "material", "anisotrop", "r_picmip", "r_relief", "r_parallax", "r_glass", "r_detail", "r_bump", "r_normalmap"]) {
         3
     } else if matches(&["r_ghoul2", "r_lod", "r_pvs", "r_novis", "r_faceplane", "r_world", "r_model", "r_grass", "r_terrain", "r_distancecull", "r_occlusion", "r_patch", "r_bsp", "r_foliage", "fs_allowasset"] ) {
         4

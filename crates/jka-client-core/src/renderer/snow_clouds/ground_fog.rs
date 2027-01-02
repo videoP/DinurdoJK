@@ -26,6 +26,7 @@ use super::floor_light::{FloorLight, FloorPipelines};
 use crate::renderer::{textures::GpuImage, StaticAoLightmapTriangle};
 use crate::pipeline_jobs::{hash_config, PipelineJobKey, PipelineJobManager};
 use crate::renderer::{environment::snow::spawn_snow_shell_job, Mat4, Vec2, Vec3};
+use crate::renderer::deep_snow::MapGround;
 use crate::weather::CpuField;
 use bytemuck::{Pod, Zeroable};
 use jka_river::river_ninja::{ActorKind, ActorSample, RiverBone, RIVER_BONE_COUNT};
@@ -155,27 +156,48 @@ struct NewFloor {
 /// What the worker sends: the first ground here, or a new floor for the current one.
 enum GroundJob { First(Ground), Floor(NewFloor) }
 
-fn ground_cell(field: &CpuField, x: i32, z: i32, feet: f32) -> [f32; 2] {
-    let (x, z) = ((x as f32 + 0.5) * CELL, (z as f32 + 0.5) * CELL);
-    field.fog_ground(x, z, feet + MAX_SURFACE_HEIGHT).unwrap_or([f32::NEG_INFINITY, 0.0])
+/// What the fog lies on: the weather field's ground, or the deep snow over it.
+#[derive(Clone)]
+pub(in crate::renderer) struct FogFloor {
+    pub field: Arc<CpuField>,
+    pub snow: Option<Arc<MapGround>>,
+    /// Ground that is not snow itself has its snow too.
+    pub snowing: bool,
+}
+
+impl FogFloor {
+    fn same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.field, &other.field) && self.snowing == other.snowing && match (&self.snow, &other.snow) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+
+    fn cell(&self, x: i32, z: i32, feet: f32) -> [f32; 2] {
+        let (x, z) = ((x as f32 + 0.5) * CELL, (z as f32 + 0.5) * CELL);
+        let Some([y, open]) = self.field.fog_ground(x, z, feet + MAX_SURFACE_HEIGHT) else { return [f32::NEG_INFINITY, 0.0] };
+        let top = self.snow.as_ref().and_then(|snow| snow.over(Vec3::new(x, y, z), self.snowing));
+        [top.map_or(y, |top| top.max(y)), open]
+    }
 }
 
 fn texel_of(cell: i32) -> usize { cell.rem_euclid(CELLS as i32) as usize }
 
 impl Ground {
-    fn build(field: &CpuField, centre: [i32; 2], feet: f32) -> Self {
+    fn build(field: &FogFloor, centre: [i32; 2], feet: f32) -> Self {
         let mut texels = vec![[0.0; 2]; CELLS * CELLS];
         for z in centre[1] - HALF..centre[1] + HALF {
             for x in centre[0] - HALF..centre[0] + HALF {
-                texels[texel_of(z) * CELLS + texel_of(x)] = ground_cell(field, x, z, feet);
+                texels[texel_of(z) * CELLS + texel_of(x)] = field.cell(x, z, feet);
             }
         }
         Self { centre, texels, leaving: vec![false; CELLS * CELLS] }
     }
 
-    fn read(&mut self, field: &CpuField, x: i32, z: i32, feet: f32) {
+    fn read(&mut self, field: &FogFloor, x: i32, z: i32, feet: f32) {
         let i = texel_of(z) * CELLS + texel_of(x);
-        self.texels[i] = ground_cell(field, x, z, feet);
+        self.texels[i] = field.cell(x, z, feet);
         self.leaving[i] = false;
     }
 
@@ -303,7 +325,7 @@ struct Pipelines {
 
 pub(in crate::renderer) struct GroundFog {
     key: TargetKey,
-    field: Arc<CpuField>,
+    on: FogFloor,
     pipelines: Slot<Pipelines>,
     mask_layout: wgpu::BindGroupLayout,
     sim_layout: wgpu::BindGroupLayout,
@@ -352,7 +374,7 @@ pub(in crate::renderer) struct GroundFog {
 }
 
 impl GroundFog {
-    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, key: TargetKey, field: Arc<CpuField>) -> Self {
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, key: TargetKey, on: FogFloor) -> Self {
         let layout = |label, entries: &[wgpu::BindGroupLayoutEntry]| device.create_bind_group_layout(
             &wgpu::BindGroupLayoutDescriptor { label: Some(label), entries });
         let mask_layout = layout("JKA ground fog bodies", &[uniform(0), super::entry(1, wgpu::BindingType::Buffer {
@@ -412,7 +434,7 @@ impl GroundFog {
             ],
         }));
         Self {
-            key, field, pipelines: Slot::Pending, mask_layout, sim_layout, bake_layout, draw_layout,
+            key, on, pipelines: Slot::Pending, mask_layout, sim_layout, bake_layout, draw_layout,
             view: uniform_buffer(device, "JKA ground fog view", size_of::<CloudView>()),
             draw_params, sim_params, limbs, ground_texture, light_texture, ground_view, floor_light, floor_changed: true, layer_view, mask_view, state,
             mask_group, sim_groups, bake_groups, noise, clamp, repeat,
@@ -422,8 +444,8 @@ impl GroundFog {
         }
     }
 
-    pub fn is_for(&self, key: TargetKey, field: &Arc<CpuField>) -> bool {
-        self.key == key && Arc::ptr_eq(&self.field, field)
+    pub fn is_for(&self, key: TargetKey, on: &FogFloor) -> bool {
+        self.key == key && self.on.same(on)
     }
 
     fn ensure_pipelines(&mut self, device: &wgpu::Device, jobs: &mut PipelineJobManager) -> bool {
@@ -521,7 +543,7 @@ impl GroundFog {
             self.new_floor = None;
             if self.job.is_none() {
                 let (tx, rx) = mpsc::channel();
-                let field = Arc::clone(&self.field);
+                let field = self.on.clone();
                 spawn_snow_shell_job(move || { let _ = tx.send(GroundJob::First(Ground::build(&field, cell, feet))); });
                 self.job = Some(rx);
                 self.feet = feet;
@@ -584,7 +606,7 @@ impl GroundFog {
         } else if self.job.is_none() && (feet - self.feet).abs() > HEIGHT_CHANGE && standing(actors, follow) {
             self.feet = feet;
             let (tx, rx) = mpsc::channel();
-            let (field, centre, texels) = (Arc::clone(&self.field), ground.centre, ground.texels.clone());
+            let (field, centre, texels) = (self.on.clone(), ground.centre, ground.texels.clone());
             spawn_snow_shell_job(move || {
                 let _ = tx.send(GroundJob::Floor(Ground::changes(Ground::build(&field, centre, feet), &texels)));
             });
@@ -597,11 +619,11 @@ impl GroundFog {
         let new_cells = |moved: i32, centre: i32| if moved > 0 { centre + HALF - moved..centre + HALF } else { centre - HALF..centre - HALF - moved };
         ground.centre = cell;
         for x in new_cells(moved[0], cell[0]) {
-            for z in cell[1] - HALF..cell[1] + HALF { ground.read(&self.field, x, z, feet_read); }
+            for z in cell[1] - HALF..cell[1] + HALF { ground.read(&self.on, x, z, feet_read); }
             strips.push(Strip::Column(texel_of(x)));
         }
         for z in new_cells(moved[1], cell[1]) {
-            for x in cell[0] - HALF..cell[0] + HALF { ground.read(&self.field, x, z, feet_read); }
+            for x in cell[0] - HALF..cell[0] + HALF { ground.read(&self.on, x, z, feet_read); }
             strips.push(Strip::Row(texel_of(z)));
         }
         if (feet - self.base).abs() > REBASE {

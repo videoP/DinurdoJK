@@ -106,7 +106,7 @@ impl super::Renderer {
     /// ocean renders), so `camera_water_surface` is the current eye.
     pub(in crate::renderer) fn dive_lamp(&self, camera_position: Vec3, camera_forward: Vec3) -> Option<DiveLamp> {
         let tidewater = self.ocean_settings.tidewater;
-        if self.ocean_settings.backend != 4 || self.camera_water_surface <= super::NO_WATER_SURFACE {
+        if !self.tidewater_at_eye() || self.camera_water_surface <= super::NO_WATER_SURFACE {
             return None;
         }
         self.viewed_lamp(camera_position, camera_forward, tidewater.ice_light())

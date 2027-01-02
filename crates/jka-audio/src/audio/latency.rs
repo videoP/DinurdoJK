@@ -108,10 +108,10 @@ pub fn end_event() {
 }
 
 /// `AudioBackend::play` was called; the next voice connected carries the stamp.
-pub(super) fn begin_play(qpath: &str, entity: u16, samples: &[f32], rate: u32) {
+pub(super) fn begin_play(qpath: &str, entity: u16, samples: &[f32], rate: u32, start: usize) {
     let peak = samples.iter().fold(0.0f32, |peak, sample| peak.max(sample.abs()));
-    // Silence at the head of the file: up to the first sample within 40 dB of its peak.
-    let lead = samples.iter().position(|sample| sample.abs() >= peak * 0.01).unwrap_or(0);
+    // Silence still played from the head of the file: up to the first sample within 40 dB of its peak.
+    let lead = samples.iter().position(|sample| sample.abs() >= peak * 0.01).unwrap_or(0).saturating_sub(start);
     CLIENT.with_borrow_mut(|client| client.pending = Some(Box::new(Stamp {
         cause: client.cause.clone().unwrap_or_default(), qpath: qpath.to_owned(), entity,
         lead_us: lead as u64 * 1_000_000 / u64::from(rate.max(1)), play_us: now_us(), mix_us: 0, device_us: 0,

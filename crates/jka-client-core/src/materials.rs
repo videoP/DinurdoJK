@@ -94,6 +94,9 @@ pub struct StageEnhancements {
     pub specular_reflectance: Option<[f32; 3]>,
     /// Authored Rend2 parallaxDepth. Zero means use the renderer default.
     pub parallax_depth: f32,
+    /// The height map is here for parallax alone (r_pbr off, or a generated height):
+    /// it moves texture coordinates and must not change how the stage is lit.
+    pub relief_only: bool,
     /// The shader stage's explicit `normalMap` path, kept even when r_pbr is off
     /// and no normal texture is loaded. HMM reads it for r_hmmHeightFromNormal.
     pub authored_normal: Option<String>,
@@ -115,6 +118,7 @@ impl Default for StageEnhancements {
             roughness_override: None,
             specular_reflectance: None,
             parallax_depth: 0.0,
+            relief_only: false,
             authored_normal: None,
         }
     }
@@ -498,9 +502,38 @@ impl Default for SurfaceMaterial {
 #[path = "materials/shared_pixels.rs"]
 pub mod shared_pixels;
 pub mod generated_height;
+pub mod vision_normal;
 
 use generated_height::generated_height_samples;
 pub use shared_pixels::SharedPixels;
+
+/// How `r_genNormalMaps` makes the normal map of a texture without one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum NormalRecipe {
+    Rend2,
+    /// Bump strength in hundredths, from what the surface is made of.
+    Vision { strength: u8 },
+}
+
+impl NormalRecipe {
+    /// Recipe of a shader in `r_genNormalMaps` mode 0 off, 1 Rend2, 2 VisionJK.
+    fn for_shader(mode: u8, name: &str, definition: &Shader) -> Option<Self> {
+        match mode {
+            0 => None,
+            1 => Some(Self::Rend2),
+            // VisionJK gives lamps a glow and no bumps.
+            _ if definition.surface_light > 0.0 => None,
+            _ => vision_normal::strength(name).map(|strength| Self::Vision { strength }),
+        }
+    }
+
+    /// Rend2 makes one for every stage image. VisionJK leaves out stages whose
+    /// picture is no surface: glows, painted reflections and animations.
+    fn suits(self, stage: &shader::Stage) -> bool {
+        self == Self::Rend2
+            || !(stage.glow || stage.animation.is_some() || matches!(stage.tc_gen, TcGen::Environment))
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct TextureData {
@@ -606,7 +639,7 @@ pub struct TextureLoadStats {
     /// tga, jpg, png.
     pub format_images: [u32; 3],
     pub format_decode_ms: [f64; 3],
-    /// Serial time spent in `Textures::generated_normal` (Sobel + mip chain).
+    /// Serial time spent in `Textures::generated_normal` (filter + mip chain).
     pub generated_normal_ms: f64,
     pub generated_normals: usize,
 }
@@ -988,7 +1021,7 @@ pub struct Textures {
     /// legitimately resolve to a different image when owned by a different
     /// material provider, so it must not alias the ordinary global VFS cache.
     source_cache: BTreeMap<(String, bool, bool, PathBuf), Option<usize>>,
-    generated_normal_cache: BTreeMap<usize, usize>,
+    generated_normal_cache: BTreeMap<(usize, NormalRecipe), usize>,
     pub warnings: Vec<String>,
     pub load_stats: TextureLoadStats,
     /// Earlier decodes of this same map that identical requests may copy.
@@ -1004,6 +1037,9 @@ pub struct Textures {
     /// Resolve normal/RMO/roughness/metallic/height/specular companions.
     /// Map preparation clears it when r_pbr is off; emissive stays.
     pbr_companions: bool,
+    /// Heights for parallax (`MapPrepareOptions::relief_heights`): 0 only what r_pbr
+    /// loads, 1 authored height maps, 2 also heights made from the base images.
+    relief_heights: u8,
     /// `describe` leaves `shader_light` to `resolve_shader_lights`.
     defer_shader_lights: bool,
 }
@@ -1041,8 +1077,8 @@ impl Textures {
         for ((index, a, b), value) in other.shader_policy_cache {
             self.shader_policy_cache.entry((base + index, a, b)).or_insert(base + value);
         }
-        for (index, value) in other.generated_normal_cache {
-            self.generated_normal_cache.entry(base + index).or_insert(base + value);
+        for ((index, recipe), value) in other.generated_normal_cache {
+            self.generated_normal_cache.entry((base + index, recipe)).or_insert(base + value);
         }
         for (key, index) in other.video_cache { self.video_cache.entry(key).or_insert(index.map(|i| base + i)); }
         for mut video in other.videos { video.texture += base; self.videos.push(video); }
@@ -1125,6 +1161,7 @@ impl Textures {
             warnings: Vec::new(),
             load_stats: TextureLoadStats::default(),
             pbr_companions: true,
+            relief_heights: 0,
             defer_shader_lights: false,
         }
     }
@@ -1137,6 +1174,10 @@ impl Textures {
 
     pub fn set_pbr_companions(&mut self, enabled: bool) {
         self.pbr_companions = enabled;
+    }
+
+    pub fn set_relief_heights(&mut self, heights: u8) {
+        self.relief_heights = heights;
     }
 
     /// Keep authored loading policies separate when shaders share an image qpath.
@@ -1514,17 +1555,54 @@ impl Textures {
     }
 
 
+    /// Normal map made from a base image, once per recipe. Not kept on disk:
+    /// making one takes a few milliseconds.
+    pub fn generated_normal(&mut self, base_index: usize, recipe: NormalRecipe) -> Option<usize> {
+        if let Some(&index) = self.generated_normal_cache.get(&(base_index, recipe)) {
+            return Some(index);
+        }
+        let started = Instant::now();
+        let image = match recipe {
+            NormalRecipe::Rend2 => self.rend2_normal(base_index)?,
+            NormalRecipe::Vision { strength } => self.vision_normal(base_index, strength)?,
+        };
+        let index = self.images.len();
+        self.load_stats.generated_normal_ms += started.elapsed().as_secs_f64() * 1000.0;
+        self.load_stats.generated_normals += 1;
+        self.push_image(image);
+        self.generated_normal_cache.insert((base_index, recipe), index);
+        Some(index)
+    }
+
+    fn vision_normal(&self, base_index: usize, strength: u8) -> Option<TextureData> {
+        let base = self.images.get(base_index)?;
+        let pixels = base.rgba.get(..base.width as usize * base.height as usize * 4)?;
+        if pixels.is_empty() {
+            return None;
+        }
+        let (normal, width, height) =
+            vision_normal::generate(pixels, base.width, base.height, base.clamp, strength);
+        let (rgba, mip_level_count) = build_normal_height_mip_chain(width, height, normal);
+        Some(TextureData {
+            label: format!("{} [VisionJK generated normal {strength}]", base.label),
+            source: base.source.clone(),
+            width,
+            height,
+            rgba: rgba.into(),
+            rgba16f: None,
+            mip_level_count,
+            clamp: base.clamp,
+            srgb: false,
+        })
+    }
+
     /// Rend2 compatibility path: port of rd-rend2 RGBAtoNormal().
     /// Converts diffuse RGB to a height field, levels it, then runs the same
     /// 3x3 Sobel filter used by OpenJK/Rend2. Alpha retains the generated
     /// height channel just like IMGTYPE_NORMALHEIGHT.
-    pub fn generated_normal(&mut self, base_index: usize) -> Option<usize> {
-        if let Some(&index) = self.generated_normal_cache.get(&base_index) {
-            return Some(index);
-        }
+    fn rend2_normal(&self, base_index: usize) -> Option<TextureData> {
         use rayon::prelude::*;
 
-        let started = Instant::now();
         // Borrow the source rather than cloning it: its RGBA buffer carries the whole
         // mip chain, and this runs once per material base texture.
         let base = self.images.get(base_index)?;
@@ -1593,10 +1671,7 @@ impl Textures {
         });
 
         let (rgba, mip_level_count) = build_normal_height_mip_chain(base_width, base_height, rgba);
-        let index = self.images.len();
-        self.load_stats.generated_normal_ms += started.elapsed().as_secs_f64() * 1000.0;
-        self.load_stats.generated_normals += 1;
-        self.push_image(TextureData {
+        Some(TextureData {
             label: format!("{base_label} [Rend2 generated normal]"),
             source: base_source,
             width: base_width,
@@ -1606,9 +1681,7 @@ impl Textures {
             mip_level_count,
             clamp: base_clamp,
             srgb: false,
-        });
-        self.generated_normal_cache.insert(base_index, index);
-        Some(index)
+        })
     }
 
     pub fn load_skybox(
@@ -1767,9 +1840,10 @@ impl Textures {
     }
 
     /// Generated height of a base image for HMM, without registering a texture.
-    /// Reuses an existing generated normal map's alpha when one was built.
+    /// Always the Rend2 height, whichever recipe made the normal maps; reuses
+    /// an existing Rend2 normal map's alpha when one was built.
     pub fn generated_height(&self, base_index: usize) -> Option<(Vec<u8>, u32, u32)> {
-        if let Some(&index) = self.generated_normal_cache.get(&base_index) {
+        if let Some(&index) = self.generated_normal_cache.get(&(base_index, NormalRecipe::Rend2)) {
             return self.image_channel(index, 3);
         }
         let base = self.images.get(base_index)?;
@@ -2474,6 +2548,7 @@ impl Textures {
         let mut requests = Vec::new();
         let mut seen = std::collections::BTreeSet::new();
         let pbr_companions = self.pbr_companions;
+        let relief_heights = self.relief_heights != 0;
         let cached = |path: &str, clamp, srgb| {
             self.cache.get(&(path.replace('\\', "/").to_ascii_lowercase(), clamp, srgb))
                 .copied().flatten()
@@ -2510,6 +2585,11 @@ impl Textures {
                 }
                 if !normal_height { plan(HEIGHT_SUFFIXES, false); }
                 if !explicit(source.and_then(|s| s.specular_map.as_ref())) { plan(SPECULAR_SUFFIXES, false); }
+            } else if relief_heights
+                && !explicit(source.and_then(|s| s.normal_height_map.as_ref()))
+                && !plan(NORMAL_HEIGHT_SUFFIXES, false)
+            {
+                plan(HEIGHT_SUFFIXES, false);
             }
             plan(EMISSIVE_SUFFIXES, true);
         };
@@ -2893,7 +2973,7 @@ fn stage_enhancements(
     base_index: Option<usize>,
     assets: &mut AssetSearchPath,
     textures: &mut Textures,
-    gen_normal_maps: bool,
+    normal_recipe: Option<NormalRecipe>,
     preferred_source: Option<&Path>,
 ) -> StageEnhancements {
     let explicit_linear =
@@ -2907,24 +2987,29 @@ fn stage_enhancements(
             })
         };
 
-    // PBR companions are sampled only by PBR/POM world variants, and both
-    // require r_pbr. Without it they are never read, so do not decode,
-    // upload or retain them: 2048^2 companion packs cost over 1 GB of RAM.
+    // PBR companions are sampled only by PBR world variants. Without r_pbr
+    // they are never read, so do not decode, upload or retain them: 2048^2
+    // companion packs cost over 1 GB of RAM. Parallax reads the height maps
+    // on its own, so those also load for it.
     // Changing r_pbr re-prepares the map (App::map_prepare_restart_required).
     let pbr = textures.pbr_companions;
     let pbr_source = source.filter(|_| pbr);
     let pbr_base = base_index.filter(|_| pbr);
+    let heights = pbr || textures.relief_heights != 0;
+    let height_base = base_index.filter(|_| heights);
 
-    let explicit_normal_height = pbr_source
+    let explicit_normal_height = source
+        .filter(|_| heights)
         .and_then(|stage| explicit_linear(stage.normal_height_map.as_ref(), assets, textures));
     let autoload_normal_height = if explicit_normal_height.is_none() {
-        pbr_base.and_then(|index| optional_companion(assets, textures, index, NORMAL_HEIGHT_SUFFIXES, preferred_source))
+        height_base.and_then(|index| optional_companion(assets, textures, index, NORMAL_HEIGHT_SUFFIXES, preferred_source))
     } else {
         None
     };
     let normal_height = explicit_normal_height.or(autoload_normal_height);
 
     let normal_texture = normal_height
+        .filter(|_| pbr)
         .or_else(|| {
             pbr_source
                 .and_then(|stage| explicit_linear(stage.normal_map.as_ref(), assets, textures))
@@ -2935,7 +3020,8 @@ fn stage_enhancements(
                 })
         })
         .or_else(|| {
-            (gen_normal_maps).then(|| pbr_base.and_then(|index| textures.generated_normal(index))).flatten()
+            let recipe = normal_recipe.filter(|recipe| source.is_none_or(|stage| recipe.suits(stage)))?;
+            textures.generated_normal(pbr_base?, recipe)
         });
 
     let explicit_rmo =
@@ -2964,7 +3050,7 @@ fn stage_enhancements(
         })
     });
     let height_texture = normal_height.or_else(|| {
-        pbr_base.and_then(|index| {
+        height_base.and_then(|index| {
             optional_companion(
                 assets,
                 textures,
@@ -3007,6 +3093,7 @@ fn stage_enhancements(
         roughness_override: source.and_then(|stage| stage.roughness),
         specular_reflectance: source.and_then(|stage| stage.specular_reflectance),
         parallax_depth: source.and_then(|stage| stage.parallax_depth).unwrap_or(0.0),
+        relief_only: !pbr && height_texture.is_some(),
         authored_normal: source.and_then(|stage| stage.normal_map.clone()),
     }
 }
@@ -3490,11 +3577,12 @@ pub fn describe(
     origin: Option<&ShaderDefinitionOrigin>,
     assets: &mut AssetSearchPath,
     textures: &mut Textures,
-    gen_normal_maps: bool,
+    gen_normal_maps: u8,
     omit_environment_stages: bool,
 ) -> SurfaceMaterial {
     let empty = Shader::default();
     let definition = definition.unwrap_or(&empty);
+    let normal_recipe = NormalRecipe::for_shader(gen_normal_maps, name, definition);
     let explicit = !definition.stages.is_empty();
     // Keep mandatory translucent authored coverage (including BSPs that mark
     // Glass in the compiled surface flags without a shader material name),
@@ -3790,7 +3878,7 @@ pub fn describe(
                     base_index,
                     assets,
                     textures,
-                    gen_normal_maps,
+                    normal_recipe,
                     preferred_source,
                 );
                 stages.push(MaterialStage {
@@ -3908,7 +3996,7 @@ pub fn describe(
                 base_index,
                 assets,
                 textures,
-                gen_normal_maps,
+                normal_recipe,
                 None,
             );
             stages.push(MaterialStage {
@@ -4024,7 +4112,7 @@ pub fn describe(
             .find(|image| !image.is_empty() && !image.starts_with('$')))
             .and_then(|path| textures.load(assets, path, false))
     } else { None };
-    SurfaceMaterial {
+    let mut material = SurfaceMaterial {
         // Compiled BSP surface flags and authored shader surfaceparms must both
         // work, including uncompiled .map previews and shader remaps.
         force_sight_only: (flags | definition.collision_surface_flags_add) & SURF_FORCESIGHT != 0,
@@ -4092,7 +4180,52 @@ pub fn describe(
         // the generic AUTO texture choice.
         authored_detail: legacy_detail_textures_enabled()
             && definition.stages.iter().any(|stage| stage.detail),
+    };
+    if textures.relief_heights >= 2 && !name.starts_with("models/") {
+        add_generated_relief(&mut material, textures);
     }
+    material
+}
+
+impl SurfaceMaterial {
+    /// No parallax: the surface has real depth of its own.
+    pub(crate) fn drop_parallax(&mut self) {
+        for stage in &mut self.stages {
+            stage.enhancements.height_texture = None;
+            stage.enhancements.height_from_alpha = false;
+            stage.enhancements.relief_only = false;
+        }
+    }
+}
+
+/// Parallax height for a surface whose artist made none: the Rend2 height of its
+/// base image, on the surfaces mesh relief accepts (opaque, still, authored UVs).
+fn add_generated_relief(material: &mut SurfaceMaterial, textures: &mut Textures) {
+    /// Height range (of 255) below which a texture is flat, as in mesh relief.
+    const FLAT_RANGE: u8 = 10;
+    let Ok(stage) = crate::scene::hmm::base_stage(material) else { return };
+    let Some(index) = material.stages.iter().position(|other| std::ptr::eq(other, stage)) else { return };
+    let StageTexture::Image(base) = stage.texture else { return };
+    // Only the opaque base, or the texture that multiplies a `$lightmap` stage, is
+    // shaded with parallax. Terrain blended by vertex alpha keeps its one-pass draw.
+    if stage.enhancements.height_texture.is_some()
+        || (stage.blend.is_some() && index != 1)
+        || material.stages.iter().any(|other| other.blend.is_some() && other.alpha_gen == AlphaGen::Vertex)
+        || textures.images.get(base).is_none_or(|image| image.clamp)
+        || textures.videos.iter().any(|video| video.texture == base)
+    {
+        return;
+    }
+    let Some(height) = textures.generated_normal(base, NormalRecipe::Rend2) else { return };
+    let Some((samples, _, _)) = textures.image_channel(height, 3) else { return };
+    let (low, high) = samples.iter().fold((u8::MAX, 0), |(low, high), &v| (low.min(v), high.max(v)));
+    if high.saturating_sub(low) <= FLAT_RANGE {
+        return;
+    }
+    let enhancements = &mut material.stages[index].enhancements;
+    enhancements.height_texture = Some(height);
+    enhancements.height_from_alpha = true;
+    enhancements.relief_only = true;
 }
 
 #[cfg(test)]
@@ -4241,7 +4374,7 @@ mod tests {
             None,
             &mut assets,
             &mut Textures::new(),
-            false,
+            0,
             omit_environment_stages,
         )
     }
@@ -4261,7 +4394,7 @@ mod tests {
         let root = std::env::temp_dir().join("jka-forcesight-surface-test");
         let mut assets = AssetSearchPath::open(&root).unwrap();
         let compiled = describe("test", SURF_FORCESIGHT, None, None,
-            &mut assets, &mut Textures::new(), false, false);
+            &mut assets, &mut Textures::new(), 0, false);
         assert!(compiled.force_sight_only);
     }
 
@@ -4467,7 +4600,7 @@ mod tests {
         let mut textures = Textures::new();
         let prepare = |off, assets: &mut AssetSearchPath, textures: &mut Textures| {
             describe("models/map_objects/rift/crystal_pilar_b", 0, None, None,
-                assets, textures, false, off)
+                assets, textures, 0, off)
         };
         let legacy = prepare(false, &mut assets, &mut textures);
         let off = prepare(true, &mut assets, &mut textures);

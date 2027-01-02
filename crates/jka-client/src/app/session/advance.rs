@@ -846,6 +846,7 @@ impl GameSession {
             records.clear();
             records.extend(actors.iter().map(|a| a.ninja_sample()));
             let wake_enabled = jka_river::river_ninja::wake_enabled();
+            let snow_items = jka_river::river_ninja::snow_items_requested();
             const TR_SINE: i32 = 5;
             for entity in &self.presented_entities {
                 let kind = match entity.presentation_kind() {
@@ -866,6 +867,15 @@ impl GameSession {
                     EntityPresentationKind::Mover if entity.state.field_i32("pos.trType") == Some(TR_SINE) => continue,
                     EntityPresentationKind::Mover => ActorKind::Mover,
                     EntityPresentationKind::Missile => ActorKind::Missile,
+                    EntityPresentationKind::Item if snow_items && entity.state.field_i32("eFlags").unwrap_or(0) & (1 << 8) == 0 => {
+                        // ITEM_RADIUS: a pickup rests this far over its floor.
+                        const RADIUS: f32 = 15.0;
+                        records.push(ActorSample { id: entity.number, kind: ActorKind::Item,
+                            continuity: entity.state.field_i32("eFlags").unwrap_or(0) & 8, time_ms: target_server_time, origin_map: entity.origin,
+                            mins_map: entity.origin.map(|v| v - RADIUS), maxs_map: entity.origin.map(|v| v + RADIUS),
+                            velocity_map_s: None, grounded: false, river_bones: None });
+                        continue;
+                    }
                     _ => continue,
                 };
                 if entity.state.field_i32("solid").unwrap_or(0) == 0 { continue; }

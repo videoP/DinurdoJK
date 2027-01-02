@@ -7,8 +7,9 @@
 //! pass leaves the sides of a track at. Positions here are native JKA (Z up), noise in metres.
 use jka_assets::bsp::{Bsp, Mesh, Vertex, MATERIAL_MASK, MATERIAL_SNOW};
 use jka_assets::shader::Shader;
+use rayon::prelude::*;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 pub const UNITS_PER_METER: f32 = 39.370_08;
 /// Deeper snow than this hides a standing player.
@@ -28,6 +29,18 @@ static ENABLED: AtomicBool = AtomicBool::new(true);
 pub fn enabled() -> bool { ENABLED.load(Ordering::Relaxed) }
 pub fn set_enabled(on: bool) { ENABLED.store(on, Ordering::Relaxed); }
 
+/// How much of each part of the snow's look, 0 off.
+pub struct Strength(AtomicU32);
+impl Strength {
+    pub const MAX: f32 = 2.0;
+    pub fn get(&self) -> f32 { f32::from_bits(self.0.load(Ordering::Relaxed)) }
+    pub fn set(&self, value: f32) { if value.is_finite() { self.0.store(value.clamp(0.0, Self::MAX).to_bits(), Ordering::Relaxed); } }
+}
+/// `r_deepSnowDrifts`, read when a map is prepared; `r_snowGlow` and `r_snowGlints`, read each frame.
+pub static DRIFTS: Strength = Strength(AtomicU32::new(1.0_f32.to_bits()));
+pub static GLOW: Strength = Strength(AtomicU32::new(1.0_f32.to_bits()));
+pub static GLINTS: Strength = Strength(AtomicU32::new(1.0_f32.to_bits()));
+
 /// What the renderer needs besides the raised world mesh.
 #[derive(Default)]
 pub struct DeepSnow {
@@ -37,6 +50,8 @@ pub struct DeepSnow {
     pub weather: Vec<bool>,
     /// The ground under each raised vertex: its height and normal, by raised position. Render space (Y up).
     pub ground: HashMap<[u32; 3], (f32, P3)>,
+    /// How strong the drifts are.
+    pub drifts: f32,
     /// By BSP surface: how far its bounds grew.
     pub raised: HashMap<usize, f32>,
 }
@@ -96,6 +111,23 @@ fn holds(p: P3) -> f32 {
     0.8 + 0.55 * (t * t * (3.0 - 2.0 * t))
 }
 
+/// How much a drift may add to or take from the snow's depth.
+const DRIFT_MOST: f32 = 0.6;
+/// drifts.mjs: the wind, `leaning` and the two larger shapes of `driftHeight`, in metres. Its smaller ones are in
+/// passes/deep_snow.slang. Left out: what it has around trees, and the banks it places by hand.
+fn drift(p: P3) -> f32 {
+    const WIND: [f32; 2] = [0.93, 0.37];
+    let p = [p[0] / UNITS_PER_METER, -p[1] / UNITS_PER_METER];
+    let leaning = |size: f32, lean: f32, seed: f32| {
+        let q = [(p[0] * WIND[0] + p[1] * WIND[1]) / size * 0.72 + seed, (p[1] * WIND[0] - p[0] * WIND[1]) / size + seed];
+        let height = layered(q, 2);
+        layered([q[0] - lean * height, q[1]], 2)
+    };
+    // As far from its clearing as open ground is, the wind has been at work nearly everywhere.
+    let t = ((layered([p[0] * 0.19 + 40.0, p[1] * 0.19 + 40.0], 2) + 0.6) / 0.6).clamp(0.0, 1.0);
+    0.62 * leaning(6.4, 0.55, 0.0) + 0.17 * leaning(2.3, 0.6, 20.0) * (0.4 + 0.6 * t * t * (3.0 - 2.0 * t))
+}
+
 struct Triangle { p: [P3; 3], depth: f32, weather: bool }
 impl Triangle {
     /// Height of its plane over `x, y`, where that lies on it.
@@ -109,37 +141,49 @@ impl Triangle {
     }
 }
 
-/// A piece of the rim and how high the snow may lie there.
-struct Rim { a: P3, b: P3, level: f32 }
+/// A piece of the rim and how high the snow may lie there; `snow`: on snow that deep, with its own drifts.
+#[derive(Clone, Copy)]
+struct Rim { a: P3, b: P3, level: f32, snow: bool }
 
 /// How high the snow lies: its depth, less where its rim cannot hold it.
-struct Snow { rims: Vec<Rim>, grid: Grid }
+struct Snow { rims: Vec<Rim>, grid: Grid, drifts: f32 }
 impl Snow {
     fn height(&self, p: P3, depth: f32) -> f32 {
+        // Upstream's snow is about a metre deep where its drifts are this tall: less snow, lower drifts.
+        let drifted = if self.drifts > 0.0 { 1.0 + (drift(p) * self.drifts).clamp(-DRIFT_MOST, DRIFT_MOST) } else { 1.0 };
+        let depth = depth * drifted;
         let near = self.grid.at(p[0], p[1]);
         if near.is_empty() { return depth; }
-        let slope = holds(p);
+        let mut slope = None;
         near.iter().fold(depth, |height, &id| {
-            let Rim { a, b, level } = self.rims[id as usize];
+            let Rim { a, b, level, snow } = self.rims[id as usize];
+            let level = if snow { level * drifted } else { level };
             if level >= height { return height; }
             let (way, to) = (sub(b, a), sub(p, a));
             let t = (dot(to, way) / dot(way, way).max(1e-9)).clamp(0.0, 1.0);
             let d = sub(to, way.map(|v| v * t));
-            height.min(level + slope * dot(d, d).sqrt())
+            let far = dot(d, d).sqrt();
+            // `holds` never falls under 0.8.
+            if level + 0.8 * far >= height { return height; }
+            height.min(level + *slope.get_or_insert_with(|| holds(p)) * far)
         })
     }
 
     /// Whether a straight line from `a` to `b` misses the snow's shape. Depends on nothing but the
     /// two ends, so triangles that share an edge cut it alike.
     fn bends(&self, a: P3, b: P3, depth: f32) -> bool {
+        let (a, b) = if a < b { (a, b) } else { (b, a) };
         let way = sub(b, a);
         let length = dot(way, way).sqrt();
         if length <= MIN_EDGE { return false; }
         let (from, to) = (self.height(a, depth), self.height(b, depth));
         let steps = (length / RIM_STEP).ceil() as u32;
         (1..steps).any(|i| {
+            let p = lerp3(a, b, i as f32 / steps as f32);
+            // Away from the rims there are only the drifts, which are wide.
+            if i % 4 != 0 && self.grid.at(p[0], p[1]).is_empty() { return false; }
             let t = i as f32 / steps as f32;
-            (self.height(lerp3(a, b, t), depth) - (from + (to - from) * t)).abs() > MAX_ERROR
+            (self.height(p, depth) - (from + (to - from) * t)).abs() > MAX_ERROR
         })
     }
 
@@ -203,7 +247,7 @@ pub(in crate::scene) fn depths(bsp: &Bsp, library: &BTreeMap<String, Shader>) ->
 }
 
 /// Raise the map's deep snow. None without any.
-pub(in crate::scene) fn raise(bsp: &Bsp, mesh: &mut Mesh, library: &BTreeMap<String, Shader>) -> Option<DeepSnow> {
+pub(in crate::scene) fn raise(bsp: &Bsp, mesh: &mut Mesh, library: &BTreeMap<String, Shader>, drifts: f32) -> Option<DeepSnow> {
     let (depths, weather): (Vec<f32>, Vec<bool>) = depths(bsp, library).into_iter().unzip();
     if depths.iter().all(|&depth| depth <= 0.0) { return None; }
     let started = std::time::Instant::now();
@@ -224,9 +268,9 @@ pub(in crate::scene) fn raise(bsp: &Bsp, mesh: &mut Mesh, library: &BTreeMap<Str
             if let Some((_, p)) = raised_triangle(mesh, indices) { triangles.push(Triangle { p, depth: depths[batch.shader], weather: weather[batch.shader] }); }
         }
     }
-    let snow = rims(bsp, &triangles);
+    let snow = rims(bsp, &triangles, drifts);
 
-    let mut out = DeepSnow { depths, weather, ..Default::default() };
+    let mut out = DeepSnow { depths, weather, drifts, ..Default::default() };
     let mut surfaces = HashSet::new();
     for id in 0..mesh.batches.len() {
         let (surface, shader, range) = { let b = &mesh.batches[id]; (b.surface, b.shader, b.indices.clone()) };
@@ -234,26 +278,21 @@ pub(in crate::scene) fn raise(bsp: &Bsp, mesh: &mut Mesh, library: &BTreeMap<Str
         if depth <= 0.0 { continue; }
         let old = mesh.indices[range].to_vec();
         let start = mesh.indices.len();
+        let mut pending = Vec::new();
         for indices in old.as_chunks::<3>().0 {
-            let Some((v, _)) = raised_triangle(mesh, indices) else { mesh.indices.extend_from_slice(indices); continue };
-            let mut pending = vec![(v, 0u32)];
-            while let Some((v, level)) = pending.pop() {
+            match raised_triangle(mesh, indices) { Some((v, _)) => pending.push(v), None => mesh.indices.extend_from_slice(indices) }
+        }
+        let mut done: Vec<[Vertex; 3]> = Vec::new();
+        for level in 0.. {
+            if pending.is_empty() { break; }
+            let cut = pending.par_iter().map(|&v| {
+                let mut next: Vec<[Vertex; 3]> = Vec::new();
                 let mid = |a: usize, b: usize| (level < 12 && snow.bends(v[a].position, v[b].position, depth)).then(|| midpoint(&v[a], &v[b]));
                 let [a, b, c] = v;
                 let cuts = (mid(0, 1), mid(1, 2), mid(2, 0));
-                let mut add = |t: [Vertex; 3]| pending.push((t, level + 1));
+                let mut add = |t: [Vertex; 3]| next.push(t);
                 match cuts {
-                    (None, None, None) => {
-                        for v in v {
-                            let height = snow.height(v.position, depth);
-                            let mut lifted = v;
-                            lifted.normal = snow.normal(v.position, v.normal, depth);
-                            lifted.position[2] += height;
-                            out.ground.insert(super::render_position(lifted.position).map(f32::to_bits), (v.position[2], super::render_position(v.normal)));
-                            mesh.indices.push(mesh.vertices.len() as u32);
-                            mesh.vertices.push(lifted);
-                        }
-                    }
+                    (None, None, None) => {}
                     (Some(ab), None, None) => { add([a, ab, c]); add([ab, b, c]); }
                     (None, Some(bc), None) => { add([a, b, bc]); add([a, bc, c]); }
                     (None, None, Some(ca)) => { add([a, b, ca]); add([ca, b, c]); }
@@ -262,11 +301,29 @@ pub(in crate::scene) fn raise(bsp: &Bsp, mesh: &mut Mesh, library: &BTreeMap<Str
                     (Some(ab), None, Some(ca)) => { add([a, ab, ca]); add([ab, b, ca]); add([b, c, ca]); }
                     (Some(ab), Some(bc), Some(ca)) => { add([a, ab, ca]); add([ab, b, bc]); add([ca, bc, c]); add([ab, bc, ca]); }
                 }
-            }
+                (v, next)
+            }).collect::<Vec<_>>();
+            pending.clear();
+            for (v, next) in cut { if next.is_empty() { done.push(v); } else { pending.extend(next); } }
+        }
+        // Six triangles share a corner; its height and normal are worked out once.
+        let corner = |v: &Vertex| (v.position.map(f32::to_bits), v.normal.map(f32::to_bits));
+        let mut first = HashMap::new();
+        let mut corners: Vec<(P3, P3)> = Vec::new();
+        for v in done.iter().flatten() { first.entry(corner(v)).or_insert_with(|| { corners.push((v.position, v.normal)); corners.len() - 1 }); }
+        let shapes: Vec<(f32, P3)> = corners.par_iter().map(|&(p, normal)| (snow.height(p, depth), snow.normal(p, normal, depth))).collect();
+        for v in done.iter().flatten() {
+            let (height, normal) = shapes[first[&corner(v)]];
+            let mut lifted = *v;
+            lifted.normal = normal;
+            lifted.position[2] += height;
+            out.ground.insert(super::render_position(lifted.position).map(f32::to_bits), (v.position[2], super::render_position(v.normal)));
+            mesh.indices.push(mesh.vertices.len() as u32);
+            mesh.vertices.push(lifted);
         }
         mesh.batches[id].indices = start..mesh.indices.len();
         let grown = out.raised.entry(surface).or_insert(0.0);
-        *grown = grown.max(depth);
+        *grown = grown.max(depth * tallest(drifts));
         surfaces.insert(surface);
     }
     // Curves are plain triangles now: their grids no longer describe them.
@@ -276,8 +333,10 @@ pub(in crate::scene) fn raise(bsp: &Bsp, mesh: &mut Mesh, library: &BTreeMap<Str
     Some(out)
 }
 
+fn tallest(drifts: f32) -> f32 { if drifts > 0.0 { 1.0 + DRIFT_MOST } else { 1.0 } }
+
 /// Where the snow ends, and how high it may lie there: as high as what it leans on.
-fn rims(bsp: &Bsp, triangles: &[Triangle]) -> Snow {
+fn rims(bsp: &Bsp, triangles: &[Triangle], drifts: f32) -> Snow {
     let mut ground = Grid::new();
     for (id, t) in triangles.iter().enumerate() {
         let fold = |axis: usize, f: fn(f32, f32) -> f32| f(f(t.p[0][axis], t.p[1][axis]), t.p[2][axis]);
@@ -316,11 +375,13 @@ fn rims(bsp: &Bsp, triangles: &[Triangle]) -> Snow {
                         let other = &triangles[other as usize];
                         other.height(q[0], q[1]).filter(|z| (z - m[2]).abs() < 4.0).map(|_| other.depth)
                     }).fold(None, |deepest: Option<f32>, d| Some(deepest.map_or(d, |v| v.max(d))));
-                let level = next.unwrap_or_else(|| { let q = beside(1.0); solids.wall([q[0], q[1], m[2]], t.depth) });
-                if level >= t.depth { rims.extend(open.take()); continue; }
+                let snow = next.is_some();
+                let full = if snow { t.depth } else { t.depth * tallest(drifts) };
+                let level = next.unwrap_or_else(|| { let q = beside(1.0); solids.wall([q[0], q[1], m[2]], full) });
+                if level >= full { rims.extend(open.take()); continue; }
                 match &mut open {
-                    Some(rim) if rim.level == level => rim.b = to,
-                    _ => { rims.extend(open.take()); open = Some(Rim { a: from, b: to, level }); }
+                    Some(rim) if rim.level == level && rim.snow == snow => rim.b = to,
+                    _ => { rims.extend(open.take()); open = Some(Rim { a: from, b: to, level, snow }); }
                 }
             }
             rims.extend(open);
@@ -328,12 +389,12 @@ fn rims(bsp: &Bsp, triangles: &[Triangle]) -> Snow {
     }
     let mut grid = Grid::new();
     // `holds` never falls under 0.8.
-    let reach = triangles.iter().map(|t| t.depth).fold(0.0, f32::max) / 0.8 + 4.0;
+    let reach = triangles.iter().map(|t| t.depth).fold(0.0, f32::max) * tallest(drifts) / 0.8 + 4.0;
     for (id, rim) in rims.iter().enumerate() {
         grid.add(id as u32, [rim.a[0].min(rim.b[0]) - reach, rim.a[1].min(rim.b[1]) - reach],
             [rim.a[0].max(rim.b[0]) + reach, rim.a[1].max(rim.b[1]) + reach]);
     }
-    Snow { rims, grid }
+    Snow { rims, grid, drifts }
 }
 
 fn midpoint(a: &Vertex, b: &Vertex) -> Vertex {
@@ -355,10 +416,10 @@ mod tests {
 
     #[test]
     fn snow_slopes_to_an_open_rim_and_keeps_its_depth_away_from_it() {
-        let rims = vec![Rim { a: [0.0, 0.0, 0.0], b: [512.0, 0.0, 0.0], level: 0.0 }];
+        let rims = vec![Rim { a: [0.0, 0.0, 0.0], b: [512.0, 0.0, 0.0], level: 0.0, snow: false }];
         let mut grid = Grid::new();
         grid.add(0, [-64.0, -64.0], [576.0, 64.0]);
-        let snow = Snow { rims, grid };
+        let snow = Snow { rims, grid, drifts: 0.0 };
         assert_eq!(snow.height([256.0, 0.0, 0.0], 24.0), 0.0);
         let near = snow.height([256.0, 10.0, 0.0], 24.0);
         assert!((8.0..=13.5).contains(&near), "{near}");

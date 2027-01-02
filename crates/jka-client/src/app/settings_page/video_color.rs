@@ -75,14 +75,14 @@ impl App {
         rows.slider(act(|app, value| if let Value::Number(n) = value { app.set_model_brightness(n) }),
             "Model brightness",
             "Brightness of players, NPCs and props, like r_ambientScale. Locked, it follows the master brightness and adds nothing of its own. Unlock it to set models brighter or darker than the rest of the scene; unlocked values sit on the master's scale, so unlocking never changes the picture.",
-            "", v.model_brightness, 0.5, 3.0, 0.01);
+            "r_modelBrightness", v.model_brightness, 0.5, 3.0, 0.01);
         rows.reset_by("Locked", vreset(u::VIDEO_ROW_MODEL_BRIGHTNESS));
         rows.lock_last(act(|app, value| if let Value::Bool(on) = value { app.set_model_brightness_locked(on) }),
             v.model_brightness_locked);
         rows.slider(act(|app, value| if let Value::Number(n) = value { app.set_dynamic_light_brightness(n) }),
             "Dynamic light brightness",
             "Brightness of runtime lights such as blaster bolts, sabers and explosions. Locked, it follows the master brightness and adds nothing of its own. Unlock it to make dynamic lights stronger or weaker than the rest of the scene.",
-            "", v.dynamic_light_brightness, 0.5, 3.0, 0.01);
+            "r_dynamicLightBrightness", v.dynamic_light_brightness, 0.5, 3.0, 0.01);
         rows.reset_by("Locked", vreset(u::VIDEO_ROW_DLIGHT_BRIGHTNESS));
         rows.lock_last(act(|app, value| if let Value::Bool(on) = value { app.set_dynamic_light_brightness_locked(on) }),
             v.dynamic_light_brightness_locked);

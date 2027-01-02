@@ -10,7 +10,6 @@ pub const BLOOD_MAX_CONTACTS: usize = 15;
 pub struct BloodDesc {
     pub extent_cm: [f32; 3],
     pub coast_ticks: u16,
-    pub dry_ticks: u16,
 }
 /// One floor deposit. The direction is an impact orientation in pool UV axes,
 /// not a measured fluid velocity. Zero requests an unoriented splat.
@@ -38,5 +37,6 @@ pub struct BloodInk<'a> {
     pub size: [u32; 2],
 }
 pub struct BloodOutputs<'a> {
-    pub velocity_density: Option<&'a wgpu::TextureView>,
+    /// The solver alternates between two grids: which one holds the latest step, and its view.
+    pub velocity_density: Option<(usize, &'a wgpu::TextureView)>,
 }
